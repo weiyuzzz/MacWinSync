@@ -60,6 +60,10 @@ struct PairedDeviceInfo {
     reachable: bool,
     /// ms of the last reachability probe, 0 if never probed.
     checked_at_ms: u64,
+    /// ms of the last clipboard sync with this peer, 0 if never.
+    last_sync_ms: u64,
+    /// "sent" or "received" for the last sync with this peer, "" if never.
+    last_sync_kind: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -73,9 +77,26 @@ struct Status {
     pairing_seconds_left: u64,
     /// This machine's LAN addresses, IPv4 first.
     local_addresses: Vec<String>,
-    /// Live sync connections right now.
-    live_connections: usize,
+    /// ms of the last clipboard sync (either direction), 0 if never.
+    last_sync_ms: u64,
+    /// "sent" or "received" for the last sync, "" if never.
+    last_sync_kind: String,
+    /// Envelopes waiting in the sender worker's outbox (all peers).
+    queued: usize,
 }
+
+/// Read + Write as a single trait: a trait object allows only one
+/// non-auto trait, so `dyn Read + Write` does not compile. This erases
+/// the client/server stream types into one shared connection type.
+trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// One live sync connection, shared between the sender worker (writes)
+/// and its reader thread (reads). Both directions run on the same TLS
+/// stream — a peer no longer has to dial back for its data to arrive.
+/// The boxed `dyn ReadWrite` erases the client/server stream types
+/// so inbound and outbound connections share one map.
+type SharedConn = Arc<Mutex<Box<dyn ReadWrite + Send>>>;
 
 struct AppState {
     store: Store,
@@ -108,6 +129,16 @@ struct AppState {
     probing: AtomicBool,
     /// In-app log ring buffer (shown in the status window).
     logs: Mutex<VecDeque<LogEntry>>,
+    /// Live sync connections per peer id (first connection wins; a
+    /// second one is dropped). Shared between the sender worker and
+    /// the per-connection reader threads.
+    conns: Mutex<HashMap<String, SharedConn>>,
+    /// Last clipboard sync overall: (ms, "sent" | "received").
+    last_sync: Mutex<(u64, String)>,
+    /// Last clipboard sync per peer id: (ms, "sent" | "received").
+    peer_last_sync: Mutex<HashMap<String, (u64, String)>>,
+    /// Envelopes waiting in the sender worker's outbox (all peers).
+    outbox_depth: AtomicUsize,
 }
 
 impl AppState {
@@ -185,6 +216,75 @@ impl AppState {
         }
     }
 
+    /// Register a connection for a peer. First wins — a second
+    /// connection (e.g. both sides dialled at the same moment) is
+    /// dropped by the caller. Marks the peer live and refreshes
+    /// last-seen on success.
+    fn register_conn(&self, peer_id: &str, conn: SharedConn) -> bool {
+        {
+            let mut conns = self.conns.lock().unwrap();
+            if conns.contains_key(peer_id) {
+                return false;
+            }
+            conns.insert(peer_id.to_string(), conn);
+        }
+        self.mark_peer_live(peer_id);
+        self.touch_peer_seen(peer_id);
+        true
+    }
+
+    fn get_conn(&self, peer_id: &str) -> Option<SharedConn> {
+        self.conns.lock().unwrap().get(peer_id).cloned()
+    }
+
+    /// Drop the registered connection, but only if it is still the one
+    /// in the map (a newer connection may have replaced it).
+    fn drop_conn(&self, peer_id: &str, conn: &SharedConn) {
+        let removed = {
+            let mut conns = self.conns.lock().unwrap();
+            let same = conns
+                .get(peer_id)
+                .map(|c| Arc::ptr_eq(c, conn))
+                .unwrap_or(false);
+            if same {
+                conns.remove(peer_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.unmark_peer_live(peer_id);
+        }
+    }
+
+    /// Record a clipboard sync (status window + log), both directions.
+    fn record_sync_sent(&self, peer_id: &str) {
+        let now = macwinsync_core::now_ms();
+        *self.last_sync.lock().unwrap() = (now, "sent".to_string());
+        self.peer_last_sync
+            .lock()
+            .unwrap()
+            .insert(peer_id.to_string(), (now, "sent".to_string()));
+        self.push_log(
+            "info",
+            format!("sent clipboard to peer {}", short_id(peer_id)),
+        );
+    }
+
+    fn record_sync_received(&self, peer_id: &str) {
+        let now = macwinsync_core::now_ms();
+        *self.last_sync.lock().unwrap() = (now, "received".to_string());
+        self.peer_last_sync
+            .lock()
+            .unwrap()
+            .insert(peer_id.to_string(), (now, "received".to_string()));
+        self.push_log(
+            "info",
+            format!("received clipboard from peer {}", short_id(peer_id)),
+        );
+    }
+
     /// Look up a paired device by certificate fingerprint.
     fn paired_by_fingerprint(&self, fp: &str) -> Option<macwinsync_core::store::PairedDevice> {
         self.store
@@ -216,20 +316,6 @@ struct LogEntry {
 
 const MAX_LOG_ENTRIES: usize = 200;
 
-/// RAII decrement of the per-peer live-connection count: created when
-/// an inbound sync connection is identified, dropped when it ends
-/// (including every early return after that point).
-struct PeerLiveGuard {
-    state: Arc<AppState>,
-    peer_id: String,
-}
-
-impl Drop for PeerLiveGuard {
-    fn drop(&mut self) {
-        self.state.unmark_peer_live(&self.peer_id);
-    }
-}
-
 /// Addresses for display: IPv4 only. A machine usually has a pile of
 /// IPv6 link-local (fe80::) addresses — one per interface — which are
 /// unreadable noise in the UI, and LAN sync prefers IPv4 anyway.
@@ -256,6 +342,8 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let peers = state.peers.lock().unwrap().clone();
     let live = state.peer_live.lock().unwrap().clone();
     let probes = state.peer_probe.lock().unwrap().clone();
+    let peer_syncs = state.peer_last_sync.lock().unwrap().clone();
+    let (last_sync_ms, last_sync_kind) = state.last_sync.lock().unwrap().clone();
     // The one real LAN address (default-route interface), if known.
     let primary = macwinsync_core::discovery::primary_local_ip();
     Status {
@@ -269,6 +357,8 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             .into_iter()
             .map(|d| {
                 let (reachable, checked_at_ms) = probes.get(&d.id).copied().unwrap_or((false, 0));
+                let (last_sync_ms, last_sync_kind) =
+                    peer_syncs.get(&d.id).cloned().unwrap_or((0, String::new()));
                 PairedDeviceInfo {
                     addresses: {
                         // IPv4 only, same-LAN-segment addresses first.
@@ -290,6 +380,8 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
                     connected: live.contains_key(&d.id),
                     reachable,
                     checked_at_ms,
+                    last_sync_ms,
+                    last_sync_kind,
                     name: d.name,
                     id: d.id,
                     last_seen_ms: d.last_seen_ms,
@@ -303,7 +395,9 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             Some(ip) => vec![ip.to_string()],
             None => display_ips(macwinsync_core::discovery::local_addresses().into_iter()),
         },
-        live_connections: state.sync_connections.load(Ordering::Relaxed),
+        last_sync_ms,
+        last_sync_kind,
+        queued: state.outbox_depth.load(Ordering::Relaxed),
         sync_folder: state
             .sync_folder
             .lock()
@@ -559,6 +653,10 @@ fn main() {
         peer_probe: Mutex::new(HashMap::new()),
         probing: AtomicBool::new(false),
         logs: Mutex::new(VecDeque::new()),
+        conns: Mutex::new(HashMap::new()),
+        last_sync: Mutex::new((0, String::new())),
+        peer_last_sync: Mutex::new(HashMap::new()),
+        outbox_depth: AtomicUsize::new(0),
     });
     state.push_log(
         "info",
@@ -578,6 +676,15 @@ fn main() {
     spawn_pairing_listener(state.clone());
     // Background: reachability probe every 30 s (connection status).
     spawn_probe_loop(state.clone());
+    // First probe soon after startup, so device states resolve in
+    // ~2 s instead of waiting for the first 30 s tick.
+    {
+        let probe_state = state.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            probe_all(&probe_state);
+        });
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -733,16 +840,18 @@ fn spawn_sync_loop(state: Arc<AppState>) {
     spawn_tls_server(state);
 }
 
-/// Sender worker (finding 3 / NEW-3): one persistent TLS connection per
+/// Sender worker (finding 3 / NEW-3): one shared TLS connection per
 /// paired peer, `hello` on a fresh connect, and a **per-peer** outbox
 /// queue (bounded at 10 envelopes) retried independently. A stuck or
 /// offline peer stalls only its own queue — it can no longer wedge the
 /// whole worker (head-of-line blocking) or block delivery to healthy
 /// peers, and a retry never re-sends to peers that already received it.
+///
+/// The connection lives in the shared map (`state.conns`), so the
+/// sender writes on the same stream the reader thread reads from —
+/// one connection carries traffic both ways.
 fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envelope>) {
     std::thread::spawn(move || {
-        let mut connections: HashMap<String, macwinsync_core::transport::TlsClientStream> =
-            HashMap::new();
         let mut queues: HashMap<String, VecDeque<Envelope>> = HashMap::new();
         // Earliest ms at which the next attempt to a peer may run.
         // NEW-3: recorded at attempt END with a 5 s backoff on failure.
@@ -759,20 +868,36 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     for peer in &paired {
                         let q = queues.entry(peer.id.clone()).or_default();
                         if q.len() >= OUTBOX_CAP {
+                            // Drop the oldest; net outbox depth unchanged.
                             q.pop_front();
+                        } else {
+                            state.outbox_depth.fetch_add(1, Ordering::SeqCst);
                         }
                         q.push_back(env.clone());
                     }
                     // Prune state for peers that are no longer paired.
                     let ids: std::collections::HashSet<&str> =
                         paired.iter().map(|d| d.id.as_str()).collect();
-                    queues.retain(|id, _| ids.contains(id.as_str()));
+                    let mut dropped = 0usize;
+                    queues.retain(|id, q| {
+                        if ids.contains(id.as_str()) {
+                            true
+                        } else {
+                            dropped += q.len();
+                            false
+                        }
+                    });
+                    if dropped > 0 {
+                        state.outbox_depth.fetch_sub(dropped, Ordering::SeqCst);
+                    }
                     next_attempt.retain(|id, _| ids.contains(id.as_str()));
-                    let before: Vec<String> = connections.keys().cloned().collect();
-                    connections.retain(|id, _| ids.contains(id.as_str()));
-                    for id in before {
-                        if !connections.contains_key(&id) {
-                            state.unmark_peer_live(&id);
+                    let conn_ids: Vec<String> =
+                        state.conns.lock().unwrap().keys().cloned().collect();
+                    for id in conn_ids {
+                        if !ids.contains(id.as_str()) {
+                            if let Some(c) = state.get_conn(&id) {
+                                state.drop_conn(&id, &c);
+                            }
                         }
                     }
                 }
@@ -792,57 +917,40 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     Some(a) if !a.is_empty() => a.clone(),
                     _ => continue, // not discovered yet; keep queued
                 };
-                if !connections.contains_key(peer_id) {
-                    // The trust store is read only when actually
-                    // connecting, not on every 200 ms loop iteration.
-                    let pems = state.store.peer_cert_pems().unwrap_or_default();
-                    let pem_refs: Vec<&str> = pems.iter().map(|s| s.as_str()).collect();
-                    let config = match build_client_config(&state.identity, &pem_refs) {
-                        Ok(c) => Arc::new(c),
-                        Err(e) => {
-                            eprintln!("MacWinSync: client TLS config failed: {e}");
-                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
-                            continue;
-                        }
-                    };
-                    match connect_to_peer(&config, &addrs) {
-                        Some(mut stream) => {
-                            let hello =
-                                Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
-                            if send_envelope(&mut stream, &hello).is_err() {
+                let conn = match state.get_conn(peer_id) {
+                    Some(c) => c,
+                    None => match connect_and_register(&state, peer_id, &addrs) {
+                        Some(c) => c,
+                        // Lost a registration race? The winner is live.
+                        None => match state.get_conn(peer_id) {
+                            Some(c) => c,
+                            None => {
+                                // Stale address? Drop it so the next attempt
+                                // retries after re-discovery (finding 12).
+                                state.peers.lock().unwrap().remove(peer_id);
                                 next_attempt
                                     .insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
                                 continue;
                             }
-                            connections.insert(peer_id.clone(), stream);
-                            state.mark_peer_live(peer_id);
-                            state.touch_peer_seen(peer_id);
-                        }
-                        None => {
-                            // Stale address? Drop it so the next attempt
-                            // retries after re-discovery (finding 12).
-                            state.peers.lock().unwrap().remove(peer_id);
-                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
-                            continue;
-                        }
-                    }
-                }
-                let stream = connections.get_mut(peer_id).unwrap();
+                        },
+                    },
+                };
                 let is_clipboard = queue.front().unwrap().msg_type == MessageType::ClipboardText;
-                match send_envelope(stream, queue.front().unwrap()) {
+                let sent = {
+                    let mut guard = conn.lock().unwrap();
+                    send_envelope(&mut *guard, queue.front().unwrap())
+                };
+                match sent {
                     Ok(()) => {
                         queue.pop_front();
+                        state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                         next_attempt.insert(peer_id.clone(), 0);
                         if is_clipboard {
-                            state.push_log(
-                                "info",
-                                format!("sent clipboard to peer {}", short_id(peer_id)),
-                            );
+                            state.record_sync_sent(peer_id);
                         }
                     }
                     Err(_) => {
-                        connections.remove(peer_id);
-                        state.unmark_peer_live(peer_id);
+                        state.drop_conn(peer_id, &conn);
                         next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
                     }
                 }
@@ -907,8 +1015,11 @@ fn spawn_tls_server(state: Arc<AppState>) {
                     }
                     let _ = stream.get_ref().set_read_timeout(Some(SYNC_READ_TIMEOUT));
                     std::thread::spawn(move || {
-                        handle_sync_connection(&state, &mut stream);
-                        state.sync_connections.fetch_sub(1, Ordering::SeqCst);
+                        // The reader thread owns the cap decrement when
+                        // it spawns; otherwise the count drops here.
+                        if !handle_sync_connection(&state, stream) {
+                            state.sync_connections.fetch_sub(1, Ordering::SeqCst);
+                        }
                     });
                 }
                 Err(e) => {
@@ -930,68 +1041,148 @@ fn spawn_tls_server(state: Arc<AppState>) {
 /// NEW-1: the first envelope is read BEFORE fingerprinting. The TLS
 /// handshake only runs on first I/O, so `peer_certificates()` is `None`
 /// until then; fingerprinting first dropped every connection.
+/// One accepted sync connection. The peer is identified by the
+/// certificate fingerprint from the TLS handshake (finding 11), and
+/// every envelope's `origin` must match that peer — a paired peer cannot
+/// spoof another peer's origin.
+///
+/// The first envelope is read BEFORE fingerprinting. The TLS
+/// handshake only runs on first I/O, so `peer_certificates()` is `None`
+/// until then; fingerprinting first dropped every connection.
+///
+/// Returns true when a reader thread was spawned for this connection.
+/// The caller must then NOT decrement the connection cap — the reader
+/// does it when the connection ends.
 fn handle_sync_connection(
     state: &Arc<AppState>,
-    stream: &mut macwinsync_core::transport::TlsServerStream,
-) {
+    mut stream: macwinsync_core::transport::TlsServerStream,
+) -> bool {
     // First envelope drives the TLS handshake.
-    let first = match recv_envelope(stream) {
+    let first = match recv_envelope(&mut stream) {
         Ok(Some(env)) => env,
-        _ => return,
+        _ => return false,
     };
     let peer_fp = match peer_fingerprint(stream.conn.peer_certificates()) {
         Some(fp) => fp,
-        None => return,
+        None => return false,
     };
     let peer = match state.paired_by_fingerprint(&peer_fp) {
         Some(p) => p,
         None => {
             eprintln!("MacWinSync: sync connection from unpaired fingerprint; dropping");
-            return;
+            return false;
         }
     };
     // The first envelope must be Hello from this peer.
     if first.msg_type != MessageType::Hello || first.origin != peer.id {
         eprintln!("MacWinSync: bad Hello from {}; dropping", peer.id);
-        return;
+        return false;
     }
-    // This peer is live now, and was just seen: record both so the
-    // status window can show real connection state (not just the
-    // pairing time).
-    state.mark_peer_live(&peer.id);
-    let _live_guard = PeerLiveGuard {
-        state: state.clone(),
-        peer_id: peer.id.clone(),
-    };
-    state.touch_peer_seen(&peer.id);
-    let mut clipboard = match SystemClipboard::new() {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("MacWinSync: clipboard unavailable: {e}");
-            return;
-        }
-    };
-    loop {
-        match recv_envelope(stream) {
-            Ok(Some(env)) => {
-                if env.origin != peer.id {
-                    eprintln!("MacWinSync: envelope origin mismatch; dropping");
-                    continue;
+    // Short read timeout before handing the stream to the reader
+    // thread (same 500 ms bound as outbound connections, so the
+    // sender worker never waits long to write).
+    let _ = stream
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)));
+    // Move the stream into the shared connection map (first wins) and
+    // let the reader thread own all further reads. The sender worker
+    // writes to the same connection — one connection, both directions.
+    let shared: SharedConn = Arc::new(Mutex::new(Box::new(stream)));
+    if !state.register_conn(&peer.id, shared.clone()) {
+        // We already have a connection to this peer (usually our own
+        // outbound one) — drop the duplicate.
+        return false;
+    }
+    spawn_conn_reader(state.clone(), peer.id, shared, true);
+    true
+}
+
+/// Reader thread for one shared connection (inbound or outbound).
+/// Applies every envelope the peer sends on this connection — this is
+/// what makes a single connection bidirectional: the dialling side no
+/// longer has to wait for the peer to dial back. Reuses the same
+/// `recv_envelope` + engine logic the old inbound handler used.
+fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn, accepted: bool) {
+    std::thread::spawn(move || {
+        let mut clipboard = match SystemClipboard::new() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("MacWinSync: clipboard unavailable: {e}");
+                state.drop_conn(&peer_id, &conn);
+                if accepted {
+                    state.sync_connections.fetch_sub(1, Ordering::SeqCst);
                 }
-                let now = macwinsync_core::now_ms();
-                let text = state.engine.lock().unwrap().on_remote(&env, now);
-                if let Some(text) = text {
-                    let _ = clipboard.set_text(&text);
-                    state.push_log(
-                        "info",
-                        format!("received clipboard from peer {}", short_id(&peer.id)),
-                    );
-                }
+                return;
             }
-            Ok(None) => break,
-            Err(_) => break,
+        };
+        loop {
+            let env = {
+                let mut guard = conn.lock().unwrap();
+                recv_envelope(&mut *guard)
+            };
+            match env {
+                Ok(Some(env)) => {
+                    if env.origin != peer_id {
+                        eprintln!("MacWinSync: envelope origin mismatch; dropping");
+                        continue;
+                    }
+                    let now = macwinsync_core::now_ms();
+                    let text = state.engine.lock().unwrap().on_remote(&env, now);
+                    if let Some(text) = text {
+                        let _ = clipboard.set_text(&text);
+                        state.record_sync_received(&peer_id);
+                    }
+                }
+                Ok(None) => break, // clean EOF: peer closed the connection
+                Err(e) if macwinsync_core::transport::is_read_timeout(&e) => continue,
+                Err(_) => break, // reset / TLS failure: drop the connection
+            }
         }
+        state.drop_conn(&peer_id, &conn);
+        if accepted {
+            state.sync_connections.fetch_sub(1, Ordering::SeqCst);
+        }
+    });
+}
+
+/// Dial a peer, say hello, and register the connection (first wins).
+/// Returns the registered connection, or None if the dial failed or
+/// another connection to this peer already exists.
+fn connect_and_register(
+    state: &Arc<AppState>,
+    peer_id: &str,
+    addrs: &[SocketAddr],
+) -> Option<SharedConn> {
+    if let Some(c) = state.get_conn(peer_id) {
+        return Some(c);
     }
+    // The trust store is read only when actually connecting, not on
+    // every 200 ms loop iteration.
+    let pems = state.store.peer_cert_pems().unwrap_or_default();
+    let pem_refs: Vec<&str> = pems.iter().map(|s| s.as_str()).collect();
+    let config = match build_client_config(&state.identity, &pem_refs) {
+        Ok(c) => Arc::new(c),
+        Err(e) => {
+            eprintln!("MacWinSync: client TLS config failed: {e}");
+            return None;
+        }
+    };
+    let mut stream = connect_to_peer(&config, addrs)?;
+    // Short read timeout: the reader thread polls under the connection
+    // lock, and the sender worker must never wait long to write.
+    let _ = stream
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(500)));
+    let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
+    if send_envelope(&mut stream, &hello).is_err() {
+        return None;
+    }
+    let shared: SharedConn = Arc::new(Mutex::new(Box::new(stream)));
+    if !state.register_conn(peer_id, shared.clone()) {
+        return None; // another connection won the race; drop ours
+    }
+    spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone(), false);
+    Some(shared)
 }
 
 /// Build a TLS server config from the currently paired peers' certs
