@@ -1,0 +1,138 @@
+# MacWinSync
+
+Seamless clipboard sync + folder sync between macOS and Windows, over your
+own Wi-Fi. No server, no cloud, no account.
+
+- **v0.1 (this release):** LAN device discovery (mDNS), pairing with a
+  6-digit code, encrypted clipboard **text** sync (copy on one machine,
+  paste on the other — no manual send), tray app, background, lightweight.
+  The sync folder `~/Documents/MacWinSync` is created on first run.
+- **v0.2 (planned):** folder sync + clipboard images.
+
+Inspired by LocalSend (LAN discovery + direct transfer, no server) and
+KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
+from either project.
+
+## How it works
+
+```
+Mac ──mDNS──► Windows          (discovery, _macwinsync._tcp.local)
+Mac ──pair──► Windows          (TOFU-TLS :53319, 6-digit code encrypted
+                                 inside the TLS channel, explicit accept
+                                 inside a 60 s window opened from the
+                                 tray menu or status window)
+Mac ══TLS════ Windows          (sync channel :53318, TLS 1.3, mutual TLS)
+```
+
+Each device generates a self-signed certificate at first run. Its SHA-256
+fingerprint is its identity. Pairing pins both fingerprints; afterwards
+only pinned peers can open a TLS connection. See [DESIGN.md](DESIGN.md).
+
+Clipboard sync loop prevention: content hash + origin device id +
+timestamp, 150 ms debounce, last-write-wins on simultaneous copies,
+pause/resume from the tray.
+
+## Repository layout
+
+```
+Cargo.toml                  workspace
+crates/macwinsync-core/     pure-Rust sync engine (no GUI deps)
+  src/
+    device.rs               identity: self-signed cert + fingerprint
+    crypto.rs               pairing codes
+    protocol.rs             length-prefixed JSON framing
+    sync.rs                 loop prevention / debounce / last-write-wins
+    clipboard.rs            Clipboard trait + MockClipboard
+    discovery.rs            mDNS discovery
+    transport.rs            TLS 1.3 (mutual, pinned) + pairing handshake
+    store.rs                device id + paired devices (atomic JSON)
+    syncfolder.rs           create ~/Documents/MacWinSync
+  tests/sync_two_engines.rs end-to-end: two engines over loopback TLS
+apps/desktop/               Tauri v2 tray app (macOS + Windows)
+  src/index.html            status page + pairing form
+  src-tauri/src/main.rs     tray menu, watcher, discovery, TLS server
+.github/workflows/ci.yml    core tests (Linux) + macOS/Windows builds
+```
+
+## Build
+
+Prerequisites: Rust stable (rustup), Node.js 18+ (Tauri CLI via npx or
+`cargo install tauri-cli`).
+
+```sh
+# Core only (compiles and tests on Linux, macOS and Windows)
+cargo test -p macwinsync-core
+
+# Desktop app (macOS / Windows only — see below)
+cd apps/desktop
+cargo tauri build
+```
+
+### Installers
+
+- macOS: `.dmg` from the CI release job (or `cargo tauri build` locally).
+- Windows: `.msi`/`.exe` (NSIS) from the CI release job.
+- macOS: the CI builds a **universal** (arm64 + x86_64) `.dmg`. The dmg
+  is **unsigned** (no Apple Developer identity in v0.1), so Gatekeeper
+  blocks the first launch: right-click the app → Open → Open, once;
+  afterwards it launches normally.
+
+On first run the app asks for nothing: it creates its data dir
+(macOS `~/Library/Application Support/MacWinSync`, Windows
+`%APPDATA%\MacWinSync`) and the folder `~/Documents/MacWinSync`.
+
+## Pairing two machines
+
+1. Install MacWinSync on both machines and connect both to the same Wi-Fi.
+2. On machine B, tray menu → **Allow pairing for 60s** (this opens the
+   status window and shows a fresh 6-digit code — the code changes every
+   time you open the window).
+3. On machine A, open the status window (tray → Show status), enter B's
+   IP and B's 6-digit code, click **Pair**.
+4. Done. Copy text on A, paste on B — and vice versa. No further clicks.
+
+If pairing fails: check both machines are on the same Wi-Fi (not a guest
+network), VPNs are off or set to allow LAN traffic, and the Windows/macOS
+firewall allows MacWinSync (ports 53318/53319 TCP, mDNS UDP 5353).
+
+## Test on two machines
+
+1. Pair the machines as above.
+2. On the Mac, copy a sentence. On Windows, paste it into Notepad.
+3. On Windows, copy a different sentence. On the Mac, paste it into Notes.
+4. Copy on both at the same time: the later copy wins on both sides.
+5. Tray → Pause sync: copies no longer cross over; Resume restores it.
+
+## What was NOT built / tested here (honest status)
+
+- macOS and Windows binaries were **not** built or tested on the Linux
+  development VM: the Tauri app needs macOS/Windows SDKs and, on Linux,
+  GTK/WebKit dev headers. Those headers cannot be installed on this VM:
+  `apt-get install libgtk-3-dev` fails with held broken packages because
+  the image pins `libzstd1` to a custom `1.5.5+dfsg2-2build1.1+hatch2`
+  build, which conflicts with Ubuntu's `libzstd-dev`
+  (`= 1.5.5+dfsg2-2build1.1`). Downgrading a system library to work
+  around this was deliberately not attempted. `cargo check
+  -p macwinsync-desktop` fails at the `gdk-sys` build script
+  (`Package gdk-3.0 was not found`). `cargo test
+  -p macwinsync-core` is the gate that runs here and in CI.
+- The desktop app is built by GitHub Actions on `macos-latest` and
+  `windows-latest` runners (see `.github/workflows/ci.yml`).
+- Real clipboard behaviour on macOS/Windows (arboard) is exercised only
+  through the `MockClipboard` in tests here; verify steps 2–5 above on
+  real machines after the first CI build.
+
+## Security notes (v0.1)
+
+- LAN-only. The pairing code is shown on the receiving device's status
+  window; the receiving user must open the 60 s pairing window. The code
+  travels inside a TLS session (TOFU verifiers), never in plaintext, and
+  is rotated every time the window is opened and after every successful
+  pairing. After 5 wrong guesses the window closes. After pairing, trust
+  is the pinned certificate fingerprint — a different device cannot
+  impersonate a paired peer, and every envelope's `origin` is checked
+  against the TLS-authenticated peer. Do not pair on untrusted public
+  Wi-Fi: a 6-digit code is still only 1M possibilities.
+- Clipboard contents cross the LAN encrypted (TLS 1.3), but anything you
+  copy — including passwords — is synced while sync is on. Use Pause sync
+  when copying secrets.
