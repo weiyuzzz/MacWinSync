@@ -154,6 +154,22 @@ el('change_folder').onclick = async () => {
     refresh();
   } catch (e) { out.textContent = 'Could not change folder: ' + e; }
 };
+el('browse_folder').onclick = async () => {
+  if (!invoke) return;
+  const out = el('folder_result');
+  try {
+    const resolved = await invoke('pick_sync_folder');
+    el('folder_in').value = resolved;
+    out.textContent = 'Sync folder changed to ' + resolved +
+      '. Existing files were not moved; folder sync (v0.2) will use the new location.';
+    refresh();
+  } catch (e) {
+    // Cancelling the dialog is not an error worth showing.
+    if (String(e) !== 'no folder selected') {
+      out.textContent = 'Could not change folder: ' + e;
+    }
+  }
+};
 el('pair').onclick = async () => {
   const ip = el('ip').value.trim();
   const code = el('code_in').value.trim();
