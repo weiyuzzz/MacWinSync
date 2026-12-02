@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  core-test:
+    name: Core tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test core
+        run: cargo test -p macwinsync-core --locked
+      - name: Lint core
+        run: cargo clippy -p macwinsync-core --locked -- -D warnings
+
+  build-macos:
+    name: Build macOS app
+    runs-on: macos-latest
+    needs: core-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Lint desktop
+        run: cargo clippy -p macwinsync-desktop --locked -- -D warnings
+      - name: Build universal app
+        run: |
+          cd apps/desktop
+          cargo tauri build --target universal-apple-darwin
+      - name: Upload dmg
+        uses: actions/upload-artifact@v4
+        with:
+          name: macwinsync-macos
+          path: apps/desktop/src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
+
+  build-windows:
+    name: Build Windows app
+    runs-on: windows-latest
+    needs: core-test
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Lint desktop
+        run: cargo clippy -p macwinsync-desktop --locked -- -D warnings
+      - name: Build app
+        run: |
+          cd apps/desktop
+          cargo tauri build
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: macwinsync-windows
+          path: apps/desktop/src-tauri/target/release/bundle/nsis/*.exe
