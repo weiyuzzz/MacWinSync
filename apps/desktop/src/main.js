@@ -172,3 +172,44 @@ refresh();
 // The pairing countdown ring ticks once a second; refresh() is cheap
 // (two local invokes) and also keeps the paired list and status fresh.
 setInterval(refresh, 1000);
+
+// The log view polls separately: newest first, max 200 entries kept.
+async function refreshLogs() {
+  if (!invoke) return;
+  try {
+    const logs = await invoke('get_logs');
+    const box = el('log_list');
+    box.textContent = '';
+    if (!logs.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'No logs yet.';
+      box.appendChild(p);
+      return;
+    }
+    for (const e of logs.slice().reverse()) {
+      const row = document.createElement('div');
+      row.className = 'log-row';
+      const time = document.createElement('span');
+      time.className = 'log-time';
+      time.textContent = new Date(e.ts_ms).toLocaleTimeString();
+      const level = document.createElement('span');
+      level.className = 'log-level ' + e.level;
+      level.textContent = e.level;
+      const msg = document.createElement('span');
+      msg.className = 'log-msg';
+      msg.textContent = e.message;
+      row.appendChild(time);
+      row.appendChild(level);
+      row.appendChild(msg);
+      box.appendChild(row);
+    }
+  } catch (e) { /* status window is best-effort */ }
+}
+el('clear_logs').onclick = async () => {
+  if (!invoke) return;
+  try { await invoke('clear_logs'); } catch (e) { /* best-effort */ }
+  refreshLogs();
+};
+refreshLogs();
+setInterval(refreshLogs, 2000);
