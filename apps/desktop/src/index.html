@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>MacWinSync</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 24px; color: #222; }
+  h1 { font-size: 18px; }
+  h2 { font-size: 15px; margin-top: 24px; }
+  p, label { color: #555; }
+  input { padding: 6px; margin: 4px 0; }
+  button { padding: 6px 12px; margin: 4px 4px 4px 0; }
+  .code { font-size: 28px; font-weight: bold; letter-spacing: 6px; font-family: monospace; }
+  .muted { color: #888; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>MacWinSync v0.1</h1>
+<p id="device" class="muted">Loading…</p>
+<p>Sync folder: <code>~/Documents/MacWinSync</code> (folder sync arrives in v0.2).</p>
+<p>Paired devices: <span id="paired">—</span></p>
+<p>
+  <button id="pause">Pause sync</button>
+  <button id="refresh">Refresh</button>
+</p>
+
+<h2>Your pairing code</h2>
+<p>Show this code to the other device. It changes every time you open
+a pairing window, and is only valid for 60 seconds.</p>
+<p><span class="code" id="code">—— ——</span></p>
+<button id="allow">Allow pairing for 60s</button>
+<p id="allow_result" class="muted"></p>
+
+<h2>Pair a device</h2>
+<p>On the other device, open the tray menu and choose
+“Allow pairing for 60s”, then enter its IP and the 6-digit code it shows:</p>
+<label>Peer IP <input id="ip" placeholder="192.168.1.5"></label><br>
+<label>Code <input id="code_in" placeholder="123456" maxlength="6"></label><br>
+<button id="pair">Pair</button>
+<p id="result"></p>
+
+<script src="main.js"></script>
+</body>
+</html>
