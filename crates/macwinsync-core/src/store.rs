@@ -21,6 +21,14 @@ pub struct PairedDevice {
     pub last_seen_ms: u64,
 }
 
+/// User settings, currently only the sync folder override.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct SyncSettings {
+    /// Custom sync folder; None means the default `~/Documents/MacWinSync`.
+    #[serde(default)]
+    pub sync_folder: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     dir: PathBuf,
@@ -122,6 +130,19 @@ impl Store {
     pub fn save_device(&self, rec: &DeviceRecord) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(rec)?;
         self.atomic_write("device.json", &bytes)
+    }
+
+    /// Load user settings; missing file means defaults.
+    pub fn load_settings(&self) -> Result<SyncSettings> {
+        match self.read("settings.json")? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(SyncSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &SyncSettings) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(settings)?;
+        self.atomic_write("settings.json", &bytes)
     }
 
     pub fn load_paired(&self) -> Result<Vec<PairedDevice>> {
