@@ -337,6 +337,21 @@ pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>
     }
 }
 
+/// True when a transport error is just a socket read timeout (no data
+/// yet), not a real failure. `Error` erases `io::ErrorKind`, so this
+/// matches the OS message text: EAGAIN is "os error 11" on Linux,
+/// "os error 35" on macOS, and WSAEWOULDBLOCK "os error 10035" on
+/// Windows. Reader threads poll with a short read timeout and must
+/// not drop the connection on idle.
+pub fn is_read_timeout(e: &Error) -> bool {
+    let m = e.0.as_str();
+    m.contains("os error 11")
+        || m.contains("os error 35")
+        || m.contains("os error 10035")
+        || m.contains("Resource temporarily unavailable")
+        || m.contains("timed out")
+}
+
 // ---------------------------------------------------------------------------
 // Pairing handshake (TLS-TOFU, pairing port)
 // ---------------------------------------------------------------------------
@@ -487,6 +502,28 @@ mod tests {
             DeviceIdentity::generate("MacA").unwrap(),
             DeviceIdentity::generate("WinB").unwrap(),
         )
+    }
+
+    #[test]
+    fn is_read_timeout_matches_egain_on_all_desktop_oses() {
+        // Linux EAGAIN (11), macOS EAGAIN (35), Windows WSAEWOULDBLOCK (10035).
+        assert!(is_read_timeout(&Error(
+            "Resource temporarily unavailable (os error 11)".to_string()
+        )));
+        assert!(is_read_timeout(&Error(
+            "Resource temporarily unavailable (os error 35)".to_string()
+        )));
+        assert!(is_read_timeout(&Error(
+            "A non-blocking socket operation could not be completed immediately. (os error 10035)"
+                .to_string()
+        )));
+        // Real failures must not be mistaken for timeouts.
+        assert!(!is_read_timeout(&Error(
+            "Connection reset by peer (os error 104)".to_string()
+        )));
+        assert!(!is_read_timeout(&Error(
+            "frame too large: 99999999".to_string()
+        )));
     }
 
     #[test]
