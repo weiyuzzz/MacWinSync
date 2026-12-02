@@ -52,6 +52,27 @@ pub fn sort_addresses(addrs: &mut [std::net::IpAddr]) {
     });
 }
 
+/// This machine's own LAN addresses (loopback excluded), IPv4 first.
+///
+/// Shown in the status window so the user can read off the IP to type
+/// on the other device when pairing. Best-effort: on any error it
+/// returns an empty list instead of failing.
+pub fn local_addresses() -> Vec<std::net::IpAddr> {
+    let mut addrs: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
+        .map(|ifaces| {
+            ifaces
+                .into_iter()
+                .filter(|iface| !iface.addr.ip().is_loopback())
+                .map(|iface| iface.addr.ip())
+                .collect()
+        })
+        .unwrap_or_default();
+    addrs.sort();
+    addrs.dedup();
+    sort_addresses(&mut addrs);
+    addrs
+}
+
 /// Build the TXT properties we advertise.
 pub fn txt_properties(id: &str, fingerprint: &str) -> Vec<(String, String)> {
     vec![
@@ -181,6 +202,13 @@ impl Drop for Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_never_includes_loopback() {
+        for addr in local_addresses() {
+            assert!(!addr.is_loopback(), "loopback leaked: {addr}");
+        }
+    }
 
     #[test]
     fn sort_addresses_prefers_ipv4_over_link_local_v6() {
