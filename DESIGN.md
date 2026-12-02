@@ -1,0 +1,226 @@
+# MacWinSync — DESIGN.md (v0.1)
+
+## Goal
+Seamless clipboard TEXT sync + LAN device pairing between macOS and Windows,
+background tray app, lightweight. Folder sync is v0.2; v0.1 only creates the
+folder.
+
+## Non-goals (v0.1)
+- Folder sync, clipboard images/files, remote (non-LAN) sync, cloud relay,
+  multi-device mesh (each device syncs to all its paired peers, but there
+  is no peer-to-peer relay between two peers that are not paired),
+  mobile apps.
+
+## Architecture
+
+```
+apps/desktop (Tauri v2 tray app, macOS + Windows)
+  └─ crates/macwinsync-core (pure Rust, std threads, no GUI deps)
+       ├─ device     — device id, identity (self-signed cert), fingerprint
+       ├─ crypto     — pairing-code derivation, fingerprint pinning
+       ├─ protocol   — length-prefixed JSON envelope framing
+       ├─ sync       — loop prevention, debounce, last-write-wins
+       ├─ clipboard  — Clipboard trait + MockClipboard (tests);
+       │              real impl via arboard (macOS/Windows native)
+       ├─ discovery  — mDNS `_macwinsync._tcp` (mdns-sd)
+       ├─ transport  — TLS 1.3 server/client, mTLS, pinned fingerprints
+       ├─ store      — device id + paired devices (JSON, atomic write)
+       └─ syncfolder — ensure ~/Documents/MacWinSync exists
+```
+
+The core has no Tauri dependency, so it compiles and tests on Linux.
+The desktop app is a thin shell: tray menu, status, pairing UI, and it
+drives `SyncEngine` on background threads. Clipboard watching on each OS
+uses the native clipboard (arboard); the core never touches the OS clipboard
+directly in tests — it talks to the `Clipboard` trait.
+
+## Transport & security (decision)
+
+- **TLS 1.3 via rustls, mutual TLS.** Each device generates a self-signed
+  X.509 certificate at first run (rcgen, **ECDSA P-256** — `KeyPair::generate()`
+  defaults to P-256, not Ed25519 — CN = device id) and stores cert +
+  private key in its local data dir.
+- **Fingerprint pinning, not a CA.** Fingerprint = SHA-256 of the DER cert.
+  The sync channel uses **standard rustls/webpki verification with the
+  pinned self-signed certs as trust anchors** — there is no custom
+  verifier. A self-signed cert that is byte-identical to a trust anchor
+  validates under webpki, which is exactly how pairing pins it. (Note:
+  rcgen's default params do NOT mark the cert as a CA cert; that is fine
+  for this shape and must not be "fixed" by adding a CA constraint.)
+  No expiry or hostname checks — the cert is an identity key, not a web
+  cert.
+- **Pairing with a 6-digit code, over TLS.** The pairing handshake runs on
+  port 53319 inside a TLS session with trust-on-first-use verifiers on
+  both sides (any parseable cert is accepted, but its handshake signature
+  is verified with webpki, so the peer must hold the private key). The
+  6-digit code therefore travels **encrypted**, never in plaintext — a
+  passive LAN observer cannot steal it. To pair, the user opens the
+  60-second pairing window on the *receiving* device (tray menu -> "Allow
+  pairing for 60s", or the status window) and, on the initiating device,
+  types the receiving device's code (shown in its status window). The
+  receiver accepts only if the code matches its own displayed code AND
+  the window is open; it then pins the initiator's fingerprint (taken
+  from the TLS peer certificate, not from the JSON payload), and the
+  initiator pins the receiver's fingerprint the same way. After pairing,
+  both sides pin each other; later connections require an exact
+  fingerprint match, otherwise the handshake is rejected.
+- **Code rotation + rate limiting.** The code is regenerated every time
+  the pairing window is opened and after every successful pairing, so a
+  code seen once cannot be reused later. Failed attempts are counted;
+  after 5 failures the window is force-closed. (A 6-digit code is still
+  only 1M possibilities — do not pair on untrusted public Wi-Fi.)
+- **Origin binding.** After the TLS handshake the server fingerprints
+  the peer certificate, looks the peer up in the paired store, and
+  requires every envelope's `origin` to equal that peer's id. A paired
+  peer cannot spoof another peer's origin. A `hello` envelope with the
+  peer's origin is required first on every sync connection.
+- **Discovery via mDNS** (`_macwinsync._tcp.local`, TXT: `id`,
+  `fp` = first 16 hex chars of fingerprint, `port`). Discovery only
+  advertises; it never trusts — trust comes from the pairing code + pinning.
+  The service is registered with no explicit IP and `enable_addr_auto`,
+  so the mDNS daemon tracks interface addresses itself (the old UDP probe
+  to 8.8.8.8 broke on offline LANs / VPN-as-default-route). Resolved
+  addresses are tried IPv4-first; IPv6 link-local without a scope id is
+  last. `ServiceRemoved` evicts stale peers, so a peer that renews its
+  DHCP lease is re-discovered instead of staying stale.
+- **No server, no cloud.** LAN-only. VPNs that break LAN multicast/broadcast
+  will break discovery (documented in README).
+
+## Protocol (framing)
+
+Length-prefixed frames over the TLS stream:
+
+```
+[u32 BE length][UTF-8 JSON envelope, length bytes]
+```
+
+Envelope:
+
+```json
+{"v":1,"type":"clipboard_text","origin":"<device-id>","seq":42,
+ "ts_ms":1796200000000,"text":"...","hash":"<sha256 hex of text>"}
+```
+
+Message types: `hello`, `ping`, `clipboard_text`, `bye`. `hello` is
+sent first on every sync connection (it binds the connection to the
+peer's origin); `ping`/`bye` are reserved and currently unused.
+Max frame: 4 MiB; a text clipboard over 1 MiB is dropped silently by
+the sync engine, not synced.
+Max frame: 4 MiB (v0.1 text only; a text clipboard over 1 MiB is rejected
+by the sync engine with a warning, not synced).
+
+## Clipboard sync — loop prevention & conflicts
+
+- Every clipboard change is hashed (SHA-256 of UTF-8 text). A bounded
+  seen-set (last 128 hashes, 10 min TTL) suppresses re-application.
+- When the engine writes received text to the local clipboard it marks
+  the resulting local change as "own echo" (same hash) and ignores it.
+- Incoming text is ignored when `origin == self_id`.
+- **Debounce:** local changes are coalesced for 150 ms before sending.
+- **Last-write-wins:** each text carries `ts_ms` (sender wall clock).
+  Apply an incoming text only if its hash is unseen AND
+  `(ts_ms, origin)` is greater than the last applied `(ts_ms, origin)`
+  in lexicographic order. Simultaneous copies resolve deterministically.
+  A local send also records the watermark, so a stale remote copy (e.g.
+  from a clock-skewed peer) cannot overwrite a newer local copy.
+- **Hash is recomputed on receipt:** the hash in an incoming envelope is
+  never trusted — a wrong hash would poison the seen-set and cause an
+  echo re-send.
+- **Sending:** a dedicated sender worker thread owns one persistent TLS
+  connection per paired peer (3 s connect timeout, 10 s read/write
+  timeouts on the client socket, so each stall against a peer that
+  accepts TCP but never handshakes is bounded to ~10 s; a failed peer
+  is then backed off 5 s measured from attempt end (the clock is
+  re-read at each failure site — a stale loop-start timestamp would
+  give a 10 s stall zero effective backoff), so it cannot monopolise
+  the single worker thread and starve healthy peers), sends `hello`
+  on a fresh
+  connect, and retries failed envelopes from a **per-peer** outbox
+  queue (bounded at 10 envelopes each) instead of silently dropping
+  them. A stuck peer stalls only its own queue; delivery to healthy
+  peers is never blocked behind it. Envelopes go to **all**
+  paired-and-discovered peers, not just the first.
+- **Pause:** a paused engine neither sends nor applies; local changes
+  made while paused are not retroactively sent (documented behaviour).
+
+## Persistence
+
+Local data dir (per OS, via `dirs` semantics, implemented locally):
+- macOS: `~/Library/Application Support/MacWinSync/`
+- Windows: `%APPDATA%\MacWinSync\`
+- Linux (dev only): `~/.local/share/macwinsync/`
+
+Files: `device.json` (`{id, name}`), `identity.pem` + `identity_key.pem`,
+`paired.json` (`[{id, name, fingerprint, last_seen_ms}]`),
+`<peer-id>.pem` (each paired peer's certificate, needed for the TLS
+trust store).
+Writes are atomic (unique temp file — pid + ms + random + a process
+counter — + file fsync + rename + directory fsync (Unix only; errors
+ignored); the private key is written 0600 before the rename). Stale `.tmp` files from crashed
+runs are cleaned up when the store is opened. The identity is validated on load
+(cert parses, key parses, key matches cert); a corrupt/mismatched pair
+is regenerated with a loud log line instead of silently breaking every
+pairing. A paired peer whose cert is missing or unparseable is skipped
+with a warning when building the trust store — one bad PEM cannot kill
+sync for all peers. Device ids are validated as UUIDs at pairing time
+(an unsanitised id was previously usable as a path component).
+
+## Sync folder (v0.1)
+
+On first run, create `~/Documents/MacWinSync` (both OSes) if missing.
+No watching, no transfer in v0.1. README states this explicitly.
+
+## Tray app (desktop)
+
+- A small status window (tray -> "Show status") hosts the pairing form
+  and shows this device's pairing code, device name/id, paired devices
+  and pause state. It is hidden at startup; there is no always-visible
+  main window. (Earlier drafts had no window at all, which made pairing
+  impossible — the pairing form and code were unreachable.)
+- Tray menu: Show status, Pause sync / Resume sync (label flips),
+  Show pairing code (opens the status window — `println!` is invisible
+  in a GUI app), Allow pairing for 60s, Open sync folder, Quit.
+- Auto-start (macOS LaunchAgent plist, Windows registry Run key) is
+  **not implemented in v0.1**; earlier drafts claimed otherwise. Planned
+  for v0.2.
+- The sync server caps concurrent connections (16), sets a 60 s idle
+  read timeout on accepted connections, and sleeps briefly on accept
+  errors instead of spinning. The pairing listener has the same 16
+  connection cap.
+- **Handshake ordering (gotcha):** `peer_certificates()` is `None`
+  until the TLS handshake runs, and the handshake only runs on first
+  I/O. The sync server therefore reads the first envelope *before*
+  fingerprinting the peer and enforcing the Hello-first/origin check;
+  fingerprinting first dropped every connection.
+- The status window's JavaScript lives in an external `src/main.js`
+  (the CSP `default-src 'self'` blocks inline scripts). It invokes
+  commands via `window.__TAURI_INTERNALS__.invoke` (falling back to
+  `window.__TAURI__.core.invoke`; `app.withGlobalTauri` is true).
+  `src-tauri/capabilities/default.json` grants `core:default` on
+  window `main`. The five app commands need no explicit ACL entry:
+  with no `AppManifest` configured, Tauri allows custom (non-plugin)
+  commands from the local origin by default (only remote origins are
+  blocked). There is no `core:invoke` permission in Tauri 2.13 — an
+  earlier draft listed one, and it broke the build.
+- `show_pairing_code` returns "" when no pairing window is open, so a
+  dead code is never displayed as valid; the live code is never logged.
+
+## Testing strategy
+
+- Core unit tests: framing round-trip + oversize rejection, pairing-code
+  derivation/verification, loop prevention, debounce/last-write-wins,
+  store round-trip + atomicity, sync-folder creation.
+- Integration test (core): two `SyncEngine`s over a loopback TLS channel
+  with mock clipboards — A copies, B receives; B copies, A receives;
+  no echo loop (bounded steps).
+- Desktop app: NOT compiled on this Linux VM (no GTK/WebKit dev headers);
+  built by GitHub Actions on macOS + Windows runners. See README § "What
+  was NOT built/tested here".
+
+## Open questions / v0.2
+- Clipboard images (PNG) + file-clipboard (paths need the file first).
+- Folder sync: chunked transfer, conflict rename, delete propagation.
+- Auto-start (macOS LaunchAgent, Windows Run key).
+- Device name: uses the real hostname API (`hostname` crate), not env
+  vars — launchd/GUI launches do not set `HOSTNAME`, so every Mac fell
+  back to the same name.
