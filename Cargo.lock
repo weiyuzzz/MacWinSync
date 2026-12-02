@@ -2062,6 +2062,7 @@ dependencies = [
  "base64 0.22.1",
  "dirs 6.0.0",
  "hostname",
+ "if-addrs",
  "mdns-sd",
  "rand",
  "rcgen",
