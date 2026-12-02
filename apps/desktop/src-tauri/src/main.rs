@@ -45,12 +45,29 @@ const MAX_PAIRING_FAILURES: u32 = 5;
 const OUTBOX_CAP: usize = 10;
 
 #[derive(Debug, Clone, Serialize)]
+struct PairedDeviceInfo {
+    name: String,
+    /// Full device id; the UI shows the first 8 chars.
+    id: String,
+    /// ms since the peer was last seen (pairing or sync connect).
+    last_seen_ms: u64,
+    /// Socket addresses learned via discovery, IPv4 first.
+    addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct Status {
     device_id: String,
     device_name: String,
     paused: bool,
-    paired: Vec<String>,
+    paired: Vec<PairedDeviceInfo>,
     sync_folder: String,
+    /// Seconds left on the current pairing window, 0 when closed.
+    pairing_seconds_left: u64,
+    /// This machine's LAN addresses, IPv4 first.
+    local_addresses: Vec<String>,
+    /// Live sync connections right now.
+    live_connections: usize,
 }
 
 struct AppState {
@@ -93,6 +110,9 @@ impl AppState {
 
 #[tauri::command]
 fn get_status(state: State<'_, Arc<AppState>>) -> Status {
+    let now = macwinsync_core::now_ms();
+    let seconds_left = state.pairing_open_until.lock().unwrap().saturating_sub(now) / 1000;
+    let peers = state.peers.lock().unwrap();
     Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -102,11 +122,25 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             .load_paired()
             .unwrap_or_default()
             .into_iter()
-            .map(|d| d.name)
+            .map(|d| PairedDeviceInfo {
+                addresses: peers
+                    .get(&d.id)
+                    .map(|addrs| addrs.iter().map(|a| a.ip().to_string()).collect())
+                    .unwrap_or_default(),
+                name: d.name,
+                id: d.id,
+                last_seen_ms: d.last_seen_ms,
+            })
             .collect(),
         sync_folder: macwinsync_core::device::default_sync_folder()
             .to_string_lossy()
             .into_owned(),
+        pairing_seconds_left: seconds_left,
+        local_addresses: macwinsync_core::discovery::local_addresses()
+            .iter()
+            .map(|a| a.to_string())
+            .collect(),
+        live_connections: state.sync_connections.load(Ordering::Relaxed),
     }
 }
 
@@ -226,10 +260,12 @@ fn main() {
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
             // this device's pairing code. Hidden at startup; opened from
-            // the tray menu.
+            // the tray menu. The window and the tray share the app icon.
+            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
             let _window =
                 WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
                     .title("MacWinSync")
+                    .icon(icon.clone())?
                     .inner_size(480.0, 640.0)
                     .visible(false)
                     .build()?;
@@ -260,7 +296,6 @@ fn main() {
                     &quit_item,
                 ],
             )?;
-            let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
             let _tray = TrayIconBuilder::with_id("main")
                 .icon(icon)
                 .tooltip("MacWinSync")
