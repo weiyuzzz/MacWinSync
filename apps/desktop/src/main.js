@@ -49,27 +49,28 @@ function renderPaired(list) {
       : 'address unknown';
     meta.textContent = 'ID ' + d.id + ' · ' + addr +
       ' · last seen ' + relTime(d.last_seen_ms);
+    const sync = document.createElement('div');
+    sync.className = 'meta';
+    sync.textContent = d.last_sync_ms
+      ? 'last sync: ' + d.last_sync_kind + ' ' + relTime(d.last_sync_ms)
+      : 'last sync: never';
     left.appendChild(name);
     left.appendChild(meta);
+    left.appendChild(sync);
     const right = document.createElement('div');
     right.className = 'st';
     const pill = document.createElement('span');
-    // Live connection beats the last probe: connected > reachable >
-    // offline > unknown (never probed yet).
+    // Three states only: a live connection, reachable but idle, or
+    // unreachable. No timestamps in the pill.
     if (d.connected) {
       pill.className = 'pill ok';
-      pill.textContent = 'connected';
-    } else if (d.checked_at_ms) {
-      if (d.reachable) {
-        pill.className = 'pill';
-        pill.textContent = 'reachable · checked ' + relTime(d.checked_at_ms);
-      } else {
-        pill.className = 'pill bad';
-        pill.textContent = 'offline · checked ' + relTime(d.checked_at_ms);
-      }
-    } else {
+      pill.textContent = 'Online';
+    } else if (d.reachable) {
       pill.className = 'pill';
-      pill.textContent = 'unknown';
+      pill.textContent = 'Idle';
+    } else {
+      pill.className = 'pill bad';
+      pill.textContent = 'Offline';
     }
     right.appendChild(pill);
     row.appendChild(left);
@@ -103,9 +104,30 @@ async function refresh() {
     // Don't clobber what the user is typing.
     if (document.activeElement !== folderIn) folderIn.value = s.sync_folder;
     const pill = el('device');
-    pill.textContent = s.paused ? 'paused' : 'syncing';
-    pill.classList.toggle('paused', !!s.paused);
-    el('live_conn').textContent = String(s.live_connections ?? 0);
+    // Status state machine, highest priority first: paused, queued
+    // work, recent activity, online devices, not paired, offline.
+    const online = (s.paired || []).filter((d) => d.connected).length;
+    const lastSync = s.last_sync_ms || 0;
+    if (s.paused) {
+      pill.textContent = 'Paused';
+      pill.className = 'pill paused';
+    } else if ((s.queued || 0) > 0) {
+      pill.textContent = 'Syncing · ' + s.queued + ' queued';
+      pill.className = 'pill';
+    } else if (lastSync && Date.now() - lastSync < 30000) {
+      pill.textContent = 'Syncing';
+      pill.className = 'pill';
+    } else if (online > 0) {
+      pill.textContent = 'Idle · ' + online + (online > 1 ? ' devices online' : ' device online');
+      pill.className = 'pill ok';
+    } else if (!(s.paired || []).length) {
+      pill.textContent = 'Not paired';
+      pill.className = 'pill';
+    } else {
+      pill.textContent = 'Offline';
+      pill.className = 'pill bad';
+    }
+    el('linked_peers').textContent = online + ' / ' + (s.paired || []).length;
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
     renderPaired(s.paired || []);
     const code = await invoke('show_pairing_code');
