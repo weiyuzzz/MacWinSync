@@ -103,6 +103,14 @@
   .peer .st { flex-shrink: 0; }
   .muted { color: var(--muted); font-size: 13px; }
   #result { font-size: 14px; min-height: 1.2em; }
+  .log-list { max-height: 180px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
+  .log-row { display: flex; gap: 8px; padding: 4px 0; border-top: 1px solid var(--border); }
+  .log-row:first-child { border-top: none; }
+  .log-time { color: var(--muted); flex-shrink: 0; }
+  .log-level { font-weight: 700; flex-shrink: 0; width: 40px; color: var(--accent); }
+  .log-level.warn { color: #c2410c; }
+  .log-level.error { color: #b91c1c; }
+  .log-msg { word-break: break-word; }
 </style>
 </head>
 <body>
@@ -164,6 +172,12 @@
   <label>Code <input id="code_in" placeholder="123456" maxlength="6"></label>
   <button id="pair" class="primary">Pair</button>
   <p id="result"></p>
+</div>
+
+<div class="card">
+  <h2>Logs</h2>
+  <div id="log_list" class="log-list"><p class="muted">No logs yet.</p></div>
+  <button id="clear_logs" class="secondary">Clear logs</button>
 </div>
 
 <script src="main.js"></script>
