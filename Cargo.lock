@@ -2080,6 +2080,7 @@ name = "macwinsync-desktop"
 version = "0.1.0"
 dependencies = [
  "macwinsync-core",
+ "rustls",
  "serde",
  "serde_json",
  "tauri",
@@ -3624,6 +3625,7 @@ dependencies = [
  "gtk",
  "heck",
  "http",
+ "image",
  "jni",
  "libc",
  "log",
