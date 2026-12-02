@@ -16,7 +16,7 @@ use macwinsync_core::discovery::{Discovery, DiscoveryEvent};
 use macwinsync_core::protocol::{Envelope, MessageType};
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::SyncEngine;
-use macwinsync_core::syncfolder::ensure_sync_folder;
+use macwinsync_core::syncfolder::ensure_sync_folder_for;
 use macwinsync_core::transport::{
     accept_tls, build_client_config, build_server_config, build_tofu_server_config,
     connect_tls_timeout, handle_pair_request, peer_fingerprint, pin_peer_from_response,
@@ -26,7 +26,8 @@ use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -53,6 +54,12 @@ struct PairedDeviceInfo {
     last_seen_ms: u64,
     /// Socket addresses learned via discovery, IPv4 first.
     addresses: Vec<String>,
+    /// A sync connection to this peer is open right now.
+    connected: bool,
+    /// Last reachability probe said the peer answers (TLS + hello).
+    reachable: bool,
+    /// ms of the last reachability probe, 0 if never probed.
+    checked_at_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,11 +98,56 @@ struct AppState {
     sync_connections: AtomicUsize,
     /// Live pairing connections, for the cap (NEW-4).
     pairing_connections: AtomicUsize,
+    /// Effective sync folder (settings override or the default).
+    sync_folder: Mutex<PathBuf>,
+    /// Live sync connections per peer id (inbound + outbound).
+    peer_live: Mutex<HashMap<String, usize>>,
+    /// Last reachability probe per peer id: (reachable, checked_at_ms).
+    peer_probe: Mutex<HashMap<String, (bool, u64)>>,
+    /// True while a probe pass is running (debounce).
+    probing: AtomicBool,
 }
 
 impl AppState {
     fn is_paused(&self) -> bool {
         self.engine.lock().unwrap().is_paused()
+    }
+
+    /// Record that a sync connection to this peer just opened.
+    fn mark_peer_live(&self, peer_id: &str) {
+        *self
+            .peer_live
+            .lock()
+            .unwrap()
+            .entry(peer_id.to_string())
+            .or_insert(0) += 1;
+    }
+
+    /// Record that a sync connection to this peer just closed.
+    fn unmark_peer_live(&self, peer_id: &str) {
+        let mut live = self.peer_live.lock().unwrap();
+        if let Some(n) = live.get_mut(peer_id) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                live.remove(peer_id);
+            }
+        }
+    }
+
+    /// Refresh a peer's last-seen time to now (a sync connection just
+    /// opened to or from it), so the status window shows when it was
+    /// last actually reachable instead of only the pairing time.
+    fn touch_peer_seen(&self, peer_id: &str) {
+        if let Some(mut d) = self
+            .store
+            .load_paired()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.id == peer_id)
+        {
+            d.last_seen_ms = macwinsync_core::now_ms();
+            let _ = self.store.upsert_paired(d);
+        }
     }
 
     /// Look up a paired device by certificate fingerprint.
@@ -108,11 +160,27 @@ impl AppState {
     }
 }
 
+/// RAII decrement of the per-peer live-connection count: created when
+/// an inbound sync connection is identified, dropped when it ends
+/// (including every early return after that point).
+struct PeerLiveGuard {
+    state: Arc<AppState>,
+    peer_id: String,
+}
+
+impl Drop for PeerLiveGuard {
+    fn drop(&mut self) {
+        self.state.unmark_peer_live(&self.peer_id);
+    }
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let now = macwinsync_core::now_ms();
     let seconds_left = state.pairing_open_until.lock().unwrap().saturating_sub(now) / 1000;
-    let peers = state.peers.lock().unwrap();
+    let peers = state.peers.lock().unwrap().clone();
+    let live = state.peer_live.lock().unwrap().clone();
+    let probes = state.peer_probe.lock().unwrap().clone();
     Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -122,26 +190,59 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             .load_paired()
             .unwrap_or_default()
             .into_iter()
-            .map(|d| PairedDeviceInfo {
-                addresses: peers
-                    .get(&d.id)
-                    .map(|addrs| addrs.iter().map(|a| a.ip().to_string()).collect())
-                    .unwrap_or_default(),
-                name: d.name,
-                id: d.id,
-                last_seen_ms: d.last_seen_ms,
+            .map(|d| {
+                let (reachable, checked_at_ms) = probes.get(&d.id).copied().unwrap_or((false, 0));
+                PairedDeviceInfo {
+                    addresses: peers
+                        .get(&d.id)
+                        .map(|addrs| addrs.iter().map(|a| a.ip().to_string()).collect())
+                        .unwrap_or_default(),
+                    connected: live.contains_key(&d.id),
+                    reachable,
+                    checked_at_ms,
+                    name: d.name,
+                    id: d.id,
+                    last_seen_ms: d.last_seen_ms,
+                }
             })
             .collect(),
-        sync_folder: macwinsync_core::device::default_sync_folder()
-            .to_string_lossy()
-            .into_owned(),
         pairing_seconds_left: seconds_left,
         local_addresses: macwinsync_core::discovery::local_addresses()
             .iter()
             .map(|a| a.to_string())
             .collect(),
         live_connections: state.sync_connections.load(Ordering::Relaxed),
+        sync_folder: state
+            .sync_folder
+            .lock()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned(),
     }
+}
+
+/// Change the sync folder: validate the path, create it, persist the
+/// override in settings, and update the running state. Existing files
+/// are NOT moved — v0.2 folder sync will use the new location.
+#[tauri::command]
+fn set_sync_folder(state: State<'_, Arc<AppState>>, path: String) -> Result<String, String> {
+    let path = PathBuf::from(path.trim());
+    if path.as_os_str().is_empty() {
+        return Err("folder path is empty".to_string());
+    }
+    if !path.is_absolute() {
+        return Err("folder path must be absolute".to_string());
+    }
+    macwinsync_core::syncfolder::ensure_sync_folder_at(&path).map_err(|e| e.to_string())?;
+    let settings = macwinsync_core::store::SyncSettings {
+        sync_folder: Some(path.clone()),
+    };
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    *state.sync_folder.lock().unwrap() = path.clone();
+    Ok(path.to_string_lossy().into_owned())
 }
 
 #[tauri::command]
@@ -218,13 +319,73 @@ fn request_pairing(
     Ok(true)
 }
 
+/// Trigger an immediate reachability probe (Refresh button). The probe
+/// runs in the background; results flow through the next `get_status`
+/// poll. A probe already in progress is not duplicated.
+#[tauri::command]
+fn refresh_peer_status(state: State<'_, Arc<AppState>>) {
+    let state = state.inner().clone();
+    std::thread::spawn(move || probe_all(&state));
+}
+
+/// Probe every paired peer once: TLS-connect + hello, then close.
+/// A peer with a live connection already counts as reachable.
+/// Records (reachable, checked_at_ms) per peer in `peer_probe`.
+fn probe_all(state: &Arc<AppState>) {
+    if state.probing.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let peers = state.store.load_paired().unwrap_or_default();
+    for peer in &peers {
+        let live = state.peer_live.lock().unwrap().contains_key(&peer.id);
+        let reachable = live || probe_peer(state, &peer.id);
+        state
+            .peer_probe
+            .lock()
+            .unwrap()
+            .insert(peer.id.clone(), (reachable, macwinsync_core::now_ms()));
+    }
+    state.probing.store(false, Ordering::SeqCst);
+}
+
+/// Reachability check for one peer: connect with TOFU-TLS, send a
+/// hello, close. Uses the same connect path as the sender worker, so
+/// a success here means a real sync would work.
+fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+    let addrs = match state.peers.lock().unwrap().get(peer_id) {
+        Some(a) if !a.is_empty() => a.clone(),
+        _ => return false,
+    };
+    let pems = state.store.peer_cert_pems().unwrap_or_default();
+    let pem_refs: Vec<&str> = pems.iter().map(|s| s.as_str()).collect();
+    let config = match build_client_config(&state.identity, &pem_refs) {
+        Ok(c) => Arc::new(c),
+        Err(_) => return false,
+    };
+    let Some(mut stream) = connect_to_peer(&config, &addrs) else {
+        return false;
+    };
+    let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
+    send_envelope(&mut stream, &hello).is_ok()
+}
+
+/// Background probe loop: re-check every paired peer every 30 s, so
+/// the status window shows fresh connection state without the user
+/// having to press Refresh.
+fn spawn_probe_loop(state: Arc<AppState>) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(30));
+        probe_all(&state);
+    });
+}
+
 fn main() {
     let name = default_device_name();
     let store = Store::new(macwinsync_core::device::data_dir());
     let identity = store
         .identity_or_create(&name)
         .expect("failed to load/create device identity");
-    let sync_folder = ensure_sync_folder().expect("failed to create sync folder");
+    let sync_folder = ensure_sync_folder_for(&store).expect("failed to create sync folder");
     println!("MacWinSync: sync folder {}", sync_folder.display());
 
     let state = Arc::new(AppState {
@@ -239,6 +400,10 @@ fn main() {
         pause_item: Mutex::new(None),
         sync_connections: AtomicUsize::new(0),
         pairing_connections: AtomicUsize::new(0),
+        sync_folder: Mutex::new(sync_folder),
+        peer_live: Mutex::new(HashMap::new()),
+        peer_probe: Mutex::new(HashMap::new()),
+        probing: AtomicBool::new(false),
     });
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
@@ -247,6 +412,8 @@ fn main() {
     spawn_discovery(state.clone(), identity.clone());
     // Background: TLS pairing listener (accepts only inside the 60 s window).
     spawn_pairing_listener(state.clone());
+    // Background: reachability probe every 30 s (connection status).
+    spawn_probe_loop(state.clone());
 
     tauri::Builder::default()
         .manage(state)
@@ -255,7 +422,9 @@ fn main() {
             set_paused,
             allow_pairing,
             show_pairing_code,
-            request_pairing
+            request_pairing,
+            set_sync_folder,
+            refresh_peer_status
         ])
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
@@ -333,7 +502,8 @@ fn main() {
                 }
             }
             "folder" => {
-                let path = macwinsync_core::device::default_sync_folder();
+                let state: State<'_, Arc<AppState>> = app.state();
+                let path = state.sync_folder.lock().unwrap().clone();
                 #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("open").arg(&path).spawn();
                 #[cfg(target_os = "windows")]
@@ -430,7 +600,13 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                         paired.iter().map(|d| d.id.as_str()).collect();
                     queues.retain(|id, _| ids.contains(id.as_str()));
                     next_attempt.retain(|id, _| ids.contains(id.as_str()));
+                    let before: Vec<String> = connections.keys().cloned().collect();
                     connections.retain(|id, _| ids.contains(id.as_str()));
+                    for id in before {
+                        if !connections.contains_key(&id) {
+                            state.unmark_peer_live(&id);
+                        }
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
@@ -471,6 +647,8 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                                 continue;
                             }
                             connections.insert(peer_id.clone(), stream);
+                            state.mark_peer_live(peer_id);
+                            state.touch_peer_seen(peer_id);
                         }
                         None => {
                             // Stale address? Drop it so the next attempt
@@ -489,6 +667,7 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     }
                     Err(_) => {
                         connections.remove(peer_id);
+                        state.unmark_peer_live(peer_id);
                         next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
                     }
                 }
@@ -601,6 +780,15 @@ fn handle_sync_connection(
         eprintln!("MacWinSync: bad Hello from {}; dropping", peer.id);
         return;
     }
+    // This peer is live now, and was just seen: record both so the
+    // status window can show real connection state (not just the
+    // pairing time).
+    state.mark_peer_live(&peer.id);
+    let _live_guard = PeerLiveGuard {
+        state: state.clone(),
+        peer_id: peer.id.clone(),
+    };
+    state.touch_peer_seen(&peer.id);
     let mut clipboard = match SystemClipboard::new() {
         Ok(c) => c,
         Err(e) => {
