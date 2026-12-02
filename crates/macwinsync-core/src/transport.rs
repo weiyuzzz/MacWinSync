@@ -1,0 +1,739 @@
+//! Encrypted transport (TLS 1.3, mutual TLS) + pairing handshake.
+//!
+//! Trust model (see DESIGN.md):
+//! - Every device has a self-signed cert. Its SHA-256 fingerprint is its
+//!   identity.
+//! - Pairing runs over TLS with trust-on-first-use verifiers (finding 5):
+//!   the 6-digit code travels inside the encrypted channel, never in
+//!   plaintext. The receiver accepts only if the code matches its own
+//!   displayed code AND the user opened the 60 s pairing window. On
+//!   accept, both sides pin each other's certificate fingerprint (taken
+//!   from the TLS peer certificate, not from the JSON payload).
+//! - The sync channel is TLS with the pinned certs as trust anchors
+//!   (standard rustls/webpki verification, no custom verifier). A peer
+//!   whose cert is not pinned cannot connect at all.
+
+use crate::crypto::PairingCode;
+use crate::device::CERT_DNS_NAME;
+use crate::device::{fingerprint_of_der, pem_to_der, private_key_from_pem};
+use crate::protocol::{decode, encode, Envelope};
+use crate::store::{PairedDevice, Store};
+use crate::{err, Error, Result};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified};
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+use rustls::{DigitallySignedStruct, SignatureScheme};
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Default ports (IANA-unassigned, in the LocalSend neighbourhood).
+pub const SYNC_PORT: u16 = 53318;
+pub const PAIRING_PORT: u16 = 53319;
+
+// ---------------------------------------------------------------------------
+// TOFU verifiers (pairing only): accept any parseable certificate, but
+// still verify its handshake signature with webpki, so the peer must hold
+// the corresponding private key. Trust is established by the pairing code
+// + explicit accept, and afterwards by pinning the fingerprint.
+// ---------------------------------------------------------------------------
+
+fn verify_peer_signature(
+    cert: &CertificateDer<'_>,
+    message: &[u8],
+    dss: &DigitallySignedStruct,
+) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+    let alg: &dyn rustls::pki_types::SignatureVerificationAlgorithm = match dss.scheme {
+        SignatureScheme::ECDSA_NISTP256_SHA256 => webpki::ring::ECDSA_P256_SHA256,
+        SignatureScheme::ECDSA_NISTP384_SHA384 => webpki::ring::ECDSA_P384_SHA384,
+        SignatureScheme::ED25519 => webpki::ring::ED25519,
+        // RSA peers are not supported by TOFU pairing in v0.1: all
+        // MacWinSync identities are ECDSA P-256 (see device.rs).
+        _ => {
+            return Err(rustls::Error::General(
+                "unsupported signature scheme".into(),
+            ))
+        }
+    };
+    let end_entity = webpki::EndEntityCert::try_from(cert)
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    end_entity
+        .verify_signature(alg, message, dss.signature())
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadSignature))?;
+    Ok(HandshakeSignatureValid::assertion())
+}
+
+const TOFU_SCHEMES: &[SignatureScheme] = &[
+    SignatureScheme::ECDSA_NISTP256_SHA256,
+    SignatureScheme::ECDSA_NISTP384_SHA384,
+    SignatureScheme::ED25519,
+];
+
+#[derive(Debug)]
+struct AcceptAnyServerVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        // Parseable cert required; trust is decided by the pairing code.
+        webpki::EndEntityCert::try_from(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_peer_signature(cert, message, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_peer_signature(cert, message, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        TOFU_SCHEMES.to_vec()
+    }
+}
+
+#[derive(Debug)]
+struct AcceptAnyClientVerifier;
+
+impl ClientCertVerifier for AcceptAnyClientVerifier {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<ClientCertVerified, rustls::Error> {
+        webpki::EndEntityCert::try_from(end_entity).map_err(|_| {
+            rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
+        })?;
+        Ok(ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_peer_signature(cert, message, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        verify_peer_signature(cert, message, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        TOFU_SCHEMES.to_vec()
+    }
+}
+
+/// TOFU server config for the pairing port: any parseable client cert.
+pub fn build_tofu_server_config(
+    identity: &crate::device::DeviceIdentity,
+) -> Result<rustls::ServerConfig> {
+    let cfg = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(Arc::new(AcceptAnyClientVerifier))
+        .with_single_cert(
+            vec![cert_der(&identity.cert_pem)?],
+            private_key_from_pem(&identity.key_pem)?,
+        )
+        .map_err(|e| err(format!("TOFU server config failed: {e}")))?;
+    Ok(cfg)
+}
+
+/// TOFU client config for pairing: any parseable server cert.
+pub fn build_tofu_client_config(
+    identity: &crate::device::DeviceIdentity,
+) -> Result<rustls::ClientConfig> {
+    let cfg = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerVerifier))
+        .with_client_auth_cert(
+            vec![cert_der(&identity.cert_pem)?],
+            private_key_from_pem(&identity.key_pem)?,
+        )
+        .map_err(|e| err(format!("TOFU client config failed: {e}")))?;
+    Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// TLS config from pinned certificates (sync channel)
+// ---------------------------------------------------------------------------
+
+fn root_store_from_pems(pems: &[&str]) -> Result<rustls::RootCertStore> {
+    let mut store = rustls::RootCertStore::empty();
+    for pem in pems {
+        // Finding 10: one corrupt PEM must not kill the trust store for
+        // every other peer — skip it with a loud warning.
+        match pem_to_der(pem) {
+            Ok(der) => {
+                if let Err(e) = store.add(CertificateDer::from(der)) {
+                    eprintln!("MacWinSync: trust store add failed: {e}");
+                }
+            }
+            Err(e) => eprintln!("MacWinSync: skipping unparseable peer cert: {e}"),
+        }
+    }
+    Ok(store)
+}
+
+fn cert_der(pem: &str) -> Result<CertificateDer<'static>> {
+    Ok(CertificateDer::from(pem_to_der(pem)?))
+}
+
+/// Server config used only to validate that a stored cert and key match
+/// (fails on mismatch). No client auth is required for this check.
+pub fn build_validation_server_config(
+    identity: &crate::device::DeviceIdentity,
+) -> Result<rustls::ServerConfig> {
+    let cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert_der(&identity.cert_pem)?],
+            private_key_from_pem(&identity.key_pem)?,
+        )
+        .map_err(|e| err(format!("validation server config failed: {e}")))?;
+    Ok(cfg)
+}
+
+/// Server config: requires a client cert whose cert is in `pinned_pems`.
+pub fn build_server_config(
+    identity: &crate::device::DeviceIdentity,
+    pinned_pems: &[&str],
+) -> Result<rustls::ServerConfig> {
+    let store = root_store_from_pems(pinned_pems)?;
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(store))
+        .build()
+        .map_err(|e| err(format!("client verifier build failed: {e}")))?;
+    let cfg = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![cert_der(&identity.cert_pem)?],
+            private_key_from_pem(&identity.key_pem)?,
+        )
+        .map_err(|e| err(format!("server config failed: {e}")))?;
+    Ok(cfg)
+}
+
+/// Client config: trusts only certs in `pinned_pems`, presents our cert.
+pub fn build_client_config(
+    identity: &crate::device::DeviceIdentity,
+    pinned_pems: &[&str],
+) -> Result<rustls::ClientConfig> {
+    let store = root_store_from_pems(pinned_pems)?;
+    let cfg = rustls::ClientConfig::builder()
+        .with_root_certificates(store)
+        .with_client_auth_cert(
+            vec![cert_der(&identity.cert_pem)?],
+            private_key_from_pem(&identity.key_pem)?,
+        )
+        .map_err(|e| err(format!("client config failed: {e}")))?;
+    Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// Framed envelopes over a TLS stream
+// ---------------------------------------------------------------------------
+
+pub type TlsServerStream = rustls::StreamOwned<rustls::ServerConnection, TcpStream>;
+pub type TlsClientStream = rustls::StreamOwned<rustls::ClientConnection, TcpStream>;
+
+pub fn accept_tls(
+    listener: &TcpListener,
+    config: Arc<rustls::ServerConfig>,
+) -> Result<TlsServerStream> {
+    let (stream, _addr) = listener.accept()?;
+    let conn = rustls::ServerConnection::new(config)
+        .map_err(|e| err(format!("TLS server connection failed: {e}")))?;
+    Ok(rustls::StreamOwned::new(conn, stream))
+}
+
+pub fn connect_tls(
+    addr: &std::net::SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+) -> Result<TlsClientStream> {
+    connect_tls_timeout(addr, config, Duration::from_secs(10))
+}
+
+/// TLS connect with an explicit timeout (finding 3): plain
+/// `TcpStream::connect` can block for the OS TCP timeout.
+pub fn connect_tls_timeout(
+    addr: &std::net::SocketAddr,
+    config: Arc<rustls::ClientConfig>,
+    timeout: Duration,
+) -> Result<TlsClientStream> {
+    let stream = TcpStream::connect_timeout(addr, timeout)?;
+    let server_name = ServerName::try_from(CERT_DNS_NAME)
+        .map_err(|e| err(format!("invalid server name: {e}")))?;
+    let conn = rustls::ClientConnection::new(config, server_name)
+        .map_err(|e| err(format!("TLS client connection failed: {e}")))?;
+    Ok(rustls::StreamOwned::new(conn, stream))
+}
+
+/// Fingerprint of the peer certificate presented in the TLS handshake, if
+/// any. Used to bind the app-layer origin to the authenticated peer
+/// (finding 11).
+pub fn peer_fingerprint(certs: Option<&[CertificateDer<'_>]>) -> Option<String> {
+    certs
+        .and_then(|c| c.first())
+        .map(|der| fingerprint_of_der(der.as_ref()))
+}
+
+pub fn send_envelope<S: Read + Write>(stream: &mut S, env: &Envelope) -> Result<()> {
+    let frame = encode(env)?;
+    stream.write_all(&frame)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Read one envelope, blocking. Returns None on clean EOF.
+pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>> {
+    let mut len_buf = [0u8; 4];
+    match stream.read_exact(&mut len_buf) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len > crate::protocol::MAX_FRAME_BYTES {
+        return Err(Error(format!("frame too large: {len}")));
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf)?;
+    let mut full = len_buf.to_vec();
+    full.extend_from_slice(&buf);
+    match decode(&full)? {
+        Some((env, _)) => Ok(Some(env)),
+        None => Err(err("incomplete frame from peer")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pairing handshake (TLS-TOFU, pairing port)
+// ---------------------------------------------------------------------------
+
+fn validate_device_id(id: &str) -> Result<()> {
+    uuid::Uuid::parse_str(id)
+        .map(|_| ())
+        .map_err(|_| err(format!("device id is not a UUID: {id}")))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingRequest {
+    pub device_id: String,
+    pub name: String,
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairingResponse {
+    pub accepted: bool,
+    pub device_id: String,
+    pub name: String,
+}
+
+impl PairingRequest {
+    pub fn new(identity: &crate::device::DeviceIdentity, code: &PairingCode) -> Self {
+        Self {
+            device_id: identity.id.clone(),
+            name: identity.name.clone(),
+            code: code.as_str().to_string(),
+        }
+    }
+}
+
+/// Send a pairing request over a TOFU-TLS connection to `addr` and wait
+/// for the response. Returns the response, the peer's certificate
+/// fingerprint, and the peer's certificate DER — all authenticated by
+/// the TLS handshake. The code never travels in plaintext (finding 5).
+pub fn send_pair_request_tls(
+    addr: &std::net::SocketAddr,
+    identity: &crate::device::DeviceIdentity,
+    req: &PairingRequest,
+) -> Result<(PairingResponse, String, Vec<u8>)> {
+    let config = Arc::new(build_tofu_client_config(identity)?);
+    let mut stream = connect_tls_timeout(addr, config, Duration::from_secs(10))?;
+    stream
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_secs(120)))?;
+    let line = serde_json::to_string(req)? + "\n";
+    stream.write_all(line.as_bytes())?;
+    stream.flush()?;
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match stream.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                buf.push(byte[0]);
+                if buf.len() > 64 * 1024 {
+                    return Err(err("pairing response too large"));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let resp: PairingResponse = serde_json::from_slice(&buf)?;
+    let certs = stream
+        .conn
+        .peer_certificates()
+        .ok_or_else(|| err("pairing peer presented no certificate"))?;
+    let der = certs
+        .first()
+        .ok_or_else(|| err("pairing peer presented no certificate"))?;
+    let fingerprint = fingerprint_of_der(der.as_ref());
+    Ok((resp, fingerprint, der.as_ref().to_vec()))
+}
+
+/// Handle an incoming pairing request. `peer_fingerprint` and
+/// `peer_cert_der` come from the TLS handshake, not from the JSON
+/// payload. `accept` is the receiving user's explicit decision. On
+/// accept, the requester is pinned in the store (cert written *before*
+/// the paired record, finding 9).
+pub fn handle_pair_request(
+    store: &Store,
+    identity: &crate::device::DeviceIdentity,
+    req: &PairingRequest,
+    peer_fingerprint: &str,
+    peer_cert_der: &[u8],
+    accept: bool,
+) -> Result<PairingResponse> {
+    validate_device_id(&req.device_id)?;
+    if !accept {
+        return Ok(PairingResponse {
+            accepted: false,
+            device_id: identity.id.clone(),
+            name: identity.name.clone(),
+        });
+    }
+    let cert_pem = crate::device::der_to_pem(peer_cert_der);
+    store.save_peer_cert(&req.device_id, &cert_pem)?;
+    store.upsert_paired(PairedDevice {
+        id: req.device_id.clone(),
+        name: req.name.clone(),
+        fingerprint: peer_fingerprint.to_string(),
+        last_seen_ms: crate::now_ms(),
+    })?;
+    Ok(PairingResponse {
+        accepted: true,
+        device_id: identity.id.clone(),
+        name: identity.name.clone(),
+    })
+}
+
+/// After receiving an accepted pairing response, pin the peer using the
+/// fingerprint and cert authenticated by the TLS handshake.
+pub fn pin_peer_from_response(
+    store: &Store,
+    resp: &PairingResponse,
+    peer_fingerprint: &str,
+    peer_cert_der: &[u8],
+) -> Result<()> {
+    if !resp.accepted {
+        return Err(err("pairing was rejected by the other device"));
+    }
+    validate_device_id(&resp.device_id)?;
+    let cert_pem = crate::device::der_to_pem(peer_cert_der);
+    store.save_peer_cert(&resp.device_id, &cert_pem)?;
+    store.upsert_paired(PairedDevice {
+        id: resp.device_id.clone(),
+        name: resp.name.clone(),
+        fingerprint: peer_fingerprint.to_string(),
+        last_seen_ms: crate::now_ms(),
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::DeviceIdentity;
+    use crate::protocol::MessageType;
+
+    fn identities() -> (DeviceIdentity, DeviceIdentity) {
+        (
+            DeviceIdentity::generate("MacA").unwrap(),
+            DeviceIdentity::generate("WinB").unwrap(),
+        )
+    }
+
+    #[test]
+    fn pairing_accept_pins_both_sides() {
+        let (a, b) = identities();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::new(dir_a.path().to_path_buf());
+        let store_b = Store::new(dir_b.path().to_path_buf());
+        let code = PairingCode::generate();
+        let req = PairingRequest::new(&a, &code);
+        let a_der = pem_to_der(&a.cert_pem).unwrap();
+        let b_der = pem_to_der(&b.cert_pem).unwrap();
+        // B accepts.
+        let resp = handle_pair_request(&store_b, &b, &req, &a.fingerprint().unwrap(), &a_der, true)
+            .unwrap();
+        assert!(resp.accepted);
+        // A pins B from the response (fingerprint from the TLS handshake).
+        pin_peer_from_response(&store_a, &resp, &b.fingerprint().unwrap(), &b_der).unwrap();
+        assert_eq!(store_a.load_paired().unwrap().len(), 1);
+        assert_eq!(store_b.load_paired().unwrap().len(), 1);
+        assert_eq!(
+            store_a.load_paired().unwrap()[0].fingerprint,
+            b.fingerprint().unwrap()
+        );
+        assert_eq!(
+            store_b.load_paired().unwrap()[0].fingerprint,
+            a.fingerprint().unwrap()
+        );
+        // And the cert PEMs were persisted (needed for the TLS store).
+        assert!(store_a.load_peer_cert(&b.id).is_some());
+        assert!(store_b.load_peer_cert(&a.id).is_some());
+    }
+
+    #[test]
+    fn pairing_reject_pins_nothing() {
+        let (a, b) = identities();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = Store::new(dir_b.path().to_path_buf());
+        let req = PairingRequest::new(&a, &PairingCode::generate());
+        let a_der = pem_to_der(&a.cert_pem).unwrap();
+        let resp =
+            handle_pair_request(&store_b, &b, &req, &a.fingerprint().unwrap(), &a_der, false)
+                .unwrap();
+        assert!(!resp.accepted);
+        assert!(store_b.load_paired().unwrap().is_empty());
+        assert!(store_b.load_peer_cert(&a.id).is_none());
+    }
+
+    #[test]
+    fn pairing_rejects_non_uuid_device_id() {
+        let (a, b) = identities();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_b = Store::new(dir_b.path().to_path_buf());
+        let mut req = PairingRequest::new(&a, &PairingCode::generate());
+        req.device_id = "../../evil".to_string();
+        let a_der = pem_to_der(&a.cert_pem).unwrap();
+        let result =
+            handle_pair_request(&store_b, &b, &req, &a.fingerprint().unwrap(), &a_der, true);
+        assert!(result.is_err());
+        assert!(store_b.load_paired().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_over_tofu_tls_end_to_end() {
+        // Full pairing handshake over TLS: the code travels encrypted,
+        // both sides pin the fingerprint taken from the TLS peer cert.
+        let (a, b) = identities();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::new(dir_a.path().to_path_buf());
+        let store_b = Store::new(dir_b.path().to_path_buf());
+        let code = PairingCode::generate();
+        let req = PairingRequest::new(&a, &code);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b_cfg = Arc::new(build_tofu_server_config(&b).expect("tofu server"));
+        let b_fp = b.fingerprint().unwrap();
+        let store_b = Arc::new(store_b);
+        let store_b_thread = store_b.clone();
+        let b_thread = b.clone();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+            let conn = rustls::ServerConnection::new(b_cfg).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            // Read one JSON line.
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match stream.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                    }
+                    Err(e) => panic!("pairing server read failed: {e}"),
+                }
+            }
+            let req: PairingRequest = serde_json::from_slice(&line).unwrap();
+            assert_eq!(req.code, code.as_str());
+            let fp = peer_fingerprint(stream.conn.peer_certificates()).unwrap();
+            let der = stream.conn.peer_certificates().unwrap()[0]
+                .as_ref()
+                .to_vec();
+            let resp =
+                handle_pair_request(&store_b_thread, &b_thread, &req, &fp, &der, true).unwrap();
+            assert!(resp.accepted);
+            let out = serde_json::to_string(&resp).unwrap() + "\n";
+            stream.write_all(out.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+
+        let (resp, peer_fp, peer_der) = send_pair_request_tls(&addr, &a, &req).unwrap();
+        assert!(resp.accepted);
+        assert_eq!(peer_fp, b_fp);
+        // A pins B using the TLS-authenticated fingerprint + cert.
+        pin_peer_from_response(&store_a, &resp, &peer_fp, &peer_der).unwrap();
+        server.join().unwrap();
+        assert_eq!(store_a.load_paired().unwrap()[0].fingerprint, peer_fp);
+        assert_eq!(
+            store_b.load_paired().unwrap()[0].fingerprint,
+            a.fingerprint().unwrap()
+        );
+    }
+
+    #[test]
+    fn pairing_tls_rejects_plaintext() {
+        // The pairing port speaks TLS: a plain-TCP client gets no JSON
+        // response (finding 5 — the code is not observable in plaintext).
+        let (_a, b) = identities();
+        let b_cfg = Arc::new(build_tofu_server_config(&b).expect("tofu server"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let conn = rustls::ServerConnection::new(b_cfg).unwrap();
+            let mut stream = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 16];
+            // The read must FAIL: the client sent plaintext, not a TLS
+            // handshake (NEW-9: assert the handshake actually fails,
+            // not just that no JSON comes back).
+            stream.read(&mut buf).is_err()
+        });
+        let mut plain = TcpStream::connect(addr).unwrap();
+        plain
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        plain.write_all(b"{\"type\":\"pair_request\"}\n").unwrap();
+        let mut buf = [0u8; 64];
+        let n = plain.read(&mut buf).unwrap_or(0);
+        // No JSON pairing response is ever sent in plaintext.
+        assert!(
+            n == 0 || !buf[..n].contains(&b'{'),
+            "pairing port must not answer plaintext"
+        );
+        assert!(
+            server.join().unwrap(),
+            "pairing TLS handshake must reject plaintext"
+        );
+    }
+
+    #[test]
+    fn tls_peer_cert_available_only_after_first_read() {
+        // NEW-1 regression: `peer_certificates()` is None until the TLS
+        // handshake runs, and the handshake only runs on first I/O.
+        // Any code that fingerprints the peer before reading (as the
+        // desktop's sync server did) sees None and drops every peer.
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let client_cfg = Arc::new(build_client_config(&a, &[&b.cert_pem]).expect("client config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let a_fp = a.fingerprint().unwrap();
+        let a_id = a.id.clone();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, server_cfg).unwrap();
+            // Before any I/O: no peer certificate is known yet.
+            assert!(stream.conn.peer_certificates().is_none());
+            let env = recv_envelope(&mut stream).unwrap().unwrap();
+            assert_eq!(env.msg_type, MessageType::ClipboardText);
+            // After the first read the handshake has run and the peer
+            // certificate is available for fingerprinting.
+            let fp = peer_fingerprint(stream.conn.peer_certificates());
+            assert_eq!(fp.as_deref(), Some(a_fp.as_str()));
+            env
+        });
+        let mut client = connect_tls(&addr, client_cfg).unwrap();
+        let env = Envelope::clipboard_text(&a.id, 1, crate::now_ms(), "hello-tls");
+        send_envelope(&mut client, &env).unwrap();
+        drop(client);
+        let received = server.join().unwrap();
+        assert_eq!(received.origin, a_id);
+    }
+
+    #[test]
+    fn tls_loopback_with_pinned_certs() {
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let client_cfg = Arc::new(build_client_config(&a, &[&b.cert_pem]).expect("client config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, server_cfg).unwrap();
+            let env = recv_envelope(&mut stream).unwrap().unwrap();
+            assert_eq!(env.msg_type, MessageType::ClipboardText);
+            assert_eq!(env.text.as_deref(), Some("hello-tls"));
+            env
+        });
+        let mut client = connect_tls(&addr, client_cfg).unwrap();
+        let env = Envelope::clipboard_text(&a.id, 1, crate::now_ms(), "hello-tls");
+        send_envelope(&mut client, &env).unwrap();
+        drop(client);
+        let received = server.join().unwrap();
+        assert_eq!(received.origin, a.id);
+    }
+
+    #[test]
+    fn tls_rejects_unpinned_peer() {
+        let (a, b) = identities();
+        let stranger = DeviceIdentity::generate("Stranger").unwrap();
+        // Server only pins A; stranger tries to connect as a client.
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let stranger_cfg =
+            Arc::new(build_client_config(&stranger, &[&b.cert_pem]).expect("client config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            // Accept must fail (or the handshake fails on first read).
+            match accept_tls(&listener, server_cfg) {
+                Ok(mut stream) => recv_envelope(&mut stream),
+                Err(e) => Err(e),
+            }
+        });
+        let mut client = connect_tls(&addr, stranger_cfg).unwrap();
+        let env = Envelope::ping(&stranger.id, 1, crate::now_ms());
+        // Either the write or the server side must fail; a clean round
+        // trip must NOT happen.
+        let wrote = send_envelope(&mut client, &env);
+        let server_result = server.join().unwrap();
+        assert!(
+            wrote.is_err() || server_result.is_err(),
+            "unpinned peer must not complete a TLS round trip"
+        );
+    }
+}
