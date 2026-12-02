@@ -69,7 +69,7 @@ struct AppState {
     /// Channel to the sender worker thread (finding 3).
     send_tx: Mutex<Option<std::sync::mpsc::Sender<Envelope>>>,
     /// The tray "Pause sync" item, so its label can flip (nit 18).
-    pause_item: Mutex<Option<MenuItem>>,
+    pause_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// Live sync connections, for the cap (finding 7).
     sync_connections: AtomicUsize,
     /// Live pairing connections, for the cap (NEW-4).
