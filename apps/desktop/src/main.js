@@ -49,14 +49,30 @@ function renderPaired(list) {
     const addr = d.addresses && d.addresses.length
       ? d.addresses.join(', ')
       : 'address unknown';
-    meta.textContent = 'ID ' + shortId(d.id) + ' · ' + addr;
+    meta.textContent = 'ID ' + shortId(d.id) + ' · ' + addr +
+      ' · last seen ' + relTime(d.last_seen_ms);
     left.appendChild(name);
     left.appendChild(meta);
     const right = document.createElement('div');
     right.className = 'st';
     const pill = document.createElement('span');
-    pill.className = 'pill';
-    pill.textContent = 'paired · ' + relTime(d.last_seen_ms);
+    // Live connection beats the last probe: connected > reachable >
+    // offline > unknown (never probed yet).
+    if (d.connected) {
+      pill.className = 'pill ok';
+      pill.textContent = 'connected';
+    } else if (d.checked_at_ms) {
+      if (d.reachable) {
+        pill.className = 'pill';
+        pill.textContent = 'reachable · checked ' + relTime(d.checked_at_ms);
+      } else {
+        pill.className = 'pill bad';
+        pill.textContent = 'offline · checked ' + relTime(d.checked_at_ms);
+      }
+    } else {
+      pill.className = 'pill';
+      pill.textContent = 'unknown';
+    }
     right.appendChild(pill);
     row.appendChild(left);
     row.appendChild(right);
@@ -85,6 +101,9 @@ async function refresh() {
         ? s.local_addresses.join(', ')
         : '—';
     el('sync_folder').textContent = s.sync_folder;
+    const folderIn = el('folder_in');
+    // Don't clobber what the user is typing.
+    if (document.activeElement !== folderIn) folderIn.value = s.sync_folder;
     const pill = el('device');
     pill.textContent = s.paused ? 'paused' : 'syncing';
     pill.classList.toggle('paused', !!s.paused);
@@ -105,7 +124,13 @@ function showCode(code) {
   elCode.style.fontSize = code ? '30px' : '16px';
 }
 
-el('refresh').onclick = refresh;
+el('refresh').onclick = async () => {
+  if (!invoke) return;
+  // Refresh re-probes every peer right now; the result arrives
+  // through the 1 s status poll below.
+  try { await invoke('refresh_peer_status'); } catch (e) { /* best-effort */ }
+  refresh();
+};
 el('pause').onclick = async () => {
   if (!invoke) return;
   const s = await invoke('get_status');
@@ -119,6 +144,17 @@ el('allow').onclick = async () => {
   el('allow_result').textContent =
     'Pairing open for 60 seconds. The other device has 5 attempts.';
   refresh();
+};
+el('change_folder').onclick = async () => {
+  if (!invoke) return;
+  const path = el('folder_in').value.trim();
+  const out = el('folder_result');
+  try {
+    const resolved = await invoke('set_sync_folder', { path });
+    out.textContent = 'Sync folder changed to ' + resolved +
+      '. Existing files were not moved; folder sync (v0.2) will use the new location.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change folder: ' + e; }
 };
 el('pair').onclick = async () => {
   const ip = el('ip').value.trim();
