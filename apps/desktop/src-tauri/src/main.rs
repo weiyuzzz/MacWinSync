@@ -241,6 +241,14 @@ fn display_ips(addrs: impl Iterator<Item = IpAddr>) -> Vec<String> {
         .collect()
 }
 
+/// True when two IPv4 addresses share the same /24 (same LAN segment).
+fn same_subnet24(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => x.octets()[..3] == y.octets()[..3],
+        _ => false,
+    }
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let now = macwinsync_core::now_ms();
@@ -248,6 +256,8 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let peers = state.peers.lock().unwrap().clone();
     let live = state.peer_live.lock().unwrap().clone();
     let probes = state.peer_probe.lock().unwrap().clone();
+    // The one real LAN address (default-route interface), if known.
+    let primary = macwinsync_core::discovery::primary_local_ip();
     Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -260,10 +270,23 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             .map(|d| {
                 let (reachable, checked_at_ms) = probes.get(&d.id).copied().unwrap_or((false, 0));
                 PairedDeviceInfo {
-                    addresses: peers
-                        .get(&d.id)
-                        .map(|addrs| display_ips(addrs.iter().map(|a| a.ip())))
-                        .unwrap_or_default(),
+                    addresses: {
+                        // IPv4 only, same-LAN-segment addresses first.
+                        let mut ips: Vec<IpAddr> = peers
+                            .get(&d.id)
+                            .map(|addrs| {
+                                addrs
+                                    .iter()
+                                    .map(|a| a.ip())
+                                    .filter(|ip| ip.is_ipv4())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if let Some(p) = primary {
+                            ips.sort_by_key(|ip| !same_subnet24(*ip, p));
+                        }
+                        ips.iter().map(|ip| ip.to_string()).collect()
+                    },
                     connected: live.contains_key(&d.id),
                     reachable,
                     checked_at_ms,
@@ -274,7 +297,12 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             })
             .collect(),
         pairing_seconds_left: seconds_left,
-        local_addresses: display_ips(macwinsync_core::discovery::local_addresses().into_iter()),
+        // Show only the real LAN IP when we can tell which one it is
+        // (default-route interface); otherwise fall back to the list.
+        local_addresses: match primary {
+            Some(ip) => vec![ip.to_string()],
+            None => display_ips(macwinsync_core::discovery::local_addresses().into_iter()),
+        },
         live_connections: state.sync_connections.load(Ordering::Relaxed),
         sync_folder: state
             .sync_folder
@@ -309,6 +337,26 @@ fn set_sync_folder(state: State<'_, Arc<AppState>>, path: String) -> Result<Stri
     if !path.is_absolute() {
         return Err("folder path must be absolute".to_string());
     }
+    apply_sync_folder(&state, path)
+}
+
+/// Pick the sync folder with the OS native folder dialog (Browse
+/// button). Cancelling leaves the folder unchanged. The blocking
+/// dialog call is fine here: Tauri commands do not run on the main
+/// thread.
+#[tauri::command]
+fn pick_sync_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    use tauri_plugin_dialog::{DialogExt, FilePath};
+    match app.dialog().file().blocking_pick_folder() {
+        Some(FilePath::Path(path)) => apply_sync_folder(&state, path),
+        Some(FilePath::Url(url)) => Err(format!("unsupported folder URL: {url}")),
+        None => Err("no folder selected".to_string()),
+    }
+}
+
+/// Shared by `set_sync_folder` and `pick_sync_folder`: create the
+/// folder, persist the override, update the running state, log it.
+fn apply_sync_folder(state: &Arc<AppState>, path: PathBuf) -> Result<String, String> {
     macwinsync_core::syncfolder::ensure_sync_folder_at(&path).map_err(|e| e.to_string())?;
     let settings = macwinsync_core::store::SyncSettings {
         sync_folder: Some(path.clone()),
@@ -532,6 +580,7 @@ fn main() {
     spawn_probe_loop(state.clone());
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_status,
@@ -540,6 +589,7 @@ fn main() {
             show_pairing_code,
             request_pairing,
             set_sync_folder,
+            pick_sync_folder,
             refresh_peer_status,
             get_logs,
             clear_logs
