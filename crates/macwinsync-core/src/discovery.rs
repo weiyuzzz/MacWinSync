@@ -1,0 +1,219 @@
+//! LAN discovery via mDNS (`_macwinsync._tcp.local`).
+//!
+//! Discovery only advertises presence; it never confers trust. Trust comes
+//! from the pairing code + pinned certificate fingerprint (see transport).
+
+use crate::{err, Result};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+
+pub const SERVICE_TYPE: &str = "_macwinsync._tcp.local.";
+
+/// What a discovered peer advertises.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredPeer {
+    pub id: String,
+    pub name: String,
+    /// First 16 hex chars of the peer's cert fingerprint (display only).
+    pub fingerprint_prefix: String,
+    pub port: u16,
+    /// Resolved IP addresses, IPv4 first (finding 6): an IPv6
+    /// link-local without a scope id is not connectable.
+    pub addresses: Vec<std::net::IpAddr>,
+}
+
+/// A discovery event: a peer appeared/changed, or left the LAN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiscoveryEvent {
+    Found(DiscoveredPeer),
+    /// Peer id that is no longer advertised (finding 12 — evict stale).
+    Removed(String),
+}
+
+/// Prefer usable addresses: IPv4 first, then global IPv6, link-local
+/// last, loopback last (NEW-8: a loopback address is never a peer).
+pub fn sort_addresses(addrs: &mut [std::net::IpAddr]) {
+    addrs.sort_by_key(|a| match a {
+        std::net::IpAddr::V4(v4) => {
+            if v4.is_loopback() {
+                3
+            } else {
+                0
+            }
+        }
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_loopback() {
+                3
+            } else if v6.segments()[0] & 0xffc0 == 0xfe80 {
+                2 // link-local (fe80::/10) — unusable without a scope id
+            } else {
+                1
+            }
+        }
+    });
+}
+
+/// Build the TXT properties we advertise.
+pub fn txt_properties(id: &str, fingerprint: &str) -> Vec<(String, String)> {
+    vec![
+        ("id".to_string(), id.to_string()),
+        ("fp".to_string(), fingerprint.chars().take(16).collect()),
+    ]
+}
+
+/// Parse TXT properties back into (id, fingerprint prefix).
+pub fn parse_txt(props: &mdns_sd::TxtProperties) -> Result<(String, String)> {
+    let id = props
+        .get_property_val_str("id")
+        .ok_or_else(|| err("discovery TXT missing id"))?;
+    let fp = props
+        .get_property_val_str("fp")
+        .ok_or_else(|| err("discovery TXT missing fp"))?;
+    Ok((id.to_string(), fp.to_string()))
+}
+
+/// A running discovery session: registers this device and browses for peers.
+pub struct Discovery {
+    daemon: ServiceDaemon,
+    service_name: String,
+}
+
+impl Discovery {
+    /// Register this device on `port` and start browsing. `on_peer` is
+    /// called on the browsing thread for each resolved peer.
+    ///
+    /// Address advertisement (finding 6): no explicit IP is passed and
+    /// `enable_addr_auto` is used, so the mDNS daemon tracks interface
+    /// addresses itself. The old `local_ip()` UDP probe to 8.8.8.8 broke
+    /// on offline LANs / VPN-as-default-route setups and could advertise
+    /// an unreachable address.
+    pub fn start(
+        id: &str,
+        name: &str,
+        fingerprint: &str,
+        port: u16,
+    ) -> Result<(Self, std::sync::mpsc::Receiver<DiscoveryEvent>)> {
+        let daemon = ServiceDaemon::new().map_err(|e| err(format!("mDNS failed: {e}")))?;
+        let host = format!("{id}.local.");
+        let props = txt_properties(id, fingerprint);
+        let props_ref: Vec<(&str, &str)> = props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let info = ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, &props_ref[..])
+            .map_err(|e| err(format!("mDNS service info failed: {e}")))?
+            .enable_addr_auto();
+        daemon
+            .register(info)
+            .map_err(|e| err(format!("mDNS register failed: {e}")))?;
+        let receiver = daemon
+            .browse(SERVICE_TYPE)
+            .map_err(|e| err(format!("mDNS browse failed: {e}")))?;
+        let (tx, rx) = std::sync::mpsc::channel::<DiscoveryEvent>();
+        std::thread::spawn(move || {
+            // ServiceRemoved only carries the instance fullname, not the
+            // TXT properties, so keep a fullname -> id map (finding 12).
+            let mut by_fullname: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            for event in receiver.iter() {
+                let ev = match event {
+                    ServiceEvent::ServiceResolved(info) => {
+                        match parse_txt(info.get_properties()) {
+                            Ok((peer_id, fp)) => {
+                                // Display name is the instance name, not
+                                // the full "name._macwinsync._tcp.local."
+                                // string (nit 19).
+                                let name = info
+                                    .get_fullname()
+                                    .strip_suffix("._macwinsync._tcp.local.")
+                                    .unwrap_or(info.get_fullname())
+                                    .to_string();
+                                by_fullname
+                                    .insert(info.get_fullname().to_string(), peer_id.clone());
+                                let mut addresses: Vec<std::net::IpAddr> = info
+                                    .get_addresses()
+                                    .iter()
+                                    .map(|a| a.to_ip_addr())
+                                    .collect();
+                                sort_addresses(&mut addresses);
+                                Some(DiscoveryEvent::Found(DiscoveredPeer {
+                                    id: peer_id,
+                                    name,
+                                    fingerprint_prefix: fp,
+                                    port: info.get_port(),
+                                    addresses,
+                                }))
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                    ServiceEvent::ServiceRemoved(_, fullname) => {
+                        by_fullname.remove(&fullname).map(DiscoveryEvent::Removed)
+                    }
+                    _ => None,
+                };
+                if let Some(ev) = ev {
+                    if tx.send(ev).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        Ok((
+            Self {
+                daemon,
+                service_name: name.to_string(),
+            },
+            rx,
+        ))
+    }
+
+    pub fn service_name(&self) -> &str {
+        &self.service_name
+    }
+}
+
+impl Drop for Discovery {
+    fn drop(&mut self) {
+        let _ = self.daemon.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sort_addresses_prefers_ipv4_over_link_local_v6() {
+        let mut addrs = vec![
+            "fe80::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "192.168.1.5".parse().unwrap(),
+        ];
+        sort_addresses(&mut addrs);
+        assert_eq!(addrs[0].to_string(), "192.168.1.5");
+        assert_eq!(addrs[1].to_string(), "2001:db8::1");
+        assert_eq!(addrs[2].to_string(), "fe80::1");
+    }
+
+    #[test]
+    fn txt_round_trip() {
+        let fp = "abcdef0123456789abcdef0123456789";
+        let props = txt_properties("device-1", fp);
+        let props_ref: Vec<(&str, &str)> = props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            "TestMac",
+            "device-1.local.",
+            "192.168.1.2",
+            53318,
+            &props_ref[..],
+        )
+        .unwrap();
+        let (id, prefix) = parse_txt(info.get_properties()).unwrap();
+        assert_eq!(id, "device-1");
+        assert_eq!(prefix, "abcdef0123456789");
+    }
+}
