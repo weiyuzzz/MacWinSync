@@ -1,0 +1,29 @@
+[package]
+name = "macwinsync-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core sync engine for MacWinSync: LAN discovery, pairing, TLS transport, clipboard sync"
+
+[lib]
+name = "macwinsync_core"
+path = "src/lib.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+base64 = "0.22"
+rand.workspace = true
+uuid.workspace = true
+dirs = "6"
+rcgen = "0.14"
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
+rustls-pemfile = "2"
+rustls-webpki = "0.103"
+hostname = "0.4"
+mdns-sd = "0.15"
+arboard = "3.6"
+
+[dev-dependencies]
+tempfile = "3"
