@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capabilities for the MacWinSync status window (window 'main'). App commands (get_status, set_paused, allow_pairing, show_pairing_code, request_pairing) are allowed by default for the local origin without an AppManifest; no core:invoke permission exists in Tauri 2.13.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:default"
+  ]
+}
