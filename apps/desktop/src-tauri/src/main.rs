@@ -106,6 +106,8 @@ struct AppState {
     peer_probe: Mutex<HashMap<String, (bool, u64)>>,
     /// True while a probe pass is running (debounce).
     probing: AtomicBool,
+    /// In-app log ring buffer (shown in the status window).
+    logs: Mutex<VecDeque<LogEntry>>,
 }
 
 impl AppState {
@@ -113,24 +115,57 @@ impl AppState {
         self.engine.lock().unwrap().is_paused()
     }
 
+    /// Append a line to the in-app log (oldest drops off past the cap).
+    fn push_log(&self, level: &str, message: String) {
+        let mut logs = self.logs.lock().unwrap();
+        logs.push_back(LogEntry {
+            ts_ms: macwinsync_core::now_ms(),
+            level: level.to_string(),
+            message,
+        });
+        while logs.len() > MAX_LOG_ENTRIES {
+            logs.pop_front();
+        }
+    }
+
     /// Record that a sync connection to this peer just opened.
+    /// Logs only on the 0 -> 1 transition (one peer can hold two
+    /// connections at once, inbound + outbound).
     fn mark_peer_live(&self, peer_id: &str) {
-        *self
-            .peer_live
-            .lock()
-            .unwrap()
-            .entry(peer_id.to_string())
-            .or_insert(0) += 1;
+        let first = {
+            let mut live = self.peer_live.lock().unwrap();
+            let n = live.entry(peer_id.to_string()).or_insert(0);
+            *n += 1;
+            *n == 1
+        };
+        if first {
+            self.push_log("info", format!("connected to peer {}", short_id(peer_id)));
+        }
     }
 
     /// Record that a sync connection to this peer just closed.
+    /// Logs only on the 1 -> 0 transition.
     fn unmark_peer_live(&self, peer_id: &str) {
-        let mut live = self.peer_live.lock().unwrap();
-        if let Some(n) = live.get_mut(peer_id) {
-            *n = n.saturating_sub(1);
-            if *n == 0 {
-                live.remove(peer_id);
+        let gone = {
+            let mut live = self.peer_live.lock().unwrap();
+            match live.get_mut(peer_id) {
+                Some(n) => {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        live.remove(peer_id);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
             }
+        };
+        if gone {
+            self.push_log(
+                "info",
+                format!("disconnected from peer {}", short_id(peer_id)),
+            );
         }
     }
 
@@ -159,6 +194,27 @@ impl AppState {
             .find(|d| d.fingerprint == fp)
     }
 }
+
+/// First 8 chars of a device id, for display.
+fn short_id(id: &str) -> String {
+    if id.len() > 8 {
+        format!("{}…", &id[..8])
+    } else {
+        id.to_string()
+    }
+}
+
+/// One line of the in-app log (shown in the status window). The app is
+/// a tray app, so stdout is invisible — this ring buffer is the log
+/// the user can actually see. Capped at 200 entries, newest last.
+#[derive(Debug, Clone, Serialize)]
+struct LogEntry {
+    ts_ms: u64,
+    level: String,
+    message: String,
+}
+
+const MAX_LOG_ENTRIES: usize = 200;
 
 /// RAII decrement of the per-peer live-connection count: created when
 /// an inbound sync connection is identified, dropped when it ends
@@ -221,6 +277,18 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     }
 }
 
+/// The in-app log, oldest first. The status window polls this.
+#[tauri::command]
+fn get_logs(state: State<'_, Arc<AppState>>) -> Vec<LogEntry> {
+    state.logs.lock().unwrap().iter().cloned().collect()
+}
+
+/// Clear the in-app log.
+#[tauri::command]
+fn clear_logs(state: State<'_, Arc<AppState>>) {
+    state.logs.lock().unwrap().clear();
+}
+
 /// Change the sync folder: validate the path, create it, persist the
 /// override in settings, and update the running state. Existing files
 /// are NOT moved — v0.2 folder sync will use the new location.
@@ -242,6 +310,7 @@ fn set_sync_folder(state: State<'_, Arc<AppState>>, path: String) -> Result<Stri
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
     *state.sync_folder.lock().unwrap() = path.clone();
+    state.push_log("info", format!("sync folder changed to {}", path.display()));
     Ok(path.to_string_lossy().into_owned())
 }
 
@@ -261,6 +330,14 @@ fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool) {
             engine.resume();
         }
     }
+    state.push_log(
+        "info",
+        if paused {
+            "sync paused".to_string()
+        } else {
+            "sync resumed".to_string()
+        },
+    );
     if let Some(item) = state.pause_item.lock().unwrap().as_ref() {
         let _ = item.set_text(if paused { "Resume sync" } else { "Pause sync" });
     }
@@ -282,6 +359,7 @@ fn allow_pairing(state: State<'_, Arc<AppState>>) -> String {
     *state.pairing_code.lock().unwrap() = code;
     *state.pairing_open_until.lock().unwrap() = macwinsync_core::now_ms() + 60_000;
     *state.pairing_failures.lock().unwrap() = 0;
+    state.push_log("info", "pairing window opened (60s)".to_string());
     code_str
 }
 
@@ -311,11 +389,19 @@ fn request_pairing(
     let addr = SocketAddr::new(ip_addr, PAIRING_PORT);
     let req = PairingRequest::new(&state.identity, &code);
     let (resp, fingerprint, der) =
-        send_pair_request_tls(&addr, &state.identity, &req).map_err(|e| e.to_string())?;
+        send_pair_request_tls(&addr, &state.identity, &req).map_err(|e| {
+            state.push_log("warn", format!("pairing to {ip} failed: {e}"));
+            e.to_string()
+        })?;
     if !resp.accepted {
+        state.push_log("warn", format!("pairing rejected by {ip}"));
         return Ok(false);
     }
     pin_peer_from_response(&state.store, &resp, &fingerprint, &der).map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        format!("paired with {} ({})", resp.name, short_id(&resp.device_id)),
+    );
     Ok(true)
 }
 
@@ -339,11 +425,23 @@ fn probe_all(state: &Arc<AppState>) {
     for peer in &peers {
         let live = state.peer_live.lock().unwrap().contains_key(&peer.id);
         let reachable = live || probe_peer(state, &peer.id);
-        state
+        let prev = state
             .peer_probe
             .lock()
             .unwrap()
             .insert(peer.id.clone(), (reachable, macwinsync_core::now_ms()));
+        // Log only on change, so a steady state does not spam the log
+        // every 30 s.
+        if prev.map(|(r, _)| r) != Some(reachable) {
+            state.push_log(
+                if reachable { "info" } else { "warn" },
+                format!(
+                    "probe {}: {}",
+                    peer.name,
+                    if reachable { "reachable" } else { "offline" }
+                ),
+            );
+        }
     }
     state.probing.store(false, Ordering::SeqCst);
 }
@@ -404,7 +502,17 @@ fn main() {
         peer_live: Mutex::new(HashMap::new()),
         peer_probe: Mutex::new(HashMap::new()),
         probing: AtomicBool::new(false),
+        logs: Mutex::new(VecDeque::new()),
     });
+    state.push_log(
+        "info",
+        format!(
+            "MacWinSync started on {} ({}), sync folder {}",
+            identity.name,
+            short_id(&identity.id),
+            sync_folder.display()
+        ),
+    );
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
     spawn_sync_loop(state.clone());
@@ -424,7 +532,9 @@ fn main() {
             show_pairing_code,
             request_pairing,
             set_sync_folder,
-            refresh_peer_status
+            refresh_peer_status,
+            get_logs,
+            clear_logs
         ])
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
@@ -660,10 +770,17 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     }
                 }
                 let stream = connections.get_mut(peer_id).unwrap();
+                let is_clipboard = queue.front().unwrap().msg_type == MessageType::ClipboardText;
                 match send_envelope(stream, queue.front().unwrap()) {
                     Ok(()) => {
                         queue.pop_front();
                         next_attempt.insert(peer_id.clone(), 0);
+                        if is_clipboard {
+                            state.push_log(
+                                "info",
+                                format!("sent clipboard to peer {}", short_id(peer_id)),
+                            );
+                        }
                     }
                     Err(_) => {
                         connections.remove(peer_id);
@@ -807,6 +924,10 @@ fn handle_sync_connection(
                 let text = state.engine.lock().unwrap().on_remote(&env, now);
                 if let Some(text) = text {
                     let _ = clipboard.set_text(&text);
+                    state.push_log(
+                        "info",
+                        format!("received clipboard from peer {}", short_id(&peer.id)),
+                    );
                 }
             }
             Ok(None) => break,
