@@ -1,0 +1,313 @@
+//! Local persistence: device id + paired devices, stored as JSON with
+//! atomic writes (temp file + rename).
+
+use crate::Result;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeviceRecord {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PairedDevice {
+    pub id: String,
+    pub name: String,
+    /// SHA-256 fingerprint of the peer's certificate (hex).
+    pub fingerprint: String,
+    pub last_seen_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Store {
+    dir: PathBuf,
+}
+
+impl Store {
+    pub fn new(dir: PathBuf) -> Self {
+        let store = Self { dir };
+        // Best-effort cleanup of stale atomic-write temp files from
+        // crashed runs (NEW-7).
+        if let Ok(entries) = fs::read_dir(&store.dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if name.starts_with('.') && name.ends_with(".tmp") {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+        store
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn ensure_dir(&self) -> Result<()> {
+        fs::create_dir_all(&self.dir)?;
+        Ok(())
+    }
+
+    fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.atomic_write_mode(name, bytes, None)
+    }
+
+    /// Atomic write (temp file + rename), with fsync for durability and
+    /// an optional Unix mode applied to the temp file *before* the rename
+    /// (so a private key is never briefly world-readable).
+    fn atomic_write_mode(&self, name: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+        use std::io::Write as _;
+        self.ensure_dir()?;
+        // Uniqueness: pid + ms + random + a process-wide counter.
+        // pid+ms alone can collide between two threads in one process.
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let unique = format!(
+            ".{name}.{}.{}.{}.{}.tmp",
+            std::process::id(),
+            crate::now_ms(),
+            rand::random::<u64>(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let tmp = self.dir.join(unique);
+        let dst = self.dir.join(name);
+        {
+            let mut f = fs::File::create(&tmp)?;
+            #[cfg(unix)]
+            if let Some(m) = mode {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(m))?;
+            }
+            f.write_all(bytes)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, &dst)?;
+        // Fsync the directory so the rename itself is crash-durable:
+        // without this, the file fsync above only covers the contents.
+        #[cfg(unix)]
+        {
+            if let Ok(dir) = fs::File::open(&self.dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        Ok(())
+    }
+
+    fn read(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let p = self.dir.join(name);
+        match fs::read(&p) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Load the device record, or create + persist a fresh one.
+    pub fn device_or_create(&self, name: &str) -> Result<DeviceRecord> {
+        if let Some(bytes) = self.read("device.json")? {
+            let rec: DeviceRecord = serde_json::from_slice(&bytes)?;
+            return Ok(rec);
+        }
+        let rec = DeviceRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.to_string(),
+        };
+        self.save_device(&rec)?;
+        Ok(rec)
+    }
+
+    pub fn save_device(&self, rec: &DeviceRecord) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(rec)?;
+        self.atomic_write("device.json", &bytes)
+    }
+
+    pub fn load_paired(&self) -> Result<Vec<PairedDevice>> {
+        match self.read("paired.json")? {
+            Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub fn save_paired(&self, devices: &[PairedDevice]) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(devices)?;
+        self.atomic_write("paired.json", &bytes)
+    }
+
+    /// Add or replace a paired device (matched by id).
+    pub fn upsert_paired(&self, device: PairedDevice) -> Result<Vec<PairedDevice>> {
+        let mut list = self.load_paired()?;
+        if let Some(existing) = list.iter_mut().find(|d| d.id == device.id) {
+            *existing = device;
+        } else {
+            list.push(device);
+        }
+        self.save_paired(&list)?;
+        Ok(list)
+    }
+
+    pub fn remove_paired(&self, id: &str) -> Result<Vec<PairedDevice>> {
+        let mut list = self.load_paired()?;
+        list.retain(|d| d.id != id);
+        self.save_paired(&list)?;
+        // Do not leave a stale cert behind for a removed peer.
+        let _ = fs::remove_file(self.dir.join(format!("{id}.pem")));
+        Ok(list)
+    }
+
+    /// Load the identity PEMs, or generate + persist a fresh identity.
+    /// Both files are written atomically (finding 8); on load the key is
+    /// validated against the cert — a corrupt or mismatched pair is
+    /// regenerated loudly instead of silently breaking every pairing.
+    pub fn identity_or_create(&self, name: &str) -> Result<crate::device::DeviceIdentity> {
+        let cert_path = self.dir.join("identity.pem");
+        let key_path = self.dir.join("identity_key.pem");
+        if cert_path.exists() && key_path.exists() {
+            let cert_pem = fs::read_to_string(&cert_path)?;
+            let key_pem = fs::read_to_string(&key_path)?;
+            if let Ok(identity) = self.identity_from_pems(name, &cert_pem, &key_pem) {
+                return Ok(identity);
+            }
+            eprintln!("MacWinSync: stored identity is corrupt/mismatched; regenerating");
+        }
+        let identity = crate::device::DeviceIdentity::generate(name)?;
+        self.atomic_write_mode("identity.pem", identity.cert_pem.as_bytes(), None)?;
+        self.atomic_write_mode("identity_key.pem", identity.key_pem.as_bytes(), Some(0o600))?;
+        // Keep device.json id in sync with the identity id.
+        let rec = DeviceRecord {
+            id: identity.id.clone(),
+            name: name.to_string(),
+        };
+        self.save_device(&rec)?;
+        Ok(identity)
+    }
+
+    /// Validate stored PEMs: cert must parse, key must parse, and the key
+    /// must match the cert (checked by building a TLS server config,
+    /// which fails on mismatch). A no-client-auth config is used here —
+    /// the pinned-client verifier would need a non-empty root store
+    /// just to construct, which is unrelated to key/cert validity.
+    fn identity_from_pems(
+        &self,
+        name: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<crate::device::DeviceIdentity> {
+        crate::device::fingerprint_of_pem(cert_pem)?;
+        // The id must come from the stored device record, not a fresh
+        // one: a regenerated id would no longer match the cert's CN or
+        // the id peers paired with. If device.json is gone, the whole
+        // identity is regenerated by the caller.
+        let rec: DeviceRecord = match self.read("device.json")? {
+            Some(bytes) => serde_json::from_slice(&bytes)?,
+            None => return Err(crate::err("device record missing; regenerate identity")),
+        };
+        let identity = crate::device::DeviceIdentity {
+            id: rec.id,
+            name: name.to_string(),
+            cert_pem: cert_pem.to_string(),
+            key_pem: key_pem.to_string(),
+        };
+        crate::transport::build_validation_server_config(&identity)?;
+        Ok(identity)
+    }
+
+    /// Look up a paired device's fingerprint by id.
+    pub fn fingerprint_for(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .load_paired()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .map(|d| d.fingerprint))
+    }
+
+    /// Persist a peer's full certificate PEM (needed to build the TLS
+    /// trust store later). Fingerprints alone cannot verify a cert.
+    /// The PEM is validated before it is persisted (finding 10).
+    pub fn save_peer_cert(&self, id: &str, cert_pem: &str) -> Result<()> {
+        crate::device::fingerprint_of_pem(cert_pem)?;
+        self.atomic_write(&format!("{id}.pem"), cert_pem.as_bytes())
+    }
+
+    pub fn load_peer_cert(&self, id: &str) -> Option<String> {
+        fs::read_to_string(self.dir.join(format!("{id}.pem"))).ok()
+    }
+
+    /// All pinned peer cert PEMs, for building TLS configs. A paired peer
+    /// whose cert is missing/unparseable is skipped with a loud warning
+    /// (finding 9/10) instead of silently dropping the peer or killing
+    /// the whole trust store.
+    pub fn peer_cert_pems(&self) -> Result<Vec<String>> {
+        let mut pems = Vec::new();
+        for peer in self.load_paired()? {
+            match self.load_peer_cert(&peer.id) {
+                Some(pem) => match crate::device::fingerprint_of_pem(&pem) {
+                    Ok(fp) if fp == peer.fingerprint => pems.push(pem),
+                    Ok(_) => eprintln!(
+                        "MacWinSync: peer {} cert does not match pinned fingerprint; skipping",
+                        peer.id
+                    ),
+                    Err(_) => {
+                        eprintln!("MacWinSync: peer {} cert is unparseable; skipping", peer.id)
+                    }
+                },
+                None => eprintln!(
+                    "MacWinSync: paired peer {} has no stored certificate; skipping",
+                    peer.id
+                ),
+            }
+        }
+        Ok(pems)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        (dir, store)
+    }
+
+    #[test]
+    fn device_record_survives_reload() {
+        let (_d, s) = tmp_store();
+        let rec = s.device_or_create("TestMac").unwrap();
+        let again = s.device_or_create("TestMac").unwrap();
+        assert_eq!(rec, again);
+    }
+
+    #[test]
+    fn paired_upsert_replaces_by_id() {
+        let (_d, s) = tmp_store();
+        let dev = PairedDevice {
+            id: "peer-1".into(),
+            name: "Win".into(),
+            fingerprint: "aa".into(),
+            last_seen_ms: 1,
+        };
+        s.upsert_paired(dev.clone()).unwrap();
+        let updated = PairedDevice {
+            fingerprint: "bb".into(),
+            ..dev
+        };
+        let list = s.upsert_paired(updated).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].fingerprint, "bb");
+        assert_eq!(s.remove_paired("peer-1").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn identity_generated_once_and_reused() {
+        let (_d, s) = tmp_store();
+        let a = s.identity_or_create("TestMac").unwrap();
+        let b = s.identity_or_create("TestMac").unwrap();
+        assert_eq!(a.id, b.id);
+        assert_eq!(a.cert_pem, b.cert_pem);
+        assert!(!a.fingerprint().unwrap().is_empty());
+    }
+}
