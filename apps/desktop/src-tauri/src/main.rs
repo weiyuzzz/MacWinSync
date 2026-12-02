@@ -230,6 +230,17 @@ impl Drop for PeerLiveGuard {
     }
 }
 
+/// Addresses for display: IPv4 only. A machine usually has a pile of
+/// IPv6 link-local (fe80::) addresses — one per interface — which are
+/// unreadable noise in the UI, and LAN sync prefers IPv4 anyway.
+/// Connectivity still uses the full address set from discovery.
+fn display_ips(addrs: impl Iterator<Item = IpAddr>) -> Vec<String> {
+    addrs
+        .filter(|ip| ip.is_ipv4())
+        .map(|ip| ip.to_string())
+        .collect()
+}
+
 #[tauri::command]
 fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let now = macwinsync_core::now_ms();
@@ -251,7 +262,7 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
                 PairedDeviceInfo {
                     addresses: peers
                         .get(&d.id)
-                        .map(|addrs| addrs.iter().map(|a| a.ip().to_string()).collect())
+                        .map(|addrs| display_ips(addrs.iter().map(|a| a.ip())))
                         .unwrap_or_default(),
                     connected: live.contains_key(&d.id),
                     reachable,
@@ -263,10 +274,7 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             })
             .collect(),
         pairing_seconds_left: seconds_left,
-        local_addresses: macwinsync_core::discovery::local_addresses()
-            .iter()
-            .map(|a| a.to_string())
-            .collect(),
+        local_addresses: display_ips(macwinsync_core::discovery::local_addresses().into_iter()),
         live_connections: state.sync_connections.load(Ordering::Relaxed),
         sync_folder: state
             .sync_folder
