@@ -16,8 +16,6 @@ const PAIRING_WINDOW_SECONDS = 60;
 
 function el(id) { return document.getElementById(id); }
 
-function shortId(id) { return id ? id.slice(0, 8) + '…' : '—'; }
-
 function relTime(ms) {
   if (!ms) return 'never';
   const diff = Date.now() - ms;
@@ -49,7 +47,7 @@ function renderPaired(list) {
     const addr = d.addresses && d.addresses.length
       ? d.addresses.join(', ')
       : 'address unknown';
-    meta.textContent = 'ID ' + shortId(d.id) + ' · ' + addr +
+    meta.textContent = 'ID ' + d.id + ' · ' + addr +
       ' · last seen ' + relTime(d.last_seen_ms);
     left.appendChild(name);
     left.appendChild(meta);
@@ -95,7 +93,7 @@ async function refresh() {
   try {
     const s = await invoke('get_status');
     el('device_name').textContent = s.device_name;
-    el('device_id').textContent = shortId(s.device_id);
+    el('device_id').textContent = s.device_id;
     el('local_ips').textContent =
       s.local_addresses && s.local_addresses.length
         ? s.local_addresses.join(', ')
