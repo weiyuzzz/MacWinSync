@@ -57,6 +57,24 @@ pub fn sort_addresses(addrs: &mut [std::net::IpAddr]) {
 /// Shown in the status window so the user can read off the IP to type
 /// on the other device when pairing. Best-effort: on any error it
 /// returns an empty list instead of failing.
+/// The single "real" IP of this machine: the source address the OS
+/// picks for the default route. A UDP `connect` sends nothing — the OS
+/// just selects the interface — so this returns the LAN/Wi-Fi address
+/// (e.g. 192.168.31.39), not a Tailscale address (100.64/10) or a
+/// VM host-only adapter (e.g. 192.168.56.1). `None` when offline or
+/// when no usable route exists; callers fall back to the full list.
+pub fn primary_local_ip() -> Option<std::net::IpAddr> {
+    use std::net::UdpSocket;
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_ipv4() && !ip.is_loopback() {
+        Some(ip)
+    } else {
+        None
+    }
+}
+
 pub fn local_addresses() -> Vec<std::net::IpAddr> {
     let mut addrs: Vec<std::net::IpAddr> = if_addrs::get_if_addrs()
         .map(|ifaces| {
@@ -207,6 +225,14 @@ mod tests {
     fn local_addresses_never_includes_loopback() {
         for addr in local_addresses() {
             assert!(!addr.is_loopback(), "loopback leaked: {addr}");
+        }
+    }
+
+    #[test]
+    fn primary_local_ip_is_ipv4_if_present() {
+        if let Some(ip) = primary_local_ip() {
+            assert!(ip.is_ipv4(), "primary IP is not IPv4: {ip}");
+            assert!(!ip.is_loopback(), "primary IP is loopback: {ip}");
         }
     }
 
