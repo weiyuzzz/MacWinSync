@@ -12,4 +12,7 @@ tauri-build = { version = "2", features = [] }
 macwinsync-core = { path = "../../../crates/macwinsync-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tauri = { version = "2", features = ["tray-icon"] }
+# Same spec as macwinsync-core: main.rs names rustls::ClientConfig /
+# rustls::ServerConfig in signatures, so it must be a direct dep here.
+rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
