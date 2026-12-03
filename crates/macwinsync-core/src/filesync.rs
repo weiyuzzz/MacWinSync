@@ -280,7 +280,7 @@ pub fn join_under(root: &Path, rel_path: &str) -> Result<PathBuf> {
     if !validate_rel_path(rel_path) {
         return Err(err(format!("unsafe file path: {rel_path}")));
     }
-    let joined = root.join(rel_path.replace('/', &std::path::MAIN_SEPARATOR.to_string()));
+    let joined = root.join(rel_path.replace('/', std::path::MAIN_SEPARATOR_STR));
     // The joined path must stay under root even after normalisation.
     let mut normal = PathBuf::new();
     for c in joined.components() {
