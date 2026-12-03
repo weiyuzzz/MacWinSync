@@ -120,11 +120,17 @@ impl Discovery {
     /// Register this device on `port` and start browsing. `on_peer` is
     /// called on the browsing thread for each resolved peer.
     ///
-    /// Address advertisement (finding 6): no explicit IP is passed and
-    /// `enable_addr_auto` is used, so the mDNS daemon tracks interface
-    /// addresses itself. The old `local_ip()` UDP probe to 8.8.8.8 broke
-    /// on offline LANs / VPN-as-default-route setups and could advertise
-    /// an unreachable address.
+    /// Address advertisement (v0.2.1): the service is registered with
+    /// ONE explicit address — the default-route interface from
+    /// `primary_local_ip()` (e.g. 192.168.31.39) — not
+    /// `enable_addr_auto()`. Addr-auto advertised every interface,
+    /// so peers were offered Tailscale (100.64/10) and VM host-only
+    /// (192.168.56.1) addresses first and dialled dead ends. When no
+    /// default route exists (offline LAN with no gateway) the primary
+    /// lookup returns None and we fall back to addr-auto, so the
+    /// service is still discoverable instead of advertising nothing.
+    /// Trade-off: the advertised address is picked once at startup —
+    /// switching Wi-Fi networks needs an app restart to re-advertise.
     pub fn start(
         id: &str,
         name: &str,
@@ -138,9 +144,14 @@ impl Discovery {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let info = ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, &props_ref[..])
-            .map_err(|e| err(format!("mDNS service info failed: {e}")))?
-            .enable_addr_auto();
+        let primary = primary_local_ip();
+        let info = match primary {
+            Some(ip) => ServiceInfo::new(SERVICE_TYPE, name, &host, ip, port, &props_ref[..])
+                .map_err(|e| err(format!("mDNS service info failed: {e}")))?,
+            None => ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, &props_ref[..])
+                .map_err(|e| err(format!("mDNS service info failed: {e}")))?
+                .enable_addr_auto(),
+        };
         daemon
             .register(info)
             .map_err(|e| err(format!("mDNS register failed: {e}")))?;
@@ -269,5 +280,28 @@ mod tests {
         let (id, prefix) = parse_txt(info.get_properties()).unwrap();
         assert_eq!(id, "device-1");
         assert_eq!(prefix, "abcdef0123456789");
+    }
+
+    #[test]
+    fn service_info_accepts_explicit_ipaddr() {
+        // v0.2.1: registration passes the default-route IP as an
+        // IpAddr (not a string, not addr-auto) — lock the call shape.
+        let props = txt_properties("device-1", "abcdef0123456789abcdef0123456789");
+        let props_ref: Vec<(&str, &str)> = props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let ip: std::net::IpAddr = "192.168.1.2".parse().unwrap();
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            "TestMac",
+            "device-1.local.",
+            ip,
+            53318,
+            &props_ref[..],
+        )
+        .unwrap();
+        assert!(!info.is_addr_auto());
+        assert_eq!(info.get_addresses().len(), 1);
     }
 }
