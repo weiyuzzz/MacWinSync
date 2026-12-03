@@ -1093,10 +1093,7 @@ fn spawn_sender_worker(
                 }
                 // Bulk next, up to 256 KiB per tick per peer.
                 let mut budget: usize = 256 * 1024;
-                loop {
-                    let Some(env) = bulk.get(&peer_id).and_then(|q| q.front()).cloned() else {
-                        break;
-                    };
+                while let Some(env) = bulk.get(&peer_id).and_then(|q| q.front()).cloned() {
                     let cost = env.data.as_ref().map(|d| d.len() * 3 / 4).unwrap_or(1024);
                     if cost > budget && sent_any {
                         break;
@@ -1403,10 +1400,8 @@ fn spawn_file_scanner(state: Arc<AppState>) {
             }
             // Persist tombstones when they changed.
             let tombs = state.file_engine.lock().unwrap().tombstones().clone();
-            if tombs != last_tombstones {
-                if state.store.save_tombstones(&tombs).is_ok() {
-                    last_tombstones = tombs;
-                }
+            if tombs != last_tombstones && state.store.save_tombstones(&tombs).is_ok() {
+                last_tombstones = tombs;
             }
             // Convergence: re-send the manifest every 60 s.
             if now - last_manifest_sent >= 60_000 {
@@ -1757,7 +1752,6 @@ fn handle_pairing_connection(
         return;
     }
     drop(reader);
-    drop(limited);
     let req: PairingRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(_) => return,
