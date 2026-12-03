@@ -401,8 +401,16 @@ fn same_subnet24(a: IpAddr, b: IpAddr) -> bool {
 /// backend). An async command runs on the runtime worker threads
 /// instead; the body has no awaits, it just must not run on the main
 /// thread.
+///
+/// Two Tauri rules for async commands (v0.2.1 fix, CI #57): the return
+/// type must be a `Result` (plain values do not implement
+/// `IntoResponse` for async commands), and the command must NOT take
+/// `State<'_, _>` — the future has to be `'static`, but `State`
+/// borrows from the invoke message. Take the owned `AppHandle` and
+/// clone the `Arc` out of it instead.
 #[tauri::command]
-async fn get_status(state: State<'_, Arc<AppState>>) -> Status {
+async fn get_status(app: AppHandle) -> Result<Status, String> {
+    let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     let now = macwinsync_core::now_ms();
     let seconds_left = state.pairing_open_until.lock().unwrap().saturating_sub(now) / 1000;
     let peers = state.peers.lock().unwrap().clone();
@@ -412,7 +420,7 @@ async fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let (last_sync_ms, last_sync_kind) = state.last_sync.lock().unwrap().clone();
     // The one real LAN address (default-route interface), if known.
     let primary = macwinsync_core::discovery::primary_local_ip();
-    Status {
+    Ok(Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
         paused: state.is_paused(),
@@ -473,15 +481,17 @@ async fn get_status(state: State<'_, Arc<AppState>>) -> Status {
             .unwrap()
             .to_string_lossy()
             .into_owned(),
-    }
+    })
 }
 
 /// The in-app log, oldest first. The status window polls this.
 /// Async for the same reason as `get_status` (v0.2.1): never run a
-/// polled command on the main thread.
+/// polled command on the main thread. Same two rules apply: owned
+/// `AppHandle` (no borrowed `State`), `Result` return type.
 #[tauri::command]
-async fn get_logs(state: State<'_, Arc<AppState>>) -> Vec<LogEntry> {
-    state.logs.lock().unwrap().iter().cloned().collect()
+async fn get_logs(app: AppHandle) -> Result<Vec<LogEntry>, String> {
+    let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
+    Ok(state.logs.lock().unwrap().iter().cloned().collect())
 }
 
 /// Clear the in-app log.
