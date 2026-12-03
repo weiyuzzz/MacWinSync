@@ -264,3 +264,47 @@ frame, far under the 4 MiB cap); max file 256 MiB.
 - Device name: uses the real hostname API (`hostname` crate), not env
   vars — launchd/GUI launches do not set `HOSTNAME`, so every Mac fell
   back to the same name.
+
+## Windows fixes (v0.2.1, 2026-12-03)
+
+Reported from the Windows machine running v0.2: the status window
+stuck on "Loading" — the `get_status` command body ran, but the IPC
+response never reached the page, while background threads (listeners
+on 53318/53319, clipboard sync) worked fine. Code review found no
+single blocking call and no lock inversion (`get_status` holds at
+most one mutex at a time), so the fix targets the two most likely
+causes and removes a third hazard:
+
+- `get_status` / `get_logs` are now `async` commands. In Tauri v2 a
+  synchronous command runs on the main thread; an async command runs
+  on the runtime worker threads, so the WebView event loop can never
+  be stalled by a poll.
+- The status window is visible at startup (was `.visible(false)` +
+  tray summon). A hidden-then-shown WebView2 on Windows did not
+  reliably appear or wake its IPC channel. Tray "Show status" now
+  does unminimize + show + focus.
+- The frontend polls by self-scheduling `setTimeout` instead of
+  `setInterval`, so a stalled poll can never pile overlapping invokes
+  onto the main thread.
+
+Other fixes in the same round:
+
+- **Windows Firewall (install time):** the NSIS installer adds one
+  program-scoped inbound rule (`netsh advfirewall firewall add rule
+  name="MacWinSync" ... program="$INSTDIR\MacWinSync.exe"`) in
+  `windows/hooks.nsh` (`NSIS_HOOK_POSTINSTALL`), removed on
+  uninstall. This needs admin rights, so the installer is now
+  `perMachine` instead of `currentUser`.
+- **Discovery:** registration uses one explicit address — the
+  default-route interface from `primary_local_ip()` — instead of
+  `enable_addr_auto()`, which advertised Tailscale (100.64/10) and
+  VM host-only (192.168.56.1) addresses. Falls back to addr-auto
+  when no default route exists. Trade-off: the address is picked at
+  startup; switching Wi-Fi networks needs a restart to re-advertise.
+- **Connection count:** `sync_connections` now counts outbound dials
+  as well as accepted ones (cap check before dialling, +1 on
+  registration win, the reader thread owns the −1 on exit for both
+  directions). `Status.connections` exposes it, and the status text
+  is decided by it: the "Syncing" / "Syncing · N queued" lines only
+  show with a live connection, "Idle · N device online" counts live
+  connections, not peer-live guesses.
