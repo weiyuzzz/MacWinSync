@@ -96,6 +96,10 @@ struct Status {
     files_synced: u64,
     /// Files currently in the local sync folder (v0.2).
     file_count: usize,
+    /// Live sync connections right now, inbound + outbound (v0.2.1):
+    /// the single number the status text is decided by. The sender
+    /// worker's outbound dials count here too, not just accepted ones.
+    connections: usize,
 }
 
 /// Read + Write as a single trait: a trait object allows only one
@@ -390,8 +394,15 @@ fn same_subnet24(a: IpAddr, b: IpAddr) -> bool {
     }
 }
 
+/// The status window polls this every second. Async on purpose (v0.2.1):
+/// in Tauri v2 a synchronous command runs on the main thread, and on
+/// Windows a slow poll could stall the WebView event loop so the IPC
+/// response never reached the page (UI stuck on "Loading" with a live
+/// backend). An async command runs on the runtime worker threads
+/// instead; the body has no awaits, it just must not run on the main
+/// thread.
 #[tauri::command]
-fn get_status(state: State<'_, Arc<AppState>>) -> Status {
+async fn get_status(state: State<'_, Arc<AppState>>) -> Status {
     let now = macwinsync_core::now_ms();
     let seconds_left = state.pairing_open_until.lock().unwrap().saturating_sub(now) / 1000;
     let peers = state.peers.lock().unwrap().clone();
@@ -455,6 +466,7 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
         queued: state.outbox_depth.load(Ordering::Relaxed),
         files_synced: state.file_engine.lock().unwrap().files_synced,
         file_count: state.file_engine.lock().unwrap().local_manifest().len(),
+        connections: state.sync_connections.load(Ordering::SeqCst),
         sync_folder: state
             .sync_folder
             .lock()
@@ -465,8 +477,10 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
 }
 
 /// The in-app log, oldest first. The status window polls this.
+/// Async for the same reason as `get_status` (v0.2.1): never run a
+/// polled command on the main thread.
 #[tauri::command]
-fn get_logs(state: State<'_, Arc<AppState>>) -> Vec<LogEntry> {
+async fn get_logs(state: State<'_, Arc<AppState>>) -> Vec<LogEntry> {
     state.logs.lock().unwrap().iter().cloned().collect()
 }
 
@@ -775,15 +789,17 @@ fn main() {
         ])
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
-            // this device's pairing code. Hidden at startup; opened from
-            // the tray menu. The window and the tray share the app icon.
+            // this device's pairing code. Visible at startup (v0.2.1):
+            // a window created hidden and shown later from the tray did
+            // not reliably appear or wake its WebView on Windows, and a
+            // hidden WebView2 is a prime suspect for the stuck "Loading"
+            // IPC freeze. The tray menu can still hide/show it.
             let icon = tauri::image::Image::from_bytes(include_bytes!("../icons/icon.png"))?;
             let _window =
                 WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
                     .title("MacWinSync")
                     .icon(icon.clone())?
                     .inner_size(480.0, 640.0)
-                    .visible(false)
                     .build()?;
 
             let show_item = MenuItem::with_id(app, "show", "Show status", true, None::<&str>)?;
@@ -828,7 +844,10 @@ fn main() {
             "show" | "code" => {
                 // Both open the status window, where the pairing code is
                 // displayed (finding 1: println is invisible in a GUI app).
+                // unminimize first: on Windows a minimized window can
+                // ignore show()+focus, so summon it in all three steps.
                 if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
@@ -844,6 +863,7 @@ fn main() {
                 // NEW-5: do not log the live pairing code.
                 println!("MacWinSync: pairing allowed for 60s");
                 if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
                     let _ = w.show();
                     let _ = w.set_focus();
                 }
@@ -1259,7 +1279,7 @@ fn handle_sync_connection(
         // outbound one) — drop the duplicate.
         return false;
     }
-    spawn_conn_reader(state.clone(), peer.id, shared, true);
+    spawn_conn_reader(state.clone(), peer.id, shared);
     true
 }
 
@@ -1417,16 +1437,18 @@ fn spawn_file_scanner(state: Arc<AppState>) {
 /// what makes a single connection bidirectional: the dialling side no
 /// longer has to wait for the peer to dial back. Reuses the same
 /// `recv_envelope` + engine logic the old inbound handler used.
-fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn, accepted: bool) {
+/// Every registered connection — inbound or outbound — has exactly
+/// one reader thread, and that thread owns one `sync_connections`
+/// decrement when it exits (v0.2.1: the count covers both directions,
+/// so the `accepted` flag is gone).
+fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
     std::thread::spawn(move || {
         let mut clipboard = match SystemClipboard::new() {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("MacWinSync: clipboard unavailable: {e}");
                 state.drop_conn(&peer_id, &conn);
-                if accepted {
-                    state.sync_connections.fetch_sub(1, Ordering::SeqCst);
-                }
+                state.sync_connections.fetch_sub(1, Ordering::SeqCst);
                 return;
             }
         };
@@ -1601,15 +1623,19 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn, ac
             }
         }
         state.drop_conn(&peer_id, &conn);
-        if accepted {
-            state.sync_connections.fetch_sub(1, Ordering::SeqCst);
-        }
+        // One decrement per reader thread, both directions (v0.2.1).
+        state.sync_connections.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
 /// Dial a peer, say hello, and register the connection (first wins).
 /// Returns the registered connection, or None if the dial failed or
 /// another connection to this peer already exists.
+///
+/// Outbound connections count in `sync_connections` exactly like
+/// accepted ones (v0.2.1): the cap check runs before dialling, the
+/// count goes up once registration wins, and the reader thread owns
+/// the decrement when the connection ends — same as the inbound path.
 fn connect_and_register(
     state: &Arc<AppState>,
     peer_id: &str,
@@ -1617,6 +1643,9 @@ fn connect_and_register(
 ) -> Option<SharedConn> {
     if let Some(c) = state.get_conn(peer_id) {
         return Some(c);
+    }
+    if state.sync_connections.load(Ordering::SeqCst) >= MAX_SYNC_CONNECTIONS {
+        return None;
     }
     // The trust store is read only when actually connecting, not on
     // every 200 ms loop iteration.
@@ -1643,7 +1672,8 @@ fn connect_and_register(
     if !state.register_conn(peer_id, shared.clone()) {
         return None; // another connection won the race; drop ours
     }
-    spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone(), false);
+    state.sync_connections.fetch_add(1, Ordering::SeqCst);
+    spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone());
     Some(shared)
 }
 
