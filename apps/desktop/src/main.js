@@ -106,15 +106,21 @@ async function refresh() {
     const pill = el('device');
     // Status state machine, highest priority first: paused, queued
     // work, recent activity, online devices, not paired, offline.
-    const online = (s.paired || []).filter((d) => d.connected).length;
+    // The online count is the real live-connection count from the
+    // backend (inbound + outbound, v0.2.1) — not an activity guess:
+    // a sync 10 s ago with zero live connections must not read
+    // "Syncing", and queued work with no peer must not either.
+    const online = (typeof s.connections === 'number')
+      ? s.connections
+      : (s.paired || []).filter((d) => d.connected).length;
     const lastSync = s.last_sync_ms || 0;
     if (s.paused) {
       pill.textContent = 'Paused';
       pill.className = 'pill paused';
-    } else if ((s.queued || 0) > 0) {
+    } else if ((s.queued || 0) > 0 && online > 0) {
       pill.textContent = 'Syncing · ' + s.queued + ' queued';
       pill.className = 'pill';
-    } else if (lastSync && Date.now() - lastSync < 30000) {
+    } else if (lastSync && Date.now() - lastSync < 30000 && online > 0) {
       pill.textContent = 'Syncing';
       pill.className = 'pill';
     } else if (online > 0) {
@@ -207,9 +213,13 @@ el('pair').onclick = async () => {
   } catch (e) { out.textContent = 'Pairing failed: ' + e; }
 };
 refresh();
+// Poll by self-scheduling, not setInterval (v0.2.1): if one poll ever
+// stalls, the next tick is scheduled only after it finishes, so
+// invokes can never pile up on the main thread and wedge the UI.
 // The pairing countdown ring ticks once a second; refresh() is cheap
 // (two local invokes) and also keeps the paired list and status fresh.
-setInterval(refresh, 1000);
+function scheduleRefresh() { setTimeout(async () => { await refresh(); scheduleRefresh(); }, 1000); }
+scheduleRefresh();
 
 // The log view polls separately: newest first, max 200 entries kept.
 async function refreshLogs() {
@@ -250,4 +260,6 @@ el('clear_logs').onclick = async () => {
   refreshLogs();
 };
 refreshLogs();
-setInterval(refreshLogs, 2000);
+// Same self-scheduling poll as refresh() (v0.2.1): never overlap.
+function scheduleLogs() { setTimeout(async () => { await refreshLogs(); scheduleLogs(); }, 2000); }
+scheduleLogs();
