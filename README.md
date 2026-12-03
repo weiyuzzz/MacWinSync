@@ -3,11 +3,15 @@
 Seamless clipboard sync + folder sync between macOS and Windows, over your
 own Wi-Fi. No server, no cloud, no account.
 
-- **v0.1 (this release):** LAN device discovery (mDNS), pairing with a
+- **v0.1:** LAN device discovery (mDNS), pairing with a
   6-digit code, encrypted clipboard **text** sync (copy on one machine,
   paste on the other — no manual send), tray app, background, lightweight.
   The sync folder `~/Documents/MacWinSync` is created on first run.
-- **v0.2 (planned):** folder sync + clipboard images.
+- **v0.2 (this release):** everything in v0.1, plus **bidirectional
+  folder sync** for the sync folder (put a file in on one machine,
+  it appears on the other; edits and deletes propagate too, even
+  when the other machine was offline — deletes are tombstoned).
+  Clipboard images and auto-start are still planned, not built.
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
