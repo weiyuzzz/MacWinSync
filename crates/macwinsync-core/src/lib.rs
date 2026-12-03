@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod crypto;
 pub mod device;
 pub mod discovery;
+pub mod filesync;
 pub mod protocol;
 pub mod store;
 pub mod sync;
