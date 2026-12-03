@@ -217,9 +217,49 @@ No watching, no transfer in v0.1. README states this explicitly.
   built by GitHub Actions on macOS + Windows runners. See README § "What
   was NOT built/tested here".
 
+## File sync (v0.2, implemented 2026-12-03)
+
+Same TLS connection as clipboard, same envelopes, new message types
+(`FileManifest`, `FileRequest`, `FileMeta`, `FileChunk`, `FileDone`,
+`FileDelete`). Files are 64 KiB chunks, base64 in JSON (~87 KiB per
+frame, far under the 4 MiB cap); max file 256 MiB.
+
+- **Engine** (`crates/macwinsync-core/src/filesync.rs`, pure logic):
+  manifest scan (hashes reused when size+mtime are unchanged),
+  last-write-wins by mtime, tombstones (path -> deletion ms,
+  persisted in `tombstones.json`) so a delete survives the peer
+  being offline, incoming transfers land in `.macwinsync-tmp/` and
+  are only renamed into place after the full SHA-256 verifies.
+  Paths are validated on receipt (no `..`, no absolute paths, no
+  backslashes); symlinks, `.DS_Store`/`Thumbs.db`/`desktop.ini`,
+  `~$*`, `*.tmp` and the temp dir are skipped.
+- **Scanner** (desktop, every 2 s): diffs the folder against the
+  last manifest; a file whose mtime is under 1 s old is still being
+  written, so its change is hidden from the engine until it settles.
+  Re-sends the manifest + tombstone deletes every 60 s so missed
+  transfers and deletes converge.
+- **Sender worker**: two queues per peer — priority (clipboard)
+  drains first and fully, bulk (file) drains up to 256 KiB per tick,
+  so a big file can never starve a paste. File envelopes travel
+  over the same shared bidirectional connection as clipboard.
+- **Manifest on connect**: every new connection starts with a
+  manifest exchange, so peers converge immediately.
+- **Limits (honest)**: empty directories do not sync (files only);
+  a delete made while the peer is offline propagates on reconnect
+  via tombstones, but a file created and deleted while the peer is
+  offline leaves no trace (correct — nothing to sync); v0.1 and
+  v0.2 clients are not interoperable for file envelopes (both
+  machines must run v0.2; clipboard still works cross-version only
+  if no file envelope is ever sent, which v0.2 always sends on
+  connect — so in practice, upgrade both machines together).
+- **Tests**: 6 unit tests (path validation, ignore list, scan diff,
+  manifest actions, transfer commit/abort, delete-keeps-newer) +
+  `sync_two_file_engines` integration test over loopback TLS with
+  real temp dirs: create -> edit -> simultaneous create -> delete
+  -> offline delete + reconnect (tombstone path).
+
 ## Open questions / v0.2
 - Clipboard images (PNG) + file-clipboard (paths need the file first).
-- Folder sync: chunked transfer, conflict rename, delete propagation.
 - Auto-start (macOS LaunchAgent, Windows Run key).
 - Device name: uses the real hostname API (`hostname` crate), not env
   vars — launchd/GUI launches do not set `HOSTNAME`, so every Mac fell
