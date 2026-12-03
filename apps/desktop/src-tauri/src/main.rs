@@ -420,6 +420,20 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     let (last_sync_ms, last_sync_kind) = state.last_sync.lock().unwrap().clone();
     // The one real LAN address (default-route interface), if known.
     let primary = macwinsync_core::discovery::primary_local_ip();
+    // Hoist every MutexGuard-derived value into a plain local BEFORE
+    // building the return value (CI #63): a guard created inside the
+    // tail expression lives until the end of the statement, still
+    // borrowing `state` when the async future drops it — E0597. A
+    // `let` drops the guard at the end of its own statement, so the
+    // struct below only holds owned values.
+    let files_synced = state.file_engine.lock().unwrap().files_synced;
+    let file_count = state.file_engine.lock().unwrap().local_manifest().len();
+    let sync_folder = state
+        .sync_folder
+        .lock()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     Ok(Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -472,15 +486,10 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         last_sync_ms,
         last_sync_kind,
         queued: state.outbox_depth.load(Ordering::Relaxed),
-        files_synced: state.file_engine.lock().unwrap().files_synced,
-        file_count: state.file_engine.lock().unwrap().local_manifest().len(),
+        files_synced,
+        file_count,
         connections: state.sync_connections.load(Ordering::SeqCst),
-        sync_folder: state
-            .sync_folder
-            .lock()
-            .unwrap()
-            .to_string_lossy()
-            .into_owned(),
+        sync_folder,
     })
 }
 
@@ -491,7 +500,10 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
 #[tauri::command]
 async fn get_logs(app: AppHandle) -> Result<Vec<LogEntry>, String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
-    Ok(state.logs.lock().unwrap().iter().cloned().collect())
+    // Same hoisting as get_status (CI #63): the guard must be dropped
+    // before the return expression, not inside it.
+    let logs = state.logs.lock().unwrap().iter().cloned().collect();
+    Ok(logs)
 }
 
 /// Clear the in-app log.
