@@ -75,7 +75,10 @@ cargo tauri build
 ### Installers
 
 - macOS: `.dmg` from the CI release job (or `cargo tauri build` locally).
-- Windows: `.msi`/`.exe` (NSIS) from the CI release job.
+- Windows: `.msi`/`.exe` (NSIS) from the CI release job. The installer
+  runs as admin (`perMachine`) and adds a Windows Firewall inbound rule
+  for MacWinSync at install time, so the first connection does not
+  trigger the firewall prompt; the rule is removed on uninstall.
 - macOS: the CI builds a **universal** (arm64 + x86_64) `.dmg`. The dmg
   is **unsigned** (no Apple Developer identity in v0.1), so Gatekeeper
   blocks the first launch: right-click the app → Open → Open, once;
