@@ -13,7 +13,11 @@ use macwinsync_core::clipboard::{Clipboard, SystemClipboard};
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
 use macwinsync_core::discovery::{Discovery, DiscoveryEvent};
-use macwinsync_core::protocol::{Envelope, MessageType};
+use macwinsync_core::filesync::{
+    scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine, LocalChange, MetaDecision,
+    RemoteAction,
+};
+use macwinsync_core::protocol::{Envelope, FileEntry, MessageType};
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::SyncEngine;
 use macwinsync_core::syncfolder::ensure_sync_folder_for;
@@ -23,11 +27,11 @@ use macwinsync_core::transport::{
     recv_envelope, send_envelope, send_pair_request_tls, PairingRequest, PAIRING_PORT, SYNC_PORT,
 };
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -44,6 +48,11 @@ const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_PAIRING_FAILURES: u32 = 5;
 /// Outbox capacity in the sender worker (finding 3).
 const OUTBOX_CAP: usize = 10;
+/// Bulk (file) outbox capacity per peer (v0.2). A 256 MiB file is
+/// ~4,100 chunks; the cap bounds memory when a peer is offline, and
+/// a dropped chunk aborts cleanly at the receiver and retries on the
+/// next manifest exchange.
+const BULK_CAP: usize = 8192;
 
 #[derive(Debug, Clone, Serialize)]
 struct PairedDeviceInfo {
@@ -83,6 +92,10 @@ struct Status {
     last_sync_kind: String,
     /// Envelopes waiting in the sender worker's outbox (all peers).
     queued: usize,
+    /// Files fully synced (either direction) since start (v0.2).
+    files_synced: u64,
+    /// Files currently in the local sync folder (v0.2).
+    file_count: usize,
 }
 
 /// Read + Write as a single trait: a trait object allows only one
@@ -139,6 +152,14 @@ struct AppState {
     peer_last_sync: Mutex<HashMap<String, (u64, String)>>,
     /// Envelopes waiting in the sender worker's outbox (all peers).
     outbox_depth: AtomicUsize,
+    /// File sync engine (v0.2): manifests, tombstones, transfers.
+    file_engine: Mutex<FileEngine>,
+    /// Sequence numbers for file envelopes (clipboard has its own).
+    file_seq: AtomicU64,
+    /// Outgoing file envelopes, by target peer id. Producers: the
+    /// file scanner (local changes, manifests) and the reader threads
+    /// (FileRequest replies, DeleteRemote). Consumer: sender worker.
+    file_tx: std::sync::mpsc::Sender<(String, Envelope)>,
 }
 
 impl AppState {
@@ -230,6 +251,9 @@ impl AppState {
         }
         self.mark_peer_live(peer_id);
         self.touch_peer_seen(peer_id);
+        // A fresh connection starts with a manifest exchange, so the
+        // peer learns what we have (and what we deleted) right away.
+        self.send_manifest_to(peer_id);
         true
     }
 
@@ -256,6 +280,37 @@ impl AppState {
         if removed {
             self.unmark_peer_live(peer_id);
         }
+    }
+
+    /// Send our manifest plus a FileDelete for every tombstone to one
+    /// peer. Sent when a connection to the peer opens and every 60 s
+    /// by the file scanner, so deletes and missed transfers converge.
+    fn send_manifest_to(&self, peer_id: &str) {
+        let (entries, tombs) = {
+            let eng = self.file_engine.lock().unwrap();
+            (eng.local_manifest(), eng.tombstones().clone())
+        };
+        let now = macwinsync_core::now_ms();
+        let _ = self.file_tx.send((
+            peer_id.to_string(),
+            Envelope::file_manifest(&self.identity.id, self.next_file_seq(), now, entries),
+        ));
+        for (path, deleted_ms) in &tombs {
+            let _ = self.file_tx.send((
+                peer_id.to_string(),
+                Envelope::file_delete(
+                    &self.identity.id,
+                    self.next_file_seq(),
+                    now,
+                    path,
+                    *deleted_ms,
+                ),
+            ));
+        }
+    }
+
+    fn next_file_seq(&self) -> u64 {
+        self.file_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
     /// Record a clipboard sync (status window + log), both directions.
@@ -398,6 +453,8 @@ fn get_status(state: State<'_, Arc<AppState>>) -> Status {
         last_sync_ms,
         last_sync_kind,
         queued: state.outbox_depth.load(Ordering::Relaxed),
+        files_synced: state.file_engine.lock().unwrap().files_synced,
+        file_count: state.file_engine.lock().unwrap().local_manifest().len(),
         sync_folder: state
             .sync_folder
             .lock()
@@ -460,6 +517,9 @@ fn apply_sync_folder(state: &Arc<AppState>, path: PathBuf) -> Result<String, Str
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
     *state.sync_folder.lock().unwrap() = path.clone();
+    // The file engine follows the folder: manifests and transfers
+    // reset, the next scan rebuilds from the new location.
+    state.file_engine.lock().unwrap().set_root(path.clone());
     state.push_log("info", format!("sync folder changed to {}", path.display()));
     Ok(path.to_string_lossy().into_owned())
 }
@@ -635,6 +695,9 @@ fn main() {
         .expect("failed to load/create device identity");
     let sync_folder = ensure_sync_folder_for(&store).expect("failed to create sync folder");
     println!("MacWinSync: sync folder {}", sync_folder.display());
+    // File sync channel (v0.2): the scanner and the reader threads
+    // produce file envelopes; the sender worker consumes them.
+    let (file_tx, file_rx) = std::sync::mpsc::channel::<(String, Envelope)>();
 
     let state = Arc::new(AppState {
         store: store.clone(),
@@ -648,7 +711,7 @@ fn main() {
         pause_item: Mutex::new(None),
         sync_connections: AtomicUsize::new(0),
         pairing_connections: AtomicUsize::new(0),
-        sync_folder: Mutex::new(sync_folder),
+        sync_folder: Mutex::new(sync_folder.clone()),
         peer_live: Mutex::new(HashMap::new()),
         peer_probe: Mutex::new(HashMap::new()),
         probing: AtomicBool::new(false),
@@ -657,7 +720,14 @@ fn main() {
         last_sync: Mutex::new((0, String::new())),
         peer_last_sync: Mutex::new(HashMap::new()),
         outbox_depth: AtomicUsize::new(0),
+        file_engine: Mutex::new(FileEngine::new(sync_folder.clone())),
+        file_seq: AtomicU64::new(0),
+        file_tx,
     });
+    // Restore delete tombstones from the previous run.
+    if let Ok(tombs) = store.load_tombstones() {
+        state.file_engine.lock().unwrap().set_tombstones(tombs);
+    }
     state.push_log(
         "info",
         format!(
@@ -669,7 +739,9 @@ fn main() {
     );
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
-    spawn_sync_loop(state.clone());
+    spawn_sync_loop(state.clone(), file_rx);
+    // Background: file scanner -> sender worker (v0.2).
+    spawn_file_scanner(state.clone());
     // Background: mDNS discovery (results land in state.peers).
     spawn_discovery(state.clone(), identity.clone());
     // Background: TLS pairing listener (accepts only inside the 60 s window).
@@ -796,10 +868,14 @@ fn main() {
 /// Clipboard watcher: polls the OS clipboard and feeds the engine; emitted
 /// envelopes go to the sender worker thread (finding 3 — the watcher
 /// never blocks on a network connect).
-fn spawn_sync_loop(state: Arc<AppState>) {
+fn spawn_sync_loop(state: Arc<AppState>, file_rx: std::sync::mpsc::Receiver<(String, Envelope)>) {
     let (tx, rx) = std::sync::mpsc::channel::<Envelope>();
     *state.send_tx.lock().unwrap() = Some(tx.clone());
-    spawn_sender_worker(state.clone(), rx);
+    spawn_sender_worker(state.clone(), rx, file_rx);
+    // The watcher thread gets its own Arc clone: the closure moves
+    // what it captures, and `state` is still needed below for the
+    // TLS server (clippy E0382 in CI #39 otherwise).
+    let watcher_state = state.clone();
     std::thread::spawn(move || {
         let mut clipboard = match SystemClipboard::new() {
             Ok(c) => c,
@@ -812,7 +888,7 @@ fn spawn_sync_loop(state: Arc<AppState>) {
         loop {
             std::thread::sleep(std::time::Duration::from_millis(300));
             let current = clipboard.get_text().ok().flatten();
-            if state.is_paused() {
+            if watcher_state.is_paused() {
                 // While paused, track the clipboard so a copy made during
                 // the pause is not retroactively sent on resume.
                 last_text = current;
@@ -821,13 +897,17 @@ fn spawn_sync_loop(state: Arc<AppState>) {
             if current != last_text {
                 if let Some(text) = &current {
                     let now = macwinsync_core::now_ms();
-                    state.engine.lock().unwrap().on_local_clipboard(text, now);
+                    watcher_state
+                        .engine
+                        .lock()
+                        .unwrap()
+                        .on_local_clipboard(text, now);
                 }
                 last_text = current;
             }
             let env = {
                 let now = macwinsync_core::now_ms();
-                state.engine.lock().unwrap().poll(now)
+                watcher_state.engine.lock().unwrap().poll(now)
             };
             if let Some(env) = env {
                 if tx.send(env).is_err() {
@@ -841,18 +921,27 @@ fn spawn_sync_loop(state: Arc<AppState>) {
 }
 
 /// Sender worker (finding 3 / NEW-3): one shared TLS connection per
-/// paired peer, `hello` on a fresh connect, and a **per-peer** outbox
-/// queue (bounded at 10 envelopes) retried independently. A stuck or
-/// offline peer stalls only its own queue — it can no longer wedge the
-/// whole worker (head-of-line blocking) or block delivery to healthy
-/// peers, and a retry never re-sends to peers that already received it.
+/// paired peer, `hello` on a fresh connect, and **per-peer** outbox
+/// queues retried independently. A stuck or offline peer stalls only
+/// its own queue — it can no longer wedge the whole worker
+/// (head-of-line blocking) or block delivery to healthy peers, and a
+/// retry never re-sends to peers that already received it.
+///
+/// Two queues per peer (v0.2): priority (clipboard) drains first and
+/// fully, bulk (file envelopes) drains up to 256 KiB per tick — a big
+/// file transfer can never starve a clipboard paste behind it.
 ///
 /// The connection lives in the shared map (`state.conns`), so the
 /// sender writes on the same stream the reader thread reads from —
 /// one connection carries traffic both ways.
-fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envelope>) {
+fn spawn_sender_worker(
+    state: Arc<AppState>,
+    rx: std::sync::mpsc::Receiver<Envelope>,
+    file_rx: std::sync::mpsc::Receiver<(String, Envelope)>,
+) {
     std::thread::spawn(move || {
-        let mut queues: HashMap<String, VecDeque<Envelope>> = HashMap::new();
+        let mut prio: HashMap<String, VecDeque<Envelope>> = HashMap::new();
+        let mut bulk: HashMap<String, VecDeque<Envelope>> = HashMap::new();
         // Earliest ms at which the next attempt to a peer may run.
         // NEW-3: recorded at attempt END with a 5 s backoff on failure.
         // Recording it at attempt start let a black-hole peer (10 s
@@ -866,7 +955,7 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     // not discovered yet — it gets it when it appears.
                     let paired = state.store.load_paired().unwrap_or_default();
                     for peer in &paired {
-                        let q = queues.entry(peer.id.clone()).or_default();
+                        let q = prio.entry(peer.id.clone()).or_default();
                         if q.len() >= OUTBOX_CAP {
                             // Drop the oldest; net outbox depth unchanged.
                             q.pop_front();
@@ -879,7 +968,15 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                     let ids: std::collections::HashSet<&str> =
                         paired.iter().map(|d| d.id.as_str()).collect();
                     let mut dropped = 0usize;
-                    queues.retain(|id, q| {
+                    prio.retain(|id, q| {
+                        if ids.contains(id.as_str()) {
+                            true
+                        } else {
+                            dropped += q.len();
+                            false
+                        }
+                    });
+                    bulk.retain(|id, q| {
                         if ids.contains(id.as_str()) {
                             true
                         } else {
@@ -904,30 +1001,58 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
+            // Drain file envelopes into the per-peer bulk queues
+            // (bounded per tick so clipboard keeps its turn).
+            for _ in 0..64 {
+                match file_rx.try_recv() {
+                    Ok((peer_id, env)) => {
+                        let q = bulk.entry(peer_id).or_default();
+                        if q.len() >= BULK_CAP {
+                            q.pop_front();
+                        } else {
+                            state.outbox_depth.fetch_add(1, Ordering::SeqCst);
+                        }
+                        q.push_back(env);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                }
+            }
             let now = macwinsync_core::now_ms();
             let peers = state.peers.lock().unwrap().clone();
-            for (peer_id, queue) in queues.iter_mut() {
-                if queue.is_empty() {
+            // Collect the peer ids first: sending borrows the queues.
+            let mut peer_ids: Vec<String> = prio
+                .keys()
+                .chain(bulk.keys())
+                .cloned()
+                .collect::<std::collections::HashSet<_>>()
+                .into_iter()
+                .collect();
+            peer_ids.sort();
+            for peer_id in peer_ids {
+                let has_prio = prio.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
+                let has_bulk = bulk.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
+                if !has_prio && !has_bulk {
                     continue;
                 }
-                if now < next_attempt.get(peer_id).copied().unwrap_or(0) {
+                if now < next_attempt.get(&peer_id).copied().unwrap_or(0) {
                     continue;
                 }
-                let addrs = match peers.get(peer_id) {
+                let addrs = match peers.get(&peer_id) {
                     Some(a) if !a.is_empty() => a.clone(),
                     _ => continue, // not discovered yet; keep queued
                 };
-                let conn = match state.get_conn(peer_id) {
+                let conn = match state.get_conn(&peer_id) {
                     Some(c) => c,
-                    None => match connect_and_register(&state, peer_id, &addrs) {
+                    None => match connect_and_register(&state, &peer_id, &addrs) {
                         Some(c) => c,
                         // Lost a registration race? The winner is live.
-                        None => match state.get_conn(peer_id) {
+                        None => match state.get_conn(&peer_id) {
                             Some(c) => c,
                             None => {
                                 // Stale address? Drop it so the next attempt
                                 // retries after re-discovery (finding 12).
-                                state.peers.lock().unwrap().remove(peer_id);
+                                state.peers.lock().unwrap().remove(&peer_id);
                                 next_attempt
                                     .insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
                                 continue;
@@ -935,23 +1060,75 @@ fn spawn_sender_worker(state: Arc<AppState>, rx: std::sync::mpsc::Receiver<Envel
                         },
                     },
                 };
-                let is_clipboard = queue.front().unwrap().msg_type == MessageType::ClipboardText;
-                let sent = {
-                    let mut guard = conn.lock().unwrap();
-                    send_envelope(&mut *guard, queue.front().unwrap())
-                };
-                match sent {
-                    Ok(()) => {
-                        queue.pop_front();
-                        state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
-                        next_attempt.insert(peer_id.clone(), 0);
-                        if is_clipboard {
-                            state.record_sync_sent(peer_id);
+                // Priority first: clipboard drains fully (bounded).
+                let mut sent_any = false;
+                for _ in 0..10 {
+                    let Some(env) = prio.get(&peer_id).and_then(|q| q.front()).cloned() else {
+                        break;
+                    };
+                    let is_clipboard = env.msg_type == MessageType::ClipboardText;
+                    let sent = {
+                        let mut guard = conn.lock().unwrap();
+                        send_envelope(&mut *guard, &env)
+                    };
+                    match sent {
+                        Ok(()) => {
+                            prio.get_mut(&peer_id).unwrap().pop_front();
+                            state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
+                            next_attempt.insert(peer_id.clone(), 0);
+                            sent_any = true;
+                            if is_clipboard {
+                                state.record_sync_sent(&peer_id);
+                            }
+                        }
+                        Err(_) => {
+                            state.drop_conn(&peer_id, &conn);
+                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                            break;
                         }
                     }
-                    Err(_) => {
-                        state.drop_conn(peer_id, &conn);
-                        next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                }
+                if state.get_conn(&peer_id).is_none() {
+                    continue; // connection dropped above; retry later
+                }
+                // Bulk next, up to 256 KiB per tick per peer.
+                let mut budget: usize = 256 * 1024;
+                loop {
+                    let Some(env) = bulk.get(&peer_id).and_then(|q| q.front()).cloned() else {
+                        break;
+                    };
+                    let cost = env.data.as_ref().map(|d| d.len() * 3 / 4).unwrap_or(1024);
+                    if cost > budget && sent_any {
+                        break;
+                    }
+                    let sent = {
+                        let mut guard = conn.lock().unwrap();
+                        send_envelope(&mut *guard, &env)
+                    };
+                    match sent {
+                        Ok(()) => {
+                            let done_path = if env.msg_type == MessageType::FileDone {
+                                env.path.clone()
+                            } else {
+                                None
+                            };
+                            bulk.get_mut(&peer_id).unwrap().pop_front();
+                            state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
+                            next_attempt.insert(peer_id.clone(), 0);
+                            sent_any = true;
+                            budget = budget.saturating_sub(cost);
+                            if let Some(path) = done_path {
+                                state.push_log(
+                                    "info",
+                                    format!("sent file {} to peer {}", path, short_id(&peer_id)),
+                                );
+                            }
+                        }
+                        Err(_) => {
+                            state.drop_conn(&peer_id, &conn);
+                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                            break;
+                        }
                     }
                 }
             }
@@ -1004,7 +1181,7 @@ fn spawn_tls_server(state: Arc<AppState>) {
                 }
             };
             match accept_tls(&listener, config) {
-                Ok(mut stream) => {
+                Ok(stream) => {
                     let state = state.clone();
                     // Finding 7: cap concurrent connections, and bound
                     // how long a half-open connection can hold a thread.
@@ -1033,14 +1210,6 @@ fn spawn_tls_server(state: Arc<AppState>) {
     });
 }
 
-/// One accepted sync connection. The peer is identified by the
-/// certificate fingerprint from the TLS handshake (finding 11), and
-/// every envelope's `origin` must match that peer — a paired peer cannot
-/// spoof another peer's origin.
-///
-/// NEW-1: the first envelope is read BEFORE fingerprinting. The TLS
-/// handshake only runs on first I/O, so `peer_certificates()` is `None`
-/// until then; fingerprinting first dropped every connection.
 /// One accepted sync connection. The peer is identified by the
 /// certificate fingerprint from the TLS handshake (finding 11), and
 /// every envelope's `origin` must match that peer — a paired peer cannot
@@ -1097,7 +1266,158 @@ fn handle_sync_connection(
     true
 }
 
-/// Reader thread for one shared connection (inbound or outbound).
+/// Send one local file to one peer: FileMeta, then 64 KiB chunks,
+/// then FileDone. The envelopes go through the file channel to the
+/// sender worker's bulk queue (never the priority clipboard queue).
+/// A file that vanished or became unreadable mid-send is skipped;
+/// the next scan retries it.
+fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry) {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let now = macwinsync_core::now_ms();
+    let root = state.file_engine.lock().unwrap().root().to_path_buf();
+    let tx = &state.file_tx;
+    if tx
+        .send((
+            peer_id.to_string(),
+            Envelope::file_meta(&state.identity.id, state.next_file_seq(), now, entry),
+        ))
+        .is_err()
+    {
+        return;
+    }
+    let mut offset = 0u64;
+    while offset < entry.size {
+        let chunk = match macwinsync_core::filesync::read_chunk(&root, &entry.path, offset) {
+            Ok(c) if !c.is_empty() => c,
+            _ => return,
+        };
+        if tx
+            .send((
+                peer_id.to_string(),
+                Envelope::file_chunk(
+                    &state.identity.id,
+                    state.next_file_seq(),
+                    now,
+                    &entry.path,
+                    offset,
+                    &B64.encode(&chunk),
+                ),
+            ))
+            .is_err()
+        {
+            return;
+        }
+        offset += chunk.len() as u64;
+    }
+    let _ = tx.send((
+        peer_id.to_string(),
+        Envelope::file_done(&state.identity.id, state.next_file_seq(), now, entry),
+    ));
+}
+
+/// File scanner thread (v0.2): every 2 s, scan the sync folder and
+/// push local changes to every paired peer; every 60 s, re-send the
+/// manifest to every paired peer so missed transfers and deletes
+/// converge. A file whose mtime is under 1 s old is still being
+/// written — it is left for the next scan. Tombstones are persisted
+/// whenever they change.
+fn spawn_file_scanner(state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        let mut last_manifest: BTreeMap<String, FileEntry> = BTreeMap::new();
+        let mut last_manifest_sent = 0u64;
+        let mut last_tombstones: std::collections::HashMap<String, u64> =
+            std::collections::HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if state.is_paused() {
+                continue;
+            }
+            let now = macwinsync_core::now_ms();
+            let root = state.sync_folder.lock().unwrap().clone();
+            let (manifest, skipped) = match scan_dir(&root, Some(&last_manifest)) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("MacWinSync: file scan failed: {e}");
+                    continue;
+                }
+            };
+            for s in &skipped {
+                state.push_log("info", format!("skipped file {} ({})", s.path, s.reason));
+            }
+            // A file whose mtime is under 1 s old is still being
+            // written. Hide its change from the engine this round
+            // (keep the old entry) so the next scan re-detects it
+            // once settled — feeding it now would send a stale hash
+            // and the receiver would reject the transfer.
+            let old_local: BTreeMap<String, FileEntry> = state
+                .file_engine
+                .lock()
+                .unwrap()
+                .local_manifest()
+                .into_iter()
+                .map(|e| (e.path.clone(), e))
+                .collect();
+            let mut filtered = manifest.clone();
+            for (path, entry) in &manifest {
+                if old_local.get(path) != Some(entry) && now.saturating_sub(entry.mtime_ms) < 1000 {
+                    match old_local.get(path) {
+                        Some(old) => {
+                            filtered.insert(path.clone(), old.clone());
+                        }
+                        None => {
+                            filtered.remove(path);
+                        }
+                    }
+                }
+            }
+            let changes = state
+                .file_engine
+                .lock()
+                .unwrap()
+                .on_local_scan(filtered, now);
+            last_manifest = manifest;
+            let paired = state.store.load_paired().unwrap_or_default();
+            for change in changes {
+                match change {
+                    LocalChange::Upsert(entry) => {
+                        for peer in &paired {
+                            send_file_to_peer(&state, &peer.id, &entry);
+                        }
+                    }
+                    LocalChange::Delete { path, deleted_ms } => {
+                        for peer in &paired {
+                            let _ = state.file_tx.send((
+                                peer.id.clone(),
+                                Envelope::file_delete(
+                                    &state.identity.id,
+                                    state.next_file_seq(),
+                                    now,
+                                    &path,
+                                    deleted_ms,
+                                ),
+                            ));
+                        }
+                        state.push_log("info", format!("deleted file {path}"));
+                    }
+                }
+            }
+            // Persist tombstones when they changed.
+            let tombs = state.file_engine.lock().unwrap().tombstones().clone();
+            if tombs != last_tombstones {
+                if state.store.save_tombstones(&tombs).is_ok() {
+                    last_tombstones = tombs;
+                }
+            }
+            // Convergence: re-send the manifest every 60 s.
+            if now - last_manifest_sent >= 60_000 {
+                last_manifest_sent = now;
+                for peer in &paired {
+                    state.send_manifest_to(&peer.id);
+                }
+            }
+        }
+    });
+}
 /// Applies every envelope the peer sends on this connection — this is
 /// what makes a single connection bidirectional: the dialling side no
 /// longer has to wait for the peer to dial back. Reuses the same
@@ -1127,10 +1447,157 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn, ac
                         continue;
                     }
                     let now = macwinsync_core::now_ms();
-                    let text = state.engine.lock().unwrap().on_remote(&env, now);
-                    if let Some(text) = text {
-                        let _ = clipboard.set_text(&text);
-                        state.record_sync_received(&peer_id);
+                    match env.msg_type {
+                        MessageType::ClipboardText => {
+                            let text = state.engine.lock().unwrap().on_remote(&env, now);
+                            if let Some(text) = text {
+                                let _ = clipboard.set_text(&text);
+                                state.record_sync_received(&peer_id);
+                            }
+                        }
+                        // File sync (v0.2). While paused, file
+                        // envelopes are ignored — the 60 s manifest
+                        // cycle re-drives them after resume.
+                        MessageType::FileManifest if !state.is_paused() => {
+                            let files = env.files.clone().unwrap_or_default();
+                            let actions = state
+                                .file_engine
+                                .lock()
+                                .unwrap()
+                                .on_remote_manifest(&peer_id, files);
+                            for action in actions {
+                                match action {
+                                    RemoteAction::Download(path) => {
+                                        let _ = state.file_tx.send((
+                                            peer_id.clone(),
+                                            Envelope::file_request(
+                                                &state.identity.id,
+                                                state.next_file_seq(),
+                                                now,
+                                                &path,
+                                            ),
+                                        ));
+                                    }
+                                    RemoteAction::DeleteRemote { path, deleted_ms } => {
+                                        let _ = state.file_tx.send((
+                                            peer_id.clone(),
+                                            Envelope::file_delete(
+                                                &state.identity.id,
+                                                state.next_file_seq(),
+                                                now,
+                                                &path,
+                                                deleted_ms,
+                                            ),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                        MessageType::FileRequest if !state.is_paused() => {
+                            if let Some(path) = &env.path {
+                                let entry = state.file_engine.lock().unwrap().on_file_request(path);
+                                if let Some(entry) = entry {
+                                    send_file_to_peer(&state, &peer_id, &entry);
+                                }
+                            }
+                        }
+                        MessageType::FileMeta if !state.is_paused() => {
+                            if let (Some(path), Some(size), Some(hash), Some(mtime)) =
+                                (env.path.clone(), env.size, env.hash.clone(), env.mtime_ms)
+                            {
+                                let entry = FileEntry {
+                                    path,
+                                    size,
+                                    hash,
+                                    mtime_ms: mtime,
+                                };
+                                if state
+                                    .file_engine
+                                    .lock()
+                                    .unwrap()
+                                    .on_remote_meta(&peer_id, &entry)
+                                    == MetaDecision::Start
+                                {
+                                    state
+                                        .push_log("info", format!("receiving file {}", entry.path));
+                                }
+                            }
+                        }
+                        MessageType::FileChunk if !state.is_paused() => {
+                            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+                            if let (Some(path), Some(offset), Some(data)) =
+                                (env.path.clone(), env.offset, env.data.clone())
+                            {
+                                if let Ok(bytes) = B64.decode(&data) {
+                                    if state
+                                        .file_engine
+                                        .lock()
+                                        .unwrap()
+                                        .on_remote_chunk(&peer_id, &path, offset, &bytes)
+                                        == ChunkDecision::Aborted
+                                    {
+                                        state.push_log(
+                                            "info",
+                                            format!("file transfer aborted: {path}"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                        MessageType::FileDone if !state.is_paused() => {
+                            if let (Some(path), Some(size), Some(hash), Some(mtime)) =
+                                (env.path.clone(), env.size, env.hash.clone(), env.mtime_ms)
+                            {
+                                let entry = FileEntry {
+                                    path,
+                                    size,
+                                    hash,
+                                    mtime_ms: mtime,
+                                };
+                                match state
+                                    .file_engine
+                                    .lock()
+                                    .unwrap()
+                                    .on_remote_done(&peer_id, &entry)
+                                {
+                                    DoneDecision::Committed => {
+                                        state.push_log(
+                                            "info",
+                                            format!(
+                                                "received file {} from peer {}",
+                                                entry.path,
+                                                short_id(&peer_id)
+                                            ),
+                                        );
+                                    }
+                                    DoneDecision::Mismatch => {
+                                        state.push_log(
+                                            "info",
+                                            format!(
+                                                "file transfer failed hash check: {}",
+                                                entry.path
+                                            ),
+                                        );
+                                    }
+                                    DoneDecision::Unknown => {}
+                                }
+                            }
+                        }
+                        MessageType::FileDelete if !state.is_paused() => {
+                            if let (Some(path), Some(deleted_ms)) = (env.path.clone(), env.mtime_ms)
+                            {
+                                if state
+                                    .file_engine
+                                    .lock()
+                                    .unwrap()
+                                    .on_remote_delete(&path, deleted_ms)
+                                    == DeleteOutcome::Deleted
+                                {
+                                    state.push_log("info", format!("deleted file {path}"));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 Ok(None) => break, // clean EOF: peer closed the connection
