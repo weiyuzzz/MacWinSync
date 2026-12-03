@@ -128,6 +128,8 @@ async function refresh() {
       pill.className = 'pill bad';
     }
     el('linked_peers').textContent = online + ' / ' + (s.paired || []).length;
+    el('file_count').textContent = String(s.file_count ?? 0);
+    el('files_synced').textContent = String(s.files_synced ?? 0);
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
     renderPaired(s.paired || []);
     const code = await invoke('show_pairing_code');
