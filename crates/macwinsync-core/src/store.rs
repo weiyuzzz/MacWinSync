@@ -68,7 +68,10 @@ impl Store {
     /// Atomic write (temp file + rename), with fsync for durability and
     /// an optional Unix mode applied to the temp file *before* the rename
     /// (so a private key is never briefly world-readable).
-    fn atomic_write_mode(&self, name: &str, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+    /// Named `_mode` because on non-Unix targets the value is never read
+    /// (the `#[cfg(unix)]` use below is compiled out) — plain `mode`
+    /// trips clippy's unused-variable lint on the Windows job.
+    fn atomic_write_mode(&self, name: &str, bytes: &[u8], _mode: Option<u32>) -> Result<()> {
         use std::io::Write as _;
         self.ensure_dir()?;
         // Uniqueness: pid + ms + random + a process-wide counter.
@@ -86,7 +89,7 @@ impl Store {
         {
             let mut f = fs::File::create(&tmp)?;
             #[cfg(unix)]
-            if let Some(m) = mode {
+            if let Some(m) = _mode {
                 use std::os::unix::fs::PermissionsExt;
                 f.set_permissions(fs::Permissions::from_mode(m))?;
             }
