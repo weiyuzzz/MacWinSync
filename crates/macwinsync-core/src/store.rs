@@ -1,8 +1,9 @@
 //! Local persistence: device id + paired devices, stored as JSON with
 //! atomic writes (temp file + rename).
 
-use crate::Result;
+use crate::{err, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -254,6 +255,21 @@ impl Store {
 
     pub fn load_peer_cert(&self, id: &str) -> Option<String> {
         fs::read_to_string(self.dir.join(format!("{id}.pem"))).ok()
+    }
+
+    /// Delete tombstones (v0.2 file sync): path -> deletion ms.
+    /// Persisted so a delete survives restarts and the peer being
+    /// offline when it happened.
+    pub fn save_tombstones(&self, tombstones: &HashMap<String, u64>) -> Result<()> {
+        let bytes = serde_json::to_vec(tombstones).map_err(|e| err(e.to_string()))?;
+        self.atomic_write("tombstones.json", &bytes)
+    }
+
+    pub fn load_tombstones(&self) -> Result<HashMap<String, u64>> {
+        match self.read("tombstones.json")? {
+            Some(b) => serde_json::from_slice(&b).map_err(|e| err(e.to_string())),
+            None => Ok(HashMap::new()),
+        }
     }
 
     /// All pinned peer cert PEMs, for building TLS configs. A paired peer
