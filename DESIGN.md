@@ -1,4 +1,4 @@
-# MacWinSync — DESIGN.md (v0.1)
+# MacWinSync — DESIGN.md (v0.3.0)
 
 ## Goal
 Seamless clipboard TEXT sync + LAN device pairing between macOS and Windows,
@@ -101,9 +101,13 @@ Envelope:
  "ts_ms":1796200000000,"text":"...","hash":"<sha256 hex of text>"}
 ```
 
-Message types: `hello`, `ping`, `clipboard_text`, `bye`. `hello` is
-sent first on every sync connection (it binds the connection to the
-peer's origin); `ping`/`bye` are reserved and currently unused.
+Message types: `hello`, `ping`, `clipboard_text`, `bye`, plus the v0.2
+file types (`file_manifest`, `file_request`, `file_meta`, `file_chunk`,
+`file_done`, `file_delete`) and the v0.3.0 `unknown` fallback (see
+"Protocol negotiation (v0.3.0)" below). `hello` is sent first on every
+sync connection (it binds the connection to the peer's origin);
+`ping` is the heartbeat (v0.3.0, every 5 s per live connection).
+`bye` is reserved and currently unused.
 Max frame: 4 MiB; a text clipboard over 1 MiB is dropped silently by
 the sync engine, not synced.
 Max frame: 4 MiB (v0.1 text only; a text clipboard over 1 MiB is rejected
@@ -248,10 +252,13 @@ frame, far under the 4 MiB cap); max file 256 MiB.
   a delete made while the peer is offline propagates on reconnect
   via tombstones, but a file created and deleted while the peer is
   offline leaves no trace (correct — nothing to sync); v0.1 and
-  v0.2 clients are not interoperable for file envelopes (both
-  machines must run v0.2; clipboard still works cross-version only
-  if no file envelope is ever sent, which v0.2 always sends on
-  connect — so in practice, upgrade both machines together).
+  v0.2 clients are not interoperable for file envelopes (v0.2 sends
+  a manifest on connect, which kills a v0.1 reader — see the v0.3.0
+  section). v0.3.0 degrades gracefully: it does clipboard-only with
+  a v0.1 peer and full file sync with a v0.2 peer, so a mixed
+  v0.2/v0.3.0 pair works; both machines should still run v0.3.0 to
+  get the heartbeat, honest status, single-instance guard and file
+  log.
 - **Tests**: 6 unit tests (path validation, ignore list, scan diff,
   manifest actions, transfer commit/abort, delete-keeps-newer) +
   `sync_two_file_engines` integration test over loopback TLS with
@@ -308,3 +315,153 @@ Other fixes in the same round:
   is decided by it: the "Syncing" / "Syncing · N queued" lines only
   show with a live connection, "Idle · N device online" counts live
   connections, not peer-live guesses.
+
+## v0.3.0 — graceful degradation, heartbeat, single-instance, file log (2026-12-05)
+
+Root cause fixed: Windows ran v0.2, the Mac still ran v0.1.0. v0.2
+sends a `FileManifest` on every new connection; v0.1's `MessageType`
+had no file variants and no `#[serde(other)]` fallback, so its serde
+parse failed, its reader did `Err(_) => break`, the connection died,
+the sender redialled after a 5 s backoff, and the cycle repeated
+forever. The probe only sends `Hello` (v0.1-compatible), so the peer
+looked "reachable" while no sync ever happened, and no error was
+logged anywhere useful.
+
+### Protocol negotiation — wire `v` stays 1
+
+The frame format is unchanged and `PROTOCOL_VERSION` is **not**
+bumped: `recv` rejects any envelope with `v != 1`, and old builds
+(v0.1, v0.2) strictly require `v == 1`, so a bumped Hello would be
+dropped by an old peer before any negotiation could happen.
+Negotiation happens at the `Hello` layer instead:
+
+- `Envelope` gained an optional `caps: Option<u32>` field (serde
+  default, skipped when absent). Old builds ignore unknown JSON
+  fields, so a v0.3.0 Hello parses fine on v0.1/v0.2.
+- `CAP_FILE_SYNC = 0x01`. A v0.3.0 Hello advertises it.
+- A peer is file-capable if its Hello advertises the cap **or** it
+  sends any file-type envelope first — that is how v0.2 peers are
+  detected, since v0.2 sends a manifest on connect unconditionally.
+- File envelopes are **never** sent to a peer that has not
+  demonstrated file support. `PeerFileCaps` in core is a sticky-OR
+  state machine (`on_hello` ORs the cap bit; `on_envelope` marks
+  capable on any file-type envelope). Capability is re-derived on
+  every new connection: `drop_conn` clears the peer's entry when
+  its connection actually dies (clearing in `register_conn` would
+  wipe caps just learned from the Hello that precedes it).
+- Result: v0.3.0 does clipboard-only with a v0.1 peer, full file
+  sync with a v0.2 peer and with itself. No file envelope can ever
+  be sent to a v0.1 reader, so the incident's killer is gone even
+  when the two machines run different versions.
+
+### Unknown fallback + per-envelope containment
+
+- `MessageType` gained an `#[serde(other)]` `Unknown` variant: an
+  unknown type parses and is ignored/logged instead of killing the
+  connection.
+- `recv_envelope` skips malformed-JSON frames (up to 5 consecutive;
+  the 6th bad frame ends the connection) and keeps reading.
+  Hard decode errors — oversize frame, unsupported version — still
+  fail the whole connection. The "a file failure cannot kill
+  clipboard" claim is therefore scoped to *valid* frames; it is not
+  a guarantee against a corrupt or oversized frame.
+- **No two-connection split.** The incident's killer is fixed by
+  the Unknown fallback + caps gating + per-envelope containment.
+  The remaining connection killers are transport-level (TLS error,
+  EOF, reset), which would kill a second connection on the same
+  path anyway. A split would need a channel identifier in Hello,
+  two connection maps / readers / sender paths and double TLS
+  handshakes, for no additional fault isolation. Revisit only if a
+  file-transfer failure is ever observed to kill clipboard on a
+  v0.3.0 peer.
+
+### Parse errors are logged
+
+The reader's `Err` arm logs the error through `push_log` (which
+writes to the file log, see below) instead of silently breaking,
+and `clipboard.set_text` errors are logged too instead of being
+discarded with `let _ =`.
+
+### Heartbeat + recency-based "connected"
+
+- Every live connection sends a `Ping` every 5 s (heartbeat
+  interval must be shorter than the 10 s recency window, or a
+  healthy idle peer would flicker). The reader updates
+  last-activity on **any** envelope received (Ping, Hello,
+  ClipboardText, file types); a successful send also counts.
+- The UI-facing "connected/online" is now recency-based: a peer
+  counts as connected if there was successful send/receive
+  activity within the last 10 s. The raw live-socket count is kept
+  as a separate diagnostic field (`Status.live_sockets`); the
+  status window shows the recency-based value.
+- Honest limitation: the heartbeat has **no ack**, so it proves the
+  TCP path is up and our writes succeed — not that the peer app is
+  alive. A zombie TCP peer could still show "Online". Driving
+  "connected" from last-received only was rejected: idle v0.1/v0.2
+  peers never send heartbeats, so they would show Idle/Offline
+  despite a live connection.
+- Outbound side learns caps only via the inbound Hello / the
+  inbound side's manifest (Hello is dialer→listener only, so the
+  reader can never see a Hello on an outbound connection). Worst
+  case is the 60 s scanner re-send.
+- **Pause:** outbound file traffic is fully suppressed while
+  paused — `send_manifest_to` returns early when paused, and the
+  sender worker's bulk-drain loop breaks on pause (envelopes
+  enqueued just before pausing stay queued and drain after
+  resume). Inbound file handling was already pause-guarded.
+  Resume converges because `last_manifest_sent` stays stale while
+  paused, so a manifest goes out on the first post-resume scan
+  once the 60 s cadence is due.
+- **Probe:** `probe_peer` sends a plain `Hello` (no caps), so the
+  probed peer does not send a manifest into a socket that is about
+  to close. Probing still only answers "is the peer reachable".
+
+### Single-instance guard
+
+`main()` binds ports 53318/53319 **before** starting Tauri. If
+either is already held, the new instance shows an OS dialog
+("MacWinSync is already running…") and exits with code 1 — no
+second window with no listeners. The bound listeners are passed
+to the sync/pairing servers, so the guard and the servers share
+the same sockets. Works on macOS and Windows (Linux falls back to
+the same dialog path).
+
+### Log to file
+
+`FileLogger`, wired into `push_log` so every log line goes to the
+file as well as the in-memory ring buffer (200 entries, still
+shown in the status window; `clear_logs` clears only the ring):
+
+- macOS: `~/Library/Logs/MacWinSync/macwinsync.log`
+- Windows: `%LOCALAPPDATA%\MacWinSync\logs\macwinsync.log`
+  (via `dirs::data_local_dir()`)
+- Rotation at 1 MiB, keeps 2 backups (`macwinsync.log.1`,
+  `macwinsync.log.2`); the handle is closed before rename, so
+  rotation is safe on Windows. A failed open is retried on the
+  next line instead of disabling the logger permanently.
+- Startup `eprintln!` errors are captured where feasible; three
+  remain on stderr (dialog Linux fallback, pre-state logger
+  warning, `connect_to_peer` hot path — the last is on a hot path
+  and the desktop never sees core's skipped-frame warnings, a
+  known limitation).
+
+### macOS local-network permission
+
+`apps/desktop/src-tauri/Info.plist` (merged via
+`bundle.macOS.infoPlist` in `tauri.conf.json`) sets
+`NSLocalNetworkUsageDescription`: "MacWinSync needs access to your
+local network to discover and sync with your other computer."
+
+### Version
+
+App version bumped to **0.3.0** in `tauri.conf.json` only; the
+workspace `Cargo.toml` is untouched, so `Cargo.lock` does not
+change and no browser upload was needed.
+
+### Tests
+
+`cargo test -p macwinsync-core`: **48 unit + 3 integration** pass
+(caps gating, Unknown fallback, version acceptance, heartbeat /
+recency, `recv_envelope` skip-boundary both sides). Desktop crate
+is not typechecked on the Linux VM (no GTK/WebKit headers) — CI
+clippy is the gate for desktop code.
