@@ -12,6 +12,14 @@ own Wi-Fi. No server, no cloud, no account.
   it appears on the other; edits and deletes propagate too, even
   when the other machine was offline — deletes are tombstoned).
   Clipboard images and auto-start are still planned, not built.
+- **v0.3.0 (in main, not yet released):** works with older versions
+  instead of breaking the connection — clipboard-only with v0.1,
+  full file sync with v0.2; heartbeat + an honest "connected"
+  status (activity within the last 10 s, not a flickering socket
+  count); a second instance now exits with a message instead of
+  running a useless window; logs are written to a file (see below);
+  macOS asks for local-network permission on first launch. Details
+  in [DESIGN.md](DESIGN.md).
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
@@ -103,6 +111,12 @@ On first run the app asks for nothing: it creates its data dir
 (macOS `~/Library/Application Support/MacWinSync`, Windows
 `%APPDATA%\MacWinSync`) and the folder `~/Documents/MacWinSync`.
 
+Logs are also written to a file: macOS
+`~/Library/Logs/MacWinSync/macwinsync.log`, Windows
+`%LOCALAPPDATA%\MacWinSync\logs\macwinsync.log` (rotated at 1 MiB,
+2 backups). If something goes wrong, that file is the first place
+to look.
+
 ## Pairing two machines
 
 1. Install MacWinSync on both machines and connect both to the same Wi-Fi.
@@ -115,7 +129,9 @@ On first run the app asks for nothing: it creates its data dir
 
 If pairing fails: check both machines are on the same Wi-Fi (not a guest
 network), VPNs are off or set to allow LAN traffic, and the Windows/macOS
-firewall allows MacWinSync (ports 53318/53319 TCP, mDNS UDP 5353).
+firewall allows MacWinSync (ports 53318/53319 TCP, mDNS UDP 5353). If it
+still fails, check the log file (see above) — connection and parse
+errors are logged there.
 
 ## Test on two machines
 
