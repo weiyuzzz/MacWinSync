@@ -17,7 +17,10 @@ use macwinsync_core::filesync::{
     scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine, LocalChange, MetaDecision,
     RemoteAction,
 };
-use macwinsync_core::protocol::{Envelope, FileEntry, MessageType};
+use macwinsync_core::protocol::{
+    is_recently_active, Envelope, FileEntry, MessageType, PeerFileCaps, CAP_FILE_SYNC,
+    HEARTBEAT_INTERVAL_MS,
+};
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::SyncEngine;
 use macwinsync_core::syncfolder::ensure_sync_folder_for;
@@ -63,8 +66,13 @@ struct PairedDeviceInfo {
     last_seen_ms: u64,
     /// Socket addresses learned via discovery, IPv4 first.
     addresses: Vec<String>,
-    /// A sync connection to this peer is open right now.
+    /// Active within the last 10 s — any envelope, heartbeat or Hello
+    /// (v0.3.0 recency-based). No longer the raw live-socket count: a
+    /// connection that goes quiet reads offline once it stops proving
+    /// it is alive.
     connected: bool,
+    /// Live sync sockets to this peer right now (diagnostic).
+    live_sockets: usize,
     /// Last reachability probe said the peer answers (TLS + hello).
     reachable: bool,
     /// ms of the last reachability probe, 0 if never probed.
@@ -96,9 +104,9 @@ struct Status {
     files_synced: u64,
     /// Files currently in the local sync folder (v0.2).
     file_count: usize,
-    /// Live sync connections right now, inbound + outbound (v0.2.1):
-    /// the single number the status text is decided by. The sender
-    /// worker's outbound dials count here too, not just accepted ones.
+    /// Live sync connections right now, inbound + outbound (v0.2.1).
+    /// Diagnostic only since v0.3.0: the status text keys off the
+    /// recency-based `connected` flag per device, not this count.
     connections: usize,
 }
 
@@ -114,6 +122,139 @@ impl<T: Read + Write> ReadWrite for T {}
 /// The boxed `dyn ReadWrite` erases the client/server stream types
 /// so inbound and outbound connections share one map.
 type SharedConn = Arc<Mutex<Box<dyn ReadWrite + Send>>>;
+
+/// Rotating file logger (C8). Log lines go to a file on disk as well
+/// as the in-app ring buffer, so diagnostics survive restarts and are
+/// available when the GUI app has no visible stdout. All I/O errors
+/// are swallowed — logging must never crash the app. When the file
+/// cannot be opened, the logger is disabled and only the ring buffer
+/// is used.
+struct FileLogger {
+    path: PathBuf,
+    file: Mutex<Option<std::fs::File>>,
+}
+
+/// Rotate the log file once it passes this size (1 MiB).
+const MAX_LOG_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Log file path, per platform (std only, no new deps). Returns None
+/// when the home directory cannot be determined.
+fn log_file_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .map(|home| PathBuf::from(home).join("Library/Logs/MacWinSync/macwinsync.log"))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .ok()
+            .map(|dir| PathBuf::from(dir).join("MacWinSync/logs/macwinsync.log"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("HOME")
+            .ok()
+            .map(|home| PathBuf::from(home).join(".local/share/macwinsync/logs/macwinsync.log"))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+impl FileLogger {
+    fn new() -> Self {
+        let path = match log_file_path() {
+            Some(p) => p,
+            None => {
+                return Self {
+                    path: PathBuf::new(),
+                    file: Mutex::new(None),
+                }
+            }
+        };
+        let file = Self::open(&path);
+        Self {
+            path,
+            file: Mutex::new(file),
+        }
+    }
+
+    /// True when the log file opened successfully.
+    fn is_enabled(&self) -> bool {
+        self.file
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    /// Open the log file for appending, creating its directory and
+    /// rotating first if it is already over the cap.
+    fn open(path: &PathBuf) -> Option<std::fs::File> {
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return None;
+            }
+        }
+        if std::fs::metadata(path)
+            .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+            .unwrap_or(false)
+        {
+            Self::rotate(path);
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    }
+
+    /// macwinsync.log -> .log.1, .log.1 -> .log.2, old .log.2 dropped.
+    fn rotate(path: &PathBuf) {
+        let log1 = path.with_extension("log.1");
+        let log2 = path.with_extension("log.2");
+        let _ = std::fs::remove_file(&log2);
+        let _ = std::fs::rename(&log1, &log2);
+        let _ = std::fs::rename(path, &log1);
+    }
+
+    /// Append one line (no trailing newline in `line`) and flush. If
+    /// the file grows past the cap, rotate and reopen fresh. Every
+    /// I/O error is swallowed.
+    fn write_line(&self, line: &str) {
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        // Review fix (v0.3.0): retry opening when the handle is
+        // missing — a previous rotation may have failed, or the
+        // logger started disabled. A missing path (no home dir)
+        // stays disabled instead of retrying every line.
+        if guard.is_none() && !self.path.as_os_str().is_empty() {
+            *guard = Self::open(&self.path);
+        }
+        let Some(file) = guard.as_mut() else {
+            return;
+        };
+        if file.write_all(line.as_bytes()).is_err() {
+            return;
+        }
+        let _ = file.write_all(b"\n");
+        let _ = file.flush();
+        let over = file
+            .metadata()
+            .map(|m| m.len() > MAX_LOG_FILE_BYTES)
+            .unwrap_or(false);
+        if !over {
+            return;
+        }
+        // Close the handle before rotating: Windows refuses to rename
+        // an open file.
+        *guard = None;
+        drop(guard);
+        Self::rotate(&self.path);
+        *self.file.lock().unwrap_or_else(|e| e.into_inner()) = Self::open(&self.path);
+    }
+}
 
 struct AppState {
     store: Store,
@@ -164,6 +305,14 @@ struct AppState {
     /// file scanner (local changes, manifests) and the reader threads
     /// (FileRequest replies, DeleteRemote). Consumer: sender worker.
     file_tx: std::sync::mpsc::Sender<(String, Envelope)>,
+    /// Rotating log file on disk (C8).
+    file_logger: FileLogger,
+    /// File-sync capability per peer id, learned from Hello caps and
+    /// file envelopes (A1). File traffic is gated on this.
+    peer_file_caps: Mutex<HashMap<String, PeerFileCaps>>,
+    /// ms of the last envelope sent to or received from each peer
+    /// (B4/B5). Drives the recency-based `connected` flag.
+    peer_last_activity: Mutex<HashMap<String, u64>>,
 }
 
 impl AppState {
@@ -171,17 +320,23 @@ impl AppState {
         self.engine.lock().unwrap().is_paused()
     }
 
-    /// Append a line to the in-app log (oldest drops off past the cap).
+    /// Append a line to the in-app log (oldest drops off past the cap)
+    /// and to the log file on disk.
     fn push_log(&self, level: &str, message: String) {
-        let mut logs = self.logs.lock().unwrap();
-        logs.push_back(LogEntry {
-            ts_ms: macwinsync_core::now_ms(),
-            level: level.to_string(),
-            message,
-        });
-        while logs.len() > MAX_LOG_ENTRIES {
-            logs.pop_front();
+        let ts_ms = macwinsync_core::now_ms();
+        {
+            let mut logs = self.logs.lock().unwrap();
+            logs.push_back(LogEntry {
+                ts_ms,
+                level: level.to_string(),
+                message: message.clone(),
+            });
+            while logs.len() > MAX_LOG_ENTRIES {
+                logs.pop_front();
+            }
         }
+        self.file_logger
+            .write_line(&format!("[{ts_ms}] [{level}] {message}"));
     }
 
     /// Record that a sync connection to this peer just opened.
@@ -283,13 +438,79 @@ impl AppState {
         };
         if removed {
             self.unmark_peer_live(peer_id);
+            // Review fix (v0.3.0): capability is per-connection, not
+            // per-process. A peer that reconnects as an older build
+            // (same device id) must re-prove file support from its
+            // Hello caps or its first file envelope; a stale
+            // capable=true would send it a FileManifest its reader
+            // cannot parse — the exact bug this batch fixes.
+            // (Do NOT clear in register_conn: it runs after
+            // note_peer_hello in handle_sync_connection and would
+            // wipe just-learned caps.)
+            self.peer_file_caps.lock().unwrap().remove(peer_id);
         }
+    }
+
+    /// Whether this peer advertised file-sync capability (A1).
+    fn peer_file_capable(&self, peer_id: &str) -> bool {
+        self.peer_file_caps
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .map(|c| c.capable())
+            .unwrap_or(false)
+    }
+
+    /// Record a peer's file-sync capability from its Hello. No
+    /// manifest is sent here — the caller sends it once the
+    /// connection is registered.
+    fn note_peer_hello(&self, peer_id: &str, caps: u32) {
+        self.peer_file_caps
+            .lock()
+            .unwrap()
+            .entry(peer_id.to_string())
+            .or_insert_with(PeerFileCaps::new)
+            .on_hello(caps);
+    }
+
+    /// Send a file envelope to a peer, but only if the peer advertised
+    /// file-sync capability (A1). File traffic to a v0.1 peer is
+    /// dropped — its reader cannot parse file envelopes at all.
+    fn send_file_envelope(&self, peer_id: &str, env: Envelope) {
+        if !self.peer_file_capable(peer_id) {
+            return;
+        }
+        let _ = self.file_tx.send((peer_id.to_string(), env));
+    }
+
+    /// Record recent activity from a peer (B4/B5): drives the
+    /// recency-based `connected` flag in the status window.
+    fn record_activity(&self, peer_id: &str) {
+        self.peer_last_activity
+            .lock()
+            .unwrap()
+            .insert(peer_id.to_string(), macwinsync_core::now_ms());
     }
 
     /// Send our manifest plus a FileDelete for every tombstone to one
     /// peer. Sent when a connection to the peer opens and every 60 s
     /// by the file scanner, so deletes and missed transfers converge.
     fn send_manifest_to(&self, peer_id: &str) {
+        // Review fix (v0.3.0): paused means no file sync at all —
+        // not even a manifest. The 60 s scanner cycle re-drives it
+        // after resume (last_manifest_sent is stale while paused, so
+        // a manifest goes out on the first post-resume scan once the
+        // 60 s cadence is due).
+        if self.is_paused() {
+            return;
+        }
+        // Capability gating (A1): a v0.1 peer cannot parse file
+        // envelopes at all — its reader breaks the connection on the
+        // first FileManifest. Send nothing until the peer proves it
+        // speaks file sync (Hello caps or a file envelope).
+        if !self.peer_file_capable(peer_id) {
+            return;
+        }
         let (entries, tombs) = {
             let eng = self.file_engine.lock().unwrap();
             (eng.local_manifest(), eng.tombstones().clone())
@@ -418,6 +639,7 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     let probes = state.peer_probe.lock().unwrap().clone();
     let peer_syncs = state.peer_last_sync.lock().unwrap().clone();
     let (last_sync_ms, last_sync_kind) = state.last_sync.lock().unwrap().clone();
+    let activity = state.peer_last_activity.lock().unwrap().clone();
     // The one real LAN address (default-route interface), if known.
     let primary = macwinsync_core::discovery::primary_local_ip();
     // Hoist every MutexGuard-derived value into a plain local BEFORE
@@ -465,7 +687,8 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
                         }
                         ips.iter().map(|ip| ip.to_string()).collect()
                     },
-                    connected: live.contains_key(&d.id),
+                    connected: is_recently_active(activity.get(&d.id).copied().unwrap_or(0), now),
+                    live_sockets: live.get(&d.id).copied().unwrap_or(0),
                     reachable,
                     checked_at_ms,
                     last_sync_ms,
@@ -506,7 +729,8 @@ async fn get_logs(app: AppHandle) -> Result<Vec<LogEntry>, String> {
     Ok(logs)
 }
 
-/// Clear the in-app log.
+/// Clear the in-app log. This clears ONLY the in-memory ring buffer,
+/// never the log file on disk — the file is the durable record.
 #[tauri::command]
 fn clear_logs(state: State<'_, Arc<AppState>>) {
     state.logs.lock().unwrap().clear();
@@ -709,6 +933,9 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     let Some(mut stream) = connect_to_peer(&config, &addrs) else {
         return false;
     };
+    // Reachability only: a plain Hello with no caps, so the probed
+    // peer does not treat this probe as a file-capable connection
+    // and send a manifest into a socket about to close (review fix).
     let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
     send_envelope(&mut stream, &hello).is_ok()
 }
@@ -723,7 +950,60 @@ fn spawn_probe_loop(state: Arc<AppState>) {
     });
 }
 
+/// Show the "already running" dialog (best-effort; errors ignored).
+/// macOS/Windows get a native dialog; Linux and anything else fall
+/// back to stderr.
+fn show_already_running_dialog() {
+    const MSG: &str = "MacWinSync is already running (or another app is using ports 53318/53319). Only one copy can run at a time. Quit the running copy (tray menu -> Quit MacWinSync) and try again.";
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "display dialog \"{MSG}\" buttons {{\"OK\"}} default button \"OK\" with title \"MacWinSync\""
+            ))
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("powershell")
+            .arg("-Command")
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('{MSG}', 'MacWinSync')"
+            ))
+            .status();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        eprintln!("MacWinSync: {MSG}");
+    }
+}
+
 fn main() {
+    // Single-instance guard (C7): bind both ports up front. If
+    // either is taken, another copy is already running — show a
+    // dialog and exit instead of starting a second tray app whose
+    // listeners silently fail to bind.
+    let sync_listener = match TcpListener::bind(("0.0.0.0", SYNC_PORT)) {
+        Ok(l) => l,
+        Err(_) => {
+            show_already_running_dialog();
+            std::process::exit(1);
+        }
+    };
+    let pairing_listener = match TcpListener::bind(("0.0.0.0", PAIRING_PORT)) {
+        Ok(l) => l,
+        Err(_) => {
+            show_already_running_dialog();
+            std::process::exit(1);
+        }
+    };
+    // File logger (C8): initialise before AppState so the "started"
+    // line lands in the file.
+    let file_logger = FileLogger::new();
+    if !file_logger.is_enabled() {
+        eprintln!("MacWinSync: file logging disabled (could not open log file)");
+    }
     let name = default_device_name();
     let store = Store::new(macwinsync_core::device::data_dir());
     let identity = store
@@ -759,6 +1039,9 @@ fn main() {
         file_engine: Mutex::new(FileEngine::new(sync_folder.clone())),
         file_seq: AtomicU64::new(0),
         file_tx,
+        file_logger,
+        peer_file_caps: Mutex::new(HashMap::new()),
+        peer_last_activity: Mutex::new(HashMap::new()),
     });
     // Restore delete tombstones from the previous run.
     if let Ok(tombs) = store.load_tombstones() {
@@ -775,13 +1058,13 @@ fn main() {
     );
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
-    spawn_sync_loop(state.clone(), file_rx);
+    spawn_sync_loop(state.clone(), file_rx, sync_listener);
     // Background: file scanner -> sender worker (v0.2).
     spawn_file_scanner(state.clone());
     // Background: mDNS discovery (results land in state.peers).
     spawn_discovery(state.clone(), identity.clone());
     // Background: TLS pairing listener (accepts only inside the 60 s window).
-    spawn_pairing_listener(state.clone());
+    spawn_pairing_listener(state.clone(), pairing_listener);
     // Background: reachability probe every 30 s (connection status).
     spawn_probe_loop(state.clone());
     // First probe soon after startup, so device states resolve in
@@ -910,7 +1193,11 @@ fn main() {
 /// Clipboard watcher: polls the OS clipboard and feeds the engine; emitted
 /// envelopes go to the sender worker thread (finding 3 — the watcher
 /// never blocks on a network connect).
-fn spawn_sync_loop(state: Arc<AppState>, file_rx: std::sync::mpsc::Receiver<(String, Envelope)>) {
+fn spawn_sync_loop(
+    state: Arc<AppState>,
+    file_rx: std::sync::mpsc::Receiver<(String, Envelope)>,
+    sync_listener: TcpListener,
+) {
     let (tx, rx) = std::sync::mpsc::channel::<Envelope>();
     *state.send_tx.lock().unwrap() = Some(tx.clone());
     spawn_sender_worker(state.clone(), rx, file_rx);
@@ -922,7 +1209,7 @@ fn spawn_sync_loop(state: Arc<AppState>, file_rx: std::sync::mpsc::Receiver<(Str
         let mut clipboard = match SystemClipboard::new() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("MacWinSync: clipboard unavailable: {e}");
+                watcher_state.push_log("warn", format!("clipboard unavailable: {e}"));
                 return;
             }
         };
@@ -953,13 +1240,16 @@ fn spawn_sync_loop(state: Arc<AppState>, file_rx: std::sync::mpsc::Receiver<(Str
             };
             if let Some(env) = env {
                 if tx.send(env).is_err() {
-                    eprintln!("MacWinSync: sender worker is gone; clipboard sync stopped");
+                    watcher_state.push_log(
+                        "warn",
+                        "sender worker is gone; clipboard sync stopped".to_string(),
+                    );
                     return;
                 }
             }
         }
     });
-    spawn_tls_server(state);
+    spawn_tls_server(state, sync_listener);
 }
 
 /// Sender worker (finding 3 / NEW-3): one shared TLS connection per
@@ -990,6 +1280,12 @@ fn spawn_sender_worker(
         // stall per attempt) retry immediately and monopolise the
         // single worker thread, starving healthy peers.
         let mut next_attempt: HashMap<String, u64> = HashMap::new();
+        // ms of the last heartbeat Ping sent per peer (B4).
+        let mut last_ping_ms: HashMap<String, u64> = HashMap::new();
+        // Peers already warned about for dropped file envelopes (A1):
+        // log once per peer, not once per envelope.
+        let mut bulk_drop_warned: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         loop {
             match rx.recv_timeout(Duration::from_millis(200)) {
                 Ok(env) => {
@@ -1030,6 +1326,7 @@ fn spawn_sender_worker(
                         state.outbox_depth.fetch_sub(dropped, Ordering::SeqCst);
                     }
                     next_attempt.retain(|id, _| ids.contains(id.as_str()));
+                    bulk_drop_warned.retain(|id| ids.contains(id.as_str()));
                     let conn_ids: Vec<String> =
                         state.conns.lock().unwrap().keys().cloned().collect();
                     for id in conn_ids {
@@ -1062,6 +1359,29 @@ fn spawn_sender_worker(
             }
             let now = macwinsync_core::now_ms();
             let peers = state.peers.lock().unwrap().clone();
+            // Heartbeat (B4): keep idle connections alive and prove
+            // both directions still work. One Ping per peer every
+            // HEARTBEAT_INTERVAL_MS, only when no Ping is already
+            // queued for that peer.
+            let live_peers: Vec<String> = state.conns.lock().unwrap().keys().cloned().collect();
+            for peer_id in live_peers {
+                let last_ping = last_ping_ms.get(&peer_id).copied().unwrap_or(0);
+                if now.saturating_sub(last_ping) < HEARTBEAT_INTERVAL_MS {
+                    continue;
+                }
+                let has_ping = prio
+                    .get(&peer_id)
+                    .map(|q| q.iter().any(|e| e.msg_type == MessageType::Ping))
+                    .unwrap_or(false);
+                if has_ping {
+                    continue;
+                }
+                prio.entry(peer_id.clone())
+                    .or_default()
+                    .push_back(Envelope::ping(&state.identity.id, 0, now));
+                state.outbox_depth.fetch_add(1, Ordering::SeqCst);
+                last_ping_ms.insert(peer_id, now);
+            }
             // Collect the peer ids first: sending borrows the queues.
             let mut peer_ids: Vec<String> = prio
                 .keys()
@@ -1119,6 +1439,7 @@ fn spawn_sender_worker(
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                             next_attempt.insert(peer_id.clone(), 0);
                             sent_any = true;
+                            state.record_activity(&peer_id);
                             if is_clipboard {
                                 state.record_sync_sent(&peer_id);
                             }
@@ -1136,6 +1457,31 @@ fn spawn_sender_worker(
                 // Bulk next, up to 256 KiB per tick per peer.
                 let mut budget: usize = 256 * 1024;
                 while let Some(env) = bulk.get(&peer_id).and_then(|q| q.front()).cloned() {
+                    // Review fix (v0.3.0): paused means no file sync
+                    // at all — leave file envelopes queued; they go
+                    // out after resume.
+                    if state.is_paused() {
+                        break;
+                    }
+                    // Capability gating (A1): never send a file
+                    // envelope to a peer that has not advertised
+                    // file-sync capability. Drop it and warn once
+                    // per peer — the 60 s manifest cycle re-drives
+                    // the transfer if the peer later becomes capable.
+                    if env.is_file_type() && !state.peer_file_capable(&peer_id) {
+                        bulk.get_mut(&peer_id).unwrap().pop_front();
+                        state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
+                        if bulk_drop_warned.insert(peer_id.clone()) {
+                            state.push_log(
+                                "warn",
+                                format!(
+                                    "dropping file envelopes for peer {} (no file-sync capability)",
+                                    short_id(&peer_id)
+                                ),
+                            );
+                        }
+                        continue;
+                    }
                     let cost = env.data.as_ref().map(|d| d.len() * 3 / 4).unwrap_or(1024);
                     if cost > budget && sent_any {
                         break;
@@ -1155,6 +1501,7 @@ fn spawn_sender_worker(
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                             next_attempt.insert(peer_id.clone(), 0);
                             sent_any = true;
+                            state.record_activity(&peer_id);
                             budget = budget.saturating_sub(cost);
                             if let Some(path) = done_path {
                                 state.push_log(
@@ -1201,20 +1548,15 @@ fn connect_to_peer(
 }
 
 /// TLS server: accepts pinned peers and applies their clipboard text.
-fn spawn_tls_server(state: Arc<AppState>) {
+/// The listener is bound in main() by the single-instance guard (C7)
+/// and passed in here — this function never binds its own port.
+fn spawn_tls_server(state: Arc<AppState>, listener: TcpListener) {
     std::thread::spawn(move || {
-        let listener = match TcpListener::bind(("0.0.0.0", SYNC_PORT)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("MacWinSync: cannot bind sync port {SYNC_PORT}: {e}");
-                return;
-            }
-        };
         loop {
             let config = match server_config_for(&state) {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
-                    eprintln!("MacWinSync: TLS config failed: {e}");
+                    state.push_log("warn", format!("TLS config failed: {e}"));
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     continue;
                 }
@@ -1241,7 +1583,7 @@ fn spawn_tls_server(state: Arc<AppState>) {
                 Err(e) => {
                     // Finding 7: don't spin hot on a persistent error
                     // such as EMFILE.
-                    eprintln!("MacWinSync: TLS accept failed: {e}");
+                    state.push_log("warn", format!("TLS accept failed: {e}"));
                     std::thread::sleep(Duration::from_millis(100));
                 }
             }
@@ -1268,7 +1610,14 @@ fn handle_sync_connection(
     // First envelope drives the TLS handshake.
     let first = match recv_envelope(&mut stream) {
         Ok(Some(env)) => env,
-        _ => return false,
+        Ok(None) => return false,
+        Err(e) => {
+            state.push_log(
+                "warn",
+                format!("failed to read Hello on sync connection: {e}"),
+            );
+            return false;
+        }
     };
     let peer_fp = match peer_fingerprint(stream.conn.peer_certificates()) {
         Some(fp) => fp,
@@ -1277,15 +1626,23 @@ fn handle_sync_connection(
     let peer = match state.paired_by_fingerprint(&peer_fp) {
         Some(p) => p,
         None => {
-            eprintln!("MacWinSync: sync connection from unpaired fingerprint; dropping");
+            state.push_log(
+                "warn",
+                "sync connection from unpaired fingerprint; dropping".to_string(),
+            );
             return false;
         }
     };
     // The first envelope must be Hello from this peer.
     if first.msg_type != MessageType::Hello || first.origin != peer.id {
-        eprintln!("MacWinSync: bad Hello from {}; dropping", peer.id);
+        state.push_log("warn", format!("bad Hello from {}; dropping", peer.id));
         return false;
     }
+    // Capability gating (A1) + activity (B4): learn the peer's
+    // file-sync capability from its Hello BEFORE register_conn sends
+    // our manifest, and record that the peer is alive right now.
+    state.note_peer_hello(&peer.id, first.caps());
+    state.record_activity(&peer.id);
     // Short read timeout before handing the stream to the reader
     // thread (same 500 ms bound as outbound connections, so the
     // sender worker never waits long to write).
@@ -1311,6 +1668,11 @@ fn handle_sync_connection(
 /// A file that vanished or became unreadable mid-send is skipped;
 /// the next scan retries it.
 fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry) {
+    // Capability gating (A1): never send file envelopes to a peer
+    // that has not advertised file-sync capability.
+    if !state.peer_file_capable(peer_id) {
+        return;
+    }
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     let now = macwinsync_core::now_ms();
     let root = state.file_engine.lock().unwrap().root().to_path_buf();
@@ -1376,7 +1738,7 @@ fn spawn_file_scanner(state: Arc<AppState>) {
             let (manifest, skipped) = match scan_dir(&root, Some(&last_manifest)) {
                 Ok(m) => m,
                 Err(e) => {
-                    eprintln!("MacWinSync: file scan failed: {e}");
+                    state.push_log("warn", format!("file scan failed: {e}"));
                     continue;
                 }
             };
@@ -1425,8 +1787,8 @@ fn spawn_file_scanner(state: Arc<AppState>) {
                     }
                     LocalChange::Delete { path, deleted_ms } => {
                         for peer in &paired {
-                            let _ = state.file_tx.send((
-                                peer.id.clone(),
+                            state.send_file_envelope(
+                                &peer.id,
                                 Envelope::file_delete(
                                     &state.identity.id,
                                     state.next_file_seq(),
@@ -1434,7 +1796,7 @@ fn spawn_file_scanner(state: Arc<AppState>) {
                                     &path,
                                     deleted_ms,
                                 ),
-                            ));
+                            );
                         }
                         state.push_log("info", format!("deleted file {path}"));
                     }
@@ -1465,10 +1827,12 @@ fn spawn_file_scanner(state: Arc<AppState>) {
 /// so the `accepted` flag is gone).
 fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
     std::thread::spawn(move || {
+        // Whether the once-per-connection Unknown-type warning fired.
+        let mut unknown_warned = false;
         let mut clipboard = match SystemClipboard::new() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("MacWinSync: clipboard unavailable: {e}");
+                state.push_log("warn", format!("clipboard unavailable: {e}"));
                 state.drop_conn(&peer_id, &conn);
                 state.sync_connections.fetch_sub(1, Ordering::SeqCst);
                 return;
@@ -1482,15 +1846,45 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
             match env {
                 Ok(Some(env)) => {
                     if env.origin != peer_id {
-                        eprintln!("MacWinSync: envelope origin mismatch; dropping");
+                        state.push_log("warn", "envelope origin mismatch; dropping".to_string());
                         continue;
+                    }
+                    // Activity (B4): any envelope proves the peer is
+                    // alive right now.
+                    state.record_activity(&peer_id);
+                    // Capability tracking (A1): a file-type envelope
+                    // from a peer that has not advertised caps yet
+                    // still proves it speaks file sync. On the
+                    // false -> true transition, answer with our
+                    // manifest — this is how a v0.2 peer that sent
+                    // its manifest first gets ours back.
+                    let became_capable = if env.is_file_type() {
+                        let mut caps = state.peer_file_caps.lock().unwrap();
+                        let entry = caps
+                            .entry(peer_id.clone())
+                            .or_insert_with(PeerFileCaps::new);
+                        let before = entry.capable();
+                        entry.on_envelope(&env);
+                        !before && entry.capable()
+                    } else {
+                        false
+                    };
+                    // The send happens after the caps lock is released
+                    // (never hold two mutexes across a send).
+                    if became_capable {
+                        state.send_manifest_to(&peer_id);
                     }
                     let now = macwinsync_core::now_ms();
                     match env.msg_type {
                         MessageType::ClipboardText => {
                             let text = state.engine.lock().unwrap().on_remote(&env, now);
                             if let Some(text) = text {
-                                let _ = clipboard.set_text(&text);
+                                if let Err(e) = clipboard.set_text(&text) {
+                                    state.push_log(
+                                        "warn",
+                                        format!("failed to write received clipboard: {e}"),
+                                    );
+                                }
                                 state.record_sync_received(&peer_id);
                             }
                         }
@@ -1507,19 +1901,19 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                             for action in actions {
                                 match action {
                                     RemoteAction::Download(path) => {
-                                        let _ = state.file_tx.send((
-                                            peer_id.clone(),
+                                        state.send_file_envelope(
+                                            &peer_id,
                                             Envelope::file_request(
                                                 &state.identity.id,
                                                 state.next_file_seq(),
                                                 now,
                                                 &path,
                                             ),
-                                        ));
+                                        );
                                     }
                                     RemoteAction::DeleteRemote { path, deleted_ms } => {
-                                        let _ = state.file_tx.send((
-                                            peer_id.clone(),
+                                        state.send_file_envelope(
+                                            &peer_id,
                                             Envelope::file_delete(
                                                 &state.identity.id,
                                                 state.next_file_seq(),
@@ -1527,7 +1921,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                                 &path,
                                                 deleted_ms,
                                             ),
-                                        ));
+                                        );
                                     }
                                 }
                             }
@@ -1636,12 +2030,36 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                 }
                             }
                         }
+                        MessageType::Unknown => {
+                            // A newer peer may send types we do not
+                            // know yet (A2): ignore, and warn once per
+                            // connection so the log is not spammed.
+                            if !unknown_warned {
+                                unknown_warned = true;
+                                state.push_log(
+                                    "warn",
+                                    format!(
+                                        "ignoring unknown envelope type from peer {}",
+                                        short_id(&peer_id)
+                                    ),
+                                );
+                            }
+                        }
                         _ => {}
                     }
                 }
                 Ok(None) => break, // clean EOF: peer closed the connection
                 Err(e) if macwinsync_core::transport::is_read_timeout(&e) => continue,
-                Err(_) => break, // reset / TLS failure: drop the connection
+                Err(e) => {
+                    // Reset / TLS failure: log why, then drop the
+                    // connection (the disconnect itself is already
+                    // logged by drop_conn via unmark_peer_live).
+                    state.push_log(
+                        "warn",
+                        format!("sync connection to peer {} closed: {e}", short_id(&peer_id)),
+                    );
+                    break;
+                }
             }
         }
         state.drop_conn(&peer_id, &conn);
@@ -1676,7 +2094,7 @@ fn connect_and_register(
     let config = match build_client_config(&state.identity, &pem_refs) {
         Ok(c) => Arc::new(c),
         Err(e) => {
-            eprintln!("MacWinSync: client TLS config failed: {e}");
+            state.push_log("warn", format!("client TLS config failed: {e}"));
             return None;
         }
     };
@@ -1686,10 +2104,19 @@ fn connect_and_register(
     let _ = stream
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(500)));
-    let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
+    // Hello with our file-sync capability (A1), so the peer can gate
+    // its manifest to us.
+    let hello = Envelope::hello_caps(
+        &state.identity.id,
+        0,
+        macwinsync_core::now_ms(),
+        CAP_FILE_SYNC,
+    );
     if send_envelope(&mut stream, &hello).is_err() {
         return None;
     }
+    // Activity (B4): the Hello went out, the peer is alive.
+    state.record_activity(peer_id);
     let shared: SharedConn = Arc::new(Mutex::new(Box::new(stream)));
     if !state.register_conn(peer_id, shared.clone()) {
         return None; // another connection won the race; drop ours
@@ -1717,7 +2144,7 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
             match Discovery::start(&identity.id, &identity.name, &fingerprint, SYNC_PORT) {
                 Ok(d) => d,
                 Err(e) => {
-                    eprintln!("MacWinSync: discovery failed: {e}");
+                    state.push_log("warn", format!("discovery failed: {e}"));
                     return;
                 }
             };
@@ -1748,19 +2175,15 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
 /// user-opened 60 s window is active AND the code matches. Failed
 /// attempts are rate-limited (finding 4); the code is rotated after a
 /// successful pairing so it cannot be reused.
-fn spawn_pairing_listener(state: Arc<AppState>) {
+///
+/// The listener is bound in main() by the single-instance guard (C7)
+/// and passed in here — this function never binds its own port.
+fn spawn_pairing_listener(state: Arc<AppState>, listener: TcpListener) {
     std::thread::spawn(move || {
-        let listener = match TcpListener::bind(("0.0.0.0", PAIRING_PORT)) {
-            Ok(l) => l,
-            Err(e) => {
-                eprintln!("MacWinSync: cannot bind pairing port {PAIRING_PORT}: {e}");
-                return;
-            }
-        };
         let config = match build_tofu_server_config(&state.identity) {
             Ok(c) => Arc::new(c),
             Err(e) => {
-                eprintln!("MacWinSync: pairing TLS config failed: {e}");
+                state.push_log("warn", format!("pairing TLS config failed: {e}"));
                 return;
             }
         };
@@ -1768,7 +2191,7 @@ fn spawn_pairing_listener(state: Arc<AppState>) {
             let stream = match accept_tls(&listener, config.clone()) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("MacWinSync: pairing accept failed: {e}");
+                    state.push_log("warn", format!("pairing accept failed: {e}"));
                     std::thread::sleep(Duration::from_millis(100));
                     continue;
                 }
@@ -1839,7 +2262,7 @@ fn handle_pairing_connection(
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("MacWinSync: pairing request failed: {e}");
+            state.push_log("warn", format!("pairing request failed: {e}"));
             return;
         }
     };
