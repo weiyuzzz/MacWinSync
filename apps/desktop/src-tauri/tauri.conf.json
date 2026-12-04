@@ -22,6 +22,7 @@
       "icons/icon.icns"
     ],
     "macOS": {
+      "infoPlist": "Info.plist",
       "minimumSystemVersion": "11.0"
     },
     "targets": [
@@ -37,5 +38,5 @@
   },
   "identifier": "com.macwinsync.app",
   "productName": "MacWinSync",
-  "version": "0.1.0"
+  "version": "0.3.0"
 }
