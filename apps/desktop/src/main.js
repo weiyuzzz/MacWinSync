@@ -106,13 +106,13 @@ async function refresh() {
     const pill = el('device');
     // Status state machine, highest priority first: paused, queued
     // work, recent activity, online devices, not paired, offline.
-    // The online count is the real live-connection count from the
-    // backend (inbound + outbound, v0.2.1) — not an activity guess:
-    // a sync 10 s ago with zero live connections must not read
-    // "Syncing", and queued work with no peer must not either.
-    const online = (typeof s.connections === 'number')
-      ? s.connections
-      : (s.paired || []).filter((d) => d.connected).length;
+    // The online count is the number of paired devices with recent
+    // activity (recency-based `connected` from the backend, v0.3.0)
+    // — not the live-connection count: a sync 10 s ago with zero
+    // live connections must not read "Syncing", and queued work with
+    // no peer must not either. `s.connections` is only a diagnostic
+    // (live sockets), shown on the linked-peers line.
+    const online = (s.paired || []).filter((d) => d.connected).length;
     const lastSync = s.last_sync_ms || 0;
     if (s.paused) {
       pill.textContent = 'Paused';
@@ -133,7 +133,7 @@ async function refresh() {
       pill.textContent = 'Offline';
       pill.className = 'pill bad';
     }
-    el('linked_peers').textContent = online + ' / ' + (s.paired || []).length;
+    el('linked_peers').textContent = online + ' / ' + (s.paired || []).length + ' · ' + (s.connections ?? 0) + ' live';
     el('file_count').textContent = String(s.file_count ?? 0);
     el('files_synced').textContent = String(s.files_synced ?? 0);
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
