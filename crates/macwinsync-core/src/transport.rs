@@ -316,24 +316,46 @@ pub fn send_envelope<S: Read + Write>(stream: &mut S, env: &Envelope) -> Result<
 }
 
 /// Read one envelope, blocking. Returns None on clean EOF.
+///
+/// A frame whose JSON does not decode (e.g. a file-sync frame sent to
+/// an old build, or a garbled frame) is skipped with a warning and the
+/// next frame is read instead — the bad frame was fully consumed, so
+/// the stream stays in sync. After MAX_SKIPPED_FRAMES consecutive
+/// skipped frames the reader gives up, so a peer spamming garbage
+/// cannot spin it forever. Oversize frames and unsupported versions
+/// are still hard errors.
 pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>> {
-    let mut len_buf = [0u8; 4];
-    match stream.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e.into()),
-    }
-    let len = u32::from_be_bytes(len_buf) as usize;
-    if len > crate::protocol::MAX_FRAME_BYTES {
-        return Err(Error(format!("frame too large: {len}")));
-    }
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf)?;
-    let mut full = len_buf.to_vec();
-    full.extend_from_slice(&buf);
-    match decode(&full)? {
-        Some((env, _)) => Ok(Some(env)),
-        None => Err(err("incomplete frame from peer")),
+    use crate::protocol::{DecodeError, MAX_SKIPPED_FRAMES};
+    let mut skipped = 0usize;
+    loop {
+        let mut len_buf = [0u8; 4];
+        match stream.read_exact(&mut len_buf) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let len = u32::from_be_bytes(len_buf) as usize;
+        if len > crate::protocol::MAX_FRAME_BYTES {
+            return Err(Error(format!("frame too large: {len}")));
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf)?;
+        let mut full = len_buf.to_vec();
+        full.extend_from_slice(&buf);
+        match decode(&full) {
+            Ok(Some((env, _))) => return Ok(Some(env)),
+            Ok(None) => return Err(err("incomplete frame from peer")),
+            Err(DecodeError::InvalidJson(msg)) => {
+                eprintln!("MacWinSync: skipping undecodable frame: {msg}");
+                skipped += 1;
+                if skipped > MAX_SKIPPED_FRAMES {
+                    return Err(err(format!(
+                        "too many undecodable frames ({skipped} consecutive)"
+                    )));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
 }
 
@@ -688,6 +710,73 @@ mod tests {
             server.join().unwrap(),
             "pairing TLS handshake must reject plaintext"
         );
+    }
+
+    #[test]
+    fn recv_envelope_skips_bad_json_frame_then_reads_good_one() {
+        // One undecodable frame followed by a good clipboard frame:
+        // the reader skips the bad one and returns the good envelope.
+        let good = Envelope::clipboard_text("dev-a", 1, crate::now_ms(), "hello");
+        let mut bytes = Vec::new();
+        let bad_json = b"{not json";
+        bytes.extend_from_slice(&(bad_json.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(bad_json);
+        bytes.extend_from_slice(&encode(&good).unwrap());
+        let mut cursor = std::io::Cursor::new(bytes);
+        let got = recv_envelope(&mut cursor).unwrap().unwrap();
+        assert_eq!(got.msg_type, MessageType::ClipboardText);
+        assert_eq!(got.text.as_deref(), Some("hello"));
+        // Clean EOF after the last frame.
+        assert!(recv_envelope(&mut cursor).unwrap().is_none());
+    }
+
+    #[test]
+    fn recv_envelope_tolerates_max_skipped_frames_then_reads_good_one() {
+        // Boundary for MAX_SKIPPED_FRAMES (review fix): exactly 5 bad
+        // frames are tolerated, and the good frame after them is read.
+        let good = Envelope::clipboard_text("dev-a", 1, crate::now_ms(), "hello");
+        let mut bytes = Vec::new();
+        for _ in 0..5 {
+            let bad_json = b"{not json";
+            bytes.extend_from_slice(&(bad_json.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(bad_json);
+        }
+        bytes.extend_from_slice(&encode(&good).unwrap());
+        let mut cursor = std::io::Cursor::new(bytes);
+        let got = recv_envelope(&mut cursor).unwrap().unwrap();
+        assert_eq!(got.msg_type, MessageType::ClipboardText);
+        assert_eq!(got.text.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn recv_envelope_gives_up_after_max_skipped_frames() {
+        let mut bytes = Vec::new();
+        for _ in 0..6 {
+            let bad_json = b"{not json";
+            bytes.extend_from_slice(&(bad_json.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(bad_json);
+        }
+        let mut cursor = std::io::Cursor::new(bytes);
+        let result = recv_envelope(&mut cursor);
+        assert!(
+            result.is_err(),
+            "6 consecutive bad frames must return Err, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn recv_envelope_rejects_unsupported_version() {
+        let json = br#"{"v":2,"type":"ping","origin":"dev","seq":1,"ts_ms":100}"#;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(json);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let result = recv_envelope(&mut cursor);
+        assert!(result.is_err());
+        assert!(result
+            .unwrap_err()
+            .0
+            .contains("unsupported protocol version"));
     }
 
     #[test]
