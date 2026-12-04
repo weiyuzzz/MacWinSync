@@ -17,6 +17,21 @@ Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
+## Download (v0.2)
+
+Latest installers are built by CI — open run
+[#67](https://github.com/weiyuzzz/MacWinSync/actions/runs/47111927631)
+and download from **Artifacts** (GitHub login required; artifacts are
+kept for 30 days):
+
+- **macOS:** `macwinsync-macos` (~11 MB, universal `.dmg`, arm64 + x86_64)
+- **Windows:** `macwinsync-windows` (~3.6 MB, NSIS `.exe` installer)
+
+macOS first launch: the app is unsigned, so Gatekeeper blocks the first
+open — right-click the app → **Open** → **Open**, once; afterwards it
+launches normally. If that still fails, run in Terminal:
+`xattr -dr com.apple.quarantine /Applications/MacWinSync.app`.
+
 ## How it works
 
 ```
@@ -75,7 +90,7 @@ cargo tauri build
 ### Installers
 
 - macOS: `.dmg` from the CI release job (or `cargo tauri build` locally).
-- Windows: `.msi`/`.exe` (NSIS) from the CI release job. The installer
+- Windows: `.exe` (NSIS) from the CI release job. The installer
   runs as admin (`perMachine`) and adds a Windows Firewall inbound rule
   for MacWinSync at install time, so the first connection does not
   trigger the firewall prompt; the rule is removed on uninstall.
