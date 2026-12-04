@@ -469,7 +469,7 @@ impl AppState {
             .lock()
             .unwrap()
             .entry(peer_id.to_string())
-            .or_insert_with(PeerFileCaps::new)
+            .or_default()
             .on_hello(caps);
     }
 
@@ -1860,9 +1860,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                     // its manifest first gets ours back.
                     let became_capable = if env.is_file_type() {
                         let mut caps = state.peer_file_caps.lock().unwrap();
-                        let entry = caps
-                            .entry(peer_id.clone())
-                            .or_insert_with(PeerFileCaps::new);
+                        let entry = caps.entry(peer_id.clone()).or_default();
                         let before = entry.capable();
                         entry.on_envelope(&env);
                         !before && entry.capable()
