@@ -11,10 +11,10 @@
 //! its engine once per step, fans the envelope out to all of its
 //! streams, and reads every stream.
 
-use macwinsync_core::clipboard::{Clipboard, MockClipboard};
+use macwinsync_core::clipboard::{decode_png, Clipboard, MockClipboard};
 use macwinsync_core::device::DeviceIdentity;
 use macwinsync_core::protocol::Envelope;
-use macwinsync_core::sync::{SyncEngine, DEBOUNCE_MS};
+use macwinsync_core::sync::{AppliedClipboard, SyncEngine, DEBOUNCE_MS};
 use macwinsync_core::transport::{
     accept_tls, build_client_config, build_server_config, connect_tls, recv_envelope, send_envelope,
 };
@@ -107,8 +107,16 @@ impl Node {
             }
             match recv_envelope(stream) {
                 Ok(Some(env)) => {
-                    if let Some(text) = self.engine.on_remote(&env, now) {
-                        self.clip.lock().unwrap().set_text(&text).unwrap();
+                    if let Some(applied) = self.engine.on_remote(&env, now) {
+                        match applied {
+                            AppliedClipboard::Text(text) => {
+                                self.clip.lock().unwrap().set_text(&text).unwrap();
+                            }
+                            AppliedClipboard::Image(png) => {
+                                let img = decode_png(&png).unwrap();
+                                self.clip.lock().unwrap().set_image(img).unwrap();
+                            }
+                        }
                     }
                 }
                 _ => {} // timeout / no data yet
