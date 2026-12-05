@@ -1102,6 +1102,7 @@ fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), Stri
 // running app would launch a second copy (which the single-instance
 // guard would reject with a dialog).
 
+#[cfg(target_os = "macos")]
 const AUTOSTART_LABEL: &str = "com.macwinsync.app";
 
 /// Path of the currently running binary, as the auto-start entry must
@@ -1113,6 +1114,7 @@ fn autostart_current_exe() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -1391,14 +1393,12 @@ fn set_auto_start(
 /// location is stale. Never fails startup.
 fn sync_autostart_on_startup(state: &Arc<AppState>) {
     let mut enabled = autostart_os_enabled();
-    if !enabled && autostart_os_entry_exists() {
-        if autostart_os_set(true).is_ok() {
-            enabled = true;
-            state.push_log(
-                "info",
-                "auto-start entry updated to the current app location".to_string(),
-            );
-        }
+    if !enabled && autostart_os_entry_exists() && autostart_os_set(true).is_ok() {
+        enabled = true;
+        state.push_log(
+            "info",
+            "auto-start entry updated to the current app location".to_string(),
+        );
     }
     let mut settings = state.store.load_settings().unwrap_or_default();
     if settings.auto_start != enabled {
