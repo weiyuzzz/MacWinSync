@@ -87,6 +87,11 @@ struct PairedDeviceInfo {
 struct Status {
     device_id: String,
     device_name: String,
+    /// App version from tauri.conf.json (v0.3.3): the status window
+    /// header used to hardcode "v0.2" in index.html and was never
+    /// bumped, so every build displayed v0.2. The frontend sets the
+    /// header from this field on each poll instead.
+    version: String,
     paused: bool,
     paired: Vec<PairedDeviceInfo>,
     sync_folder: String,
@@ -650,6 +655,14 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     // struct below only holds owned values.
     let files_synced = state.file_engine.lock().unwrap().files_synced;
     let file_count = state.file_engine.lock().unwrap().local_manifest().len();
+    // App version from the Tauri config (tauri.conf.json), the single
+    // source of truth for releases — NOT the Cargo workspace version
+    // (0.1.0) and NOT a hardcoded string in the frontend.
+    let version = app
+        .config()
+        .version
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string());
     let sync_folder = state
         .sync_folder
         .lock()
@@ -659,6 +672,7 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     Ok(Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
+        version,
         paused: state.is_paused(),
         paired: state
             .store
