@@ -100,7 +100,14 @@
   .peer:first-of-type { border-top: none; }
   .peer .name { font-weight: 600; }
   .peer .meta { color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.5; }
-  .peer .st { flex-shrink: 0; }
+  .peer .st { flex-shrink: 0; display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+  button.link {
+    margin: 0; padding: 2px 4px; font-size: 12px; font-weight: 600;
+    background: transparent; border: none; color: var(--muted);
+    text-decoration: underline; text-underline-offset: 2px;
+  }
+  button.link:hover { color: #b91c1c; background: transparent; transform: none; }
+  button.link.armed { color: #b91c1c; }
   .muted { color: var(--muted); font-size: 13px; }
   #result { font-size: 14px; min-height: 1.2em; }
   .log-list { max-height: 180px; overflow-y: auto; font-family: ui-monospace, monospace; font-size: 12px; }
@@ -145,6 +152,7 @@
 <div class="card">
   <h2>Paired devices</h2>
   <div id="paired_list"><p class="muted">Loading&hellip;</p></div>
+  <p id="peer_result" class="muted"></p>
 </div>
 
 <div class="card">
@@ -180,7 +188,11 @@
 <div class="card">
   <h2>Logs</h2>
   <div id="log_list" class="log-list"><p class="muted">No logs yet.</p></div>
-  <button id="clear_logs" class="secondary">Clear logs</button>
+  <p id="log_path" class="muted"></p>
+  <p>
+    <button id="open_log" class="secondary">Open log file</button>
+    <button id="clear_logs" class="secondary">Clear view</button>
+  </p>
 </div>
 
 <script src="main.js"></script>

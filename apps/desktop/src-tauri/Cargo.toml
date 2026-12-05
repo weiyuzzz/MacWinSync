@@ -20,3 +20,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "tls1
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Native folder picker for the sync-folder setting (Browse button).
 tauri-plugin-dialog = "2"
+
+# macOS only: App Nap exemption for the clipboard watcher (main.rs,
+# `prevent_app_nap`). Without it macOS coalesces the 300 ms poll to
+# multiple seconds whenever the window is in the background.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"

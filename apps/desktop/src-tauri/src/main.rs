@@ -7,7 +7,12 @@
 //! `macwinsync-core`; this file wires the tray menu, the status window,
 //! the clipboard watcher, discovery, and the TLS server/client to it.
 
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Windows: always build as a GUI-subsystem binary. With the previous
+// `not(debug_assertions)` gate, every debug build opened a console
+// window showing `println!` output on launch. All diagnostics now go to
+// the log file, and `diag()` below ignores write errors, so dropping the
+// console cannot abort the app.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 use macwinsync_core::clipboard::{Clipboard, SystemClipboard};
 use macwinsync_core::crypto::PairingCode;
@@ -41,12 +46,63 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, State, WebviewWindowBuilder};
 
+/// Write a diagnostic line to stderr without panicking.
+///
+/// `println!`/`eprintln!` abort the process when the write fails, and a
+/// GUI-subsystem binary launched from Explorer has no valid std handles.
+/// Anything worth keeping goes to the log file; this is only a courtesy
+/// for terminal launches.
+fn diag(msg: impl std::fmt::Display) {
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
 /// Cap on simultaneous sync connections (finding 7).
 const MAX_SYNC_CONNECTIONS: usize = 16;
 /// Connect timeout for a peer (finding 3).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// Idle timeout on a sync connection (finding 7).
 const SYNC_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Read poll interval on a registered sync connection. The reader
+/// thread blocks in `recv_envelope` while holding the connection lock,
+/// so this interval is also the longest the sender worker can be made
+/// to wait before writing one envelope. At 500 ms every 64 KiB chunk
+/// waited out a full poll and file sync topped out near 60 KB/s; 50 ms
+/// raises that ceiling ~10x for 20 wake-ups a second.
+const READ_POLL_TIMEOUT: Duration = Duration::from_millis(50);
+/// How long the reader sleeps after a poll timeout, before taking the
+/// connection mutex again.
+///
+/// Reader and sender share one `Mutex<Stream>` (TLS state cannot be
+/// split). On macOS the reader won the re-lock race on essentially
+/// every cycle: it unlocks and immediately locks again while the sender
+/// is still being woken, so the sender starved. Measured with the
+/// diagnostics below: a clipboard envelope was queued at 578685 and
+/// only left the socket at 592303 — 14.4 s later, while the reader sat
+/// in `__psynch_mutexwait` for 42 % of the samples. Yielding a couple
+/// of milliseconds per 50 ms poll costs ~4 % file throughput and hands
+/// the lock to the sender deterministically.
+const READ_YIELD: Duration = Duration::from_millis(2);
+/// Sender-worker wait when the outboxes are empty (or the only queued
+/// peer is unreachable): cheap, and the heartbeat check does not need
+/// to run more often.
+const IDLE_WAIT: Duration = Duration::from_millis(200);
+/// Sender-worker wait when file bytes moved on the previous tick. The
+/// bulk queue is drained 256 KiB per loop iteration, so sitting out the
+/// full `IDLE_WAIT` between iterations capped file sync at ~320 KB/s
+/// (one 64 KiB chunk per 200 ms). Looping back immediately lets the
+/// budget run back to back.
+const BULK_BUSY_WAIT: Duration = Duration::from_millis(5);
+/// Write timeout on a sync connection. The reader thread blocks in a
+/// read while holding the connection mutex, and the sender worker takes
+/// the same mutex to write; with no write timeout a full TCP window
+/// deadlocks the pair (writer holds the lock, peer's reader starves,
+/// neither side drains — observed as a multi-minute stall mid-transfer
+/// with the sender parked in `write_all`). A bounded write turns that
+/// permanent stall into one clean reconnect: rustls may already hold
+/// half a frame when a write times out, so the frame is NOT retried
+/// (that would duplicate it) — the connection is dropped and the
+/// manifest exchange re-drives whatever was in flight.
+const WRITE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Failed pairing attempts before the window is force-closed (finding 4).
 const MAX_PAIRING_FAILURES: u32 = 5;
 /// Outbox capacity in the sender worker (finding 3).
@@ -122,6 +178,34 @@ impl<T: Read + Write> ReadWrite for T {}
 /// The boxed `dyn ReadWrite` erases the client/server stream types
 /// so inbound and outbound connections share one map.
 type SharedConn = Arc<Mutex<Box<dyn ReadWrite + Send>>>;
+
+/// Stand-in stream used to close a live connection from the outside.
+///
+/// Replacing the real stream with this one and dropping the original
+/// shuts the socket down; the reader thread then sees EOF
+/// (`read` → `Ok(0)`) instead of blocking until its next poll timeout.
+/// This is how `remove_peer` makes a deleted device stop talking
+/// immediately rather than at the next reconnect.
+struct ClosedStream;
+
+impl Read for ClosedStream {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+}
+
+impl Write for ClosedStream {
+    fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "connection removed",
+        ))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
 
 /// Rotating file logger (C8). Log lines go to a file on disk as well
 /// as the in-app ring buffer, so diagnostics survive restarts and are
@@ -736,6 +820,87 @@ fn clear_logs(state: State<'_, Arc<AppState>>) {
     state.logs.lock().unwrap().clear();
 }
 
+/// Absolute path of the durable log file ("" when logging is disabled).
+#[tauri::command]
+fn get_log_path(state: State<'_, Arc<AppState>>) -> String {
+    state
+        .file_logger
+        .path
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Reveal the durable log file in the OS file manager. The in-app list is
+/// only a 200-entry ring buffer, so this is the way to the full history.
+#[tauri::command]
+fn open_log_file(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let path = state.file_logger.path.clone();
+    if path.as_os_str().is_empty() {
+        return Err("file logging is disabled".to_string());
+    }
+    if !path.exists() {
+        return Err(format!("log file not found: {}", path.display()));
+    }
+    #[cfg(target_os = "macos")]
+    let spawned = std::process::Command::new("open")
+        .arg("-R")
+        .arg(&path)
+        .spawn();
+    #[cfg(target_os = "windows")]
+    let spawned = std::process::Command::new("explorer")
+        .arg(format!("/select,{}", path.display()))
+        .spawn();
+    #[cfg(target_os = "linux")]
+    let spawned = std::process::Command::new("xdg-open")
+        .arg(path.parent().unwrap_or(&path))
+        .spawn();
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let spawned: Result<std::process::Child, std::io::Error> = Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "unsupported platform",
+    ));
+    spawned
+        .map(|_| path.to_string_lossy().into_owned())
+        .map_err(|e| e.to_string())
+}
+
+/// Forget a paired device completely.
+///
+/// Removes everything that could identify this peer: the `paired.json`
+/// entry, the pinned certificate (`{id}.pem`), the discovery address,
+/// the live-connection bookkeeping and the cached file-sync capability.
+/// A live connection is closed first, so its reader thread exits instead
+/// of continuing to apply that peer's clipboard.
+///
+/// Afterwards the peer is a stranger: its certificate is no longer in
+/// the trust store, reconnect attempts are rejected, and pairing again
+/// starts from scratch with a fresh 6-digit code. The device keeps its
+/// own id, so re-pairing creates one clean entry — no ghost rows.
+#[tauri::command]
+fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
+    let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
+    // Take the connection out of the map and replace its stream with a
+    // dead one: dropping the original shuts the socket down.
+    let live = state.conns.lock().unwrap().remove(&id);
+    if let Some(conn) = live {
+        if let Ok(mut guard) = conn.lock() {
+            let dead: Box<dyn ReadWrite + Send> = Box::new(ClosedStream);
+            let old = std::mem::replace(&mut *guard, dead);
+            drop(old);
+        }
+        state.unmark_peer_live(&id);
+    }
+    state.peers.lock().unwrap().remove(&id);
+    state.peer_live.lock().unwrap().remove(&id);
+    state.peer_file_caps.lock().unwrap().remove(&id);
+    state.store.remove_paired(&id).map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        format!("removed paired device {}", short_id(&id)),
+    );
+    Ok(())
+}
+
 /// Change the sync folder: validate the path, create it, persist the
 /// override in settings, and update the running state. Existing files
 /// are NOT moved — v0.2 folder sync will use the new location.
@@ -1000,7 +1165,7 @@ fn show_already_running_dialog() {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        eprintln!("MacWinSync: {MSG}");
+        diag(format!("MacWinSync: {MSG}"));
     }
 }
 
@@ -1019,7 +1184,7 @@ fn bind_with_retry(port: u16, logger: &FileLogger) -> TcpListener {
                     "[{}] [warn] bind {port} failed ({e}), retrying",
                     macwinsync_core::now_ms()
                 );
-                eprintln!("{line}");
+                diag(&line);
                 logger.write_line(&line);
                 std::thread::sleep(Duration::from_millis(300));
             }
@@ -1032,12 +1197,59 @@ fn bind_with_retry(port: u16, logger: &FileLogger) -> TcpListener {
     unreachable!()
 }
 
+/// App Nap exemption (macOS only).
+///
+/// The clipboard watcher polls the pasteboard every 300 ms. When the
+/// window is not focused, App Nap coalesces that timer: measured on
+/// macOS 27 with the app in the background, `sample` showed the watcher
+/// completing **4 polls in 30 s** (~7.5 s per pass) while 99.9 % of its
+/// samples sat in `nanosleep`. The result was clipboard sync that
+/// arrived "whenever it felt like it" (2 s to 26 s) and silently
+/// dropped every copy made between two polls.
+///
+/// Holding a user-initiated activity assertion for the lifetime of the
+/// process opts out of App Nap. `NSActivityUserInitiatedAllowingIdleSystemSleep`
+/// (0x00FF_FFFF) still lets the display sleep — only the timer
+/// coalescing is disabled.
+#[cfg(target_os = "macos")]
+fn prevent_app_nap() {
+    use objc2::runtime::AnyObject;
+
+    const ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SLEEP: usize = 0x00FF_FFFF;
+
+    unsafe {
+        let cls = objc2::class!(NSProcessInfo);
+        let info: *mut AnyObject = objc2::msg_send![cls, processInfo];
+        if info.is_null() {
+            return;
+        }
+        let reason = objc2_foundation::NSString::from_str("MacWinSync clipboard and file sync");
+        let token: *mut AnyObject = objc2::msg_send![
+            info,
+            beginActivityWithOptions: ACTIVITY_USER_INITIATED_ALLOWING_IDLE_SLEEP,
+            reason: &*reason
+        ];
+        if !token.is_null() {
+            // `beginActivity…` returns an autoreleased token; without a
+            // retain the assertion dies with the enclosing pool and App
+            // Nap comes straight back.
+            let _: () = objc2::msg_send![token, retain];
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn prevent_app_nap() {}
+
 fn main() {
+    // Must run before the background threads start: App Nap would
+    // throttle the clipboard poll (see `prevent_app_nap`).
+    prevent_app_nap();
     // File logger (C8): initialise before the single-instance guard
     // so a bind retry is recorded in the file log too.
     let file_logger = FileLogger::new();
     if !file_logger.is_enabled() {
-        eprintln!("MacWinSync: file logging disabled (could not open log file)");
+        diag("MacWinSync: file logging disabled (could not open log file)");
     }
     // Single-instance guard (C7): bind both ports up front. If
     // either stays taken after retries, another copy is already
@@ -1051,7 +1263,12 @@ fn main() {
         .identity_or_create(&name)
         .expect("failed to load/create device identity");
     let sync_folder = ensure_sync_folder_for(&store).expect("failed to create sync folder");
-    println!("MacWinSync: sync folder {}", sync_folder.display());
+    // No console any more: record the startup banner in the durable log.
+    file_logger.write_line(&format!(
+        "[{}] [info] sync folder {}",
+        macwinsync_core::now_ms(),
+        sync_folder.display()
+    ));
     // File sync channel (v0.2): the scanner and the reader threads
     // produce file envelopes; the sender worker consumes them.
     let (file_tx, file_rx) = std::sync::mpsc::channel::<(String, Envelope)>();
@@ -1131,7 +1348,10 @@ fn main() {
             pick_sync_folder,
             refresh_peer_status,
             get_logs,
-            clear_logs
+            clear_logs,
+            get_log_path,
+            open_log_file,
+            remove_peer
         ])
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
@@ -1205,9 +1425,9 @@ fn main() {
             }
             "allow_pairing" => {
                 let state: State<'_, Arc<AppState>> = app.state();
-                let _code = allow_pairing(state);
+                let _code = allow_pairing(app.state());
                 // NEW-5: do not log the live pairing code.
-                println!("MacWinSync: pairing allowed for 60s");
+                state.push_log("info", "pairing allowed for 60s".to_string());
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.unminimize();
                     let _ = w.show();
@@ -1327,8 +1547,21 @@ fn spawn_sender_worker(
         // log once per peer, not once per envelope.
         let mut bulk_drop_warned: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Set when the previous iteration pushed file bytes, so the next
+        // one does not wait out `IDLE_WAIT` before draining again.
+        let mut bulk_pending = false;
+        // Set when the previous iteration could not take the connection
+        // mutex because the reader thread held it: retry quickly instead
+        // of sleeping a full `IDLE_WAIT` with a clipboard paste queued.
+        let mut conn_busy = false;
         loop {
-            match rx.recv_timeout(Duration::from_millis(200)) {
+            let wait = if bulk_pending || conn_busy {
+                BULK_BUSY_WAIT
+            } else {
+                IDLE_WAIT
+            };
+            conn_busy = false;
+            match rx.recv_timeout(wait) {
                 Ok(env) => {
                     // Queue the envelope for every paired peer, even one
                     // not discovered yet — it gets it when it appears.
@@ -1432,6 +1665,7 @@ fn spawn_sender_worker(
                 .into_iter()
                 .collect();
             peer_ids.sort();
+            bulk_pending = false;
             for peer_id in peer_ids {
                 let has_prio = prio.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
                 let has_bulk = bulk.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
@@ -1470,9 +1704,19 @@ fn spawn_sender_worker(
                         break;
                     };
                     let is_clipboard = env.msg_type == MessageType::ClipboardText;
-                    let sent = {
-                        let mut guard = conn.lock().unwrap();
-                        send_envelope(&mut *guard, &env)
+                    // Never block on the connection mutex: the reader
+                    // holds it for `READ_POLL_TIMEOUT` at a time and
+                    // would otherwise starve this worker — measured
+                    // 14.4 s between "clipboard queued" and "sent" on
+                    // macOS before this change. Leaving the envelope at
+                    // the queue head and retrying in `BULK_BUSY_WAIT`
+                    // keeps the worker responsive.
+                    let sent = match conn.try_lock() {
+                        Ok(mut guard) => send_envelope(&mut *guard, &env),
+                        Err(_) => {
+                            conn_busy = true;
+                            break;
+                        }
                     };
                     match sent {
                         Ok(()) => {
@@ -1527,9 +1771,14 @@ fn spawn_sender_worker(
                     if cost > budget && sent_any {
                         break;
                     }
-                    let sent = {
-                        let mut guard = conn.lock().unwrap();
-                        send_envelope(&mut *guard, &env)
+                    let sent = match conn.try_lock() {
+                        Ok(mut guard) => send_envelope(&mut *guard, &env),
+                        Err(_) => {
+                            // Reader holds the connection; keep the file
+                            // chunk queued and come back in `BULK_BUSY_WAIT`.
+                            conn_busy = true;
+                            break;
+                        }
                     };
                     match sent {
                         Ok(()) => {
@@ -1542,6 +1791,7 @@ fn spawn_sender_worker(
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                             next_attempt.insert(peer_id.clone(), 0);
                             sent_any = true;
+                            bulk_pending = true;
                             state.record_activity(&peer_id);
                             budget = budget.saturating_sub(cost);
                             if let Some(path) = done_path {
@@ -1703,11 +1953,10 @@ fn handle_sync_connection(
     state.note_peer_hello(&peer.id, first.caps());
     state.record_activity(&peer.id);
     // Short read timeout before handing the stream to the reader
-    // thread (same 500 ms bound as outbound connections, so the
+    // thread (same poll interval as outbound connections, so the
     // sender worker never waits long to write).
-    let _ = stream
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
+    let _ = stream.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
     // Move the stream into the shared connection map (first wins) and
     // let the reader thread own all further reads. The sender worker
     // writes to the same connection — one connection, both directions.
@@ -2106,7 +2355,14 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                     }
                 }
                 Ok(None) => break, // clean EOF: peer closed the connection
-                Err(e) if macwinsync_core::transport::is_read_timeout(&e) => continue,
+                Err(e) if macwinsync_core::transport::is_read_timeout(&e) => {
+                    // Yield the connection mutex to the sender worker
+                    // (see `READ_YIELD`). Without this the reader
+                    // re-locks before the woken sender can run and
+                    // clipboard writes stall for seconds at a time.
+                    std::thread::sleep(READ_YIELD);
+                    continue;
+                }
                 Err(e) => {
                     // Reset / TLS failure: log why, then drop the
                     // connection (the disconnect itself is already
@@ -2158,9 +2414,8 @@ fn connect_and_register(
     let mut stream = connect_to_peer(state, &config, addrs)?;
     // Short read timeout: the reader thread polls under the connection
     // lock, and the sender worker must never wait long to write.
-    let _ = stream
-        .get_ref()
-        .set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
+    let _ = stream.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
     // Hello with our file-sync capability (A1), so the peer can gate
     // its manifest to us.
     let hello = Envelope::hello_caps(
