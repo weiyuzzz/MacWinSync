@@ -465,15 +465,189 @@ change and no browser upload was needed.
 
 ### Tests
 
-`cargo test -p macwinsync-core`: **54 unit + 3 integration** pass
+`cargo test -p macwinsync-core`: **81 unit + 4 integration** pass
 (caps gating, Unknown fallback, version acceptance, heartbeat /
 recency, `recv_envelope` skip-boundary both sides, v0.3.2
 name-sanitization + migration, v0.3.4 WSAETIMEDOUT timeout-detection
-regression). Desktop crate
+regression, v0.4.0 image envelope + caps + PNG round trip, engine
+image/replay paths, Tailscale pick + address sort, history caps,
+two-engine image sync without echo loop). Desktop crate
 is not typechecked on the Linux VM (no GTK/WebKit headers) — CI
 clippy is the gate for desktop code.
 
 ## v0.3.2 — mDNS instance name + pairing/probe observability (2026-12-05)
+
+## v0.4.0 — clipboard images, auto-start, multi-address discovery, clipboard history (2026-12-06)
+
+### Clipboard images
+
+A screenshot or copied picture now syncs like text. `arboard`
+hands out raw RGBA bytes, which are PNG-encoded for the wire
+(`clipboard::encode_png` / `decode_png`, via the `image` crate —
+already in Cargo.lock as an arboard transitive dep, so no new crate
+versions). PNG encoding is deterministic for the same input, so the
+PNG bytes double as the change-detection and loop-prevention hash.
+
+- New `MessageType::ClipboardImage` (`"clipboard_image"`). Payload
+  reuses the envelope fields: `data` = base64 PNG, `size` = PNG byte
+  length, `hash` = SHA-256 of the PNG bytes. No new envelope fields.
+- New cap bit `CAP_CLIPBOARD_IMAGE = 0x02` and a `PeerImageCaps`
+  state machine mirroring `PeerFileCaps` (Hello caps, or an image
+  envelope proving capability). Images are only sent to peers that
+  advertise the bit; a v0.3.4 peer parses the type as `Unknown` and
+  skips it, so the gate is about not wasting the queue, not about
+  compatibility. The sender worker drops image envelopes for
+  non-capable peers and warns once per peer; the warn-once flag
+  lives in `AppState` and clears on disconnect and on a fresh Hello,
+  so a peer that upgrades then downgrades warns again instead of
+  dropping images silently (review S7).
+- **Hello reply (review B1):** the inbound side answers with its own
+  `hello_caps` right after registering an accepted connection, and
+  the connection reader has a `Hello` arm that records the peer's
+  caps. This is what makes caps symmetric: the dialling side never
+  gets a Hello back otherwise, and its reader only learns caps from
+  file or image envelopes — file sync survives that because the
+  manifest is proactive, but images have no equivalent signal, so
+  without the reply an outbound connection would never learn the
+  peer's image capability and images in that direction would be
+  dropped until the peer happened to send an image first. A v0.3.4
+  peer ignores the reply (`_ => {}` in its reader) and masks only
+  the 0x01 bit. Probe Hellos carry caps=0, a no-op.
+- Cap: **2 MiB PNG** (`MAX_CLIPBOARD_IMAGE_BYTES`). The frame cap is
+  4 MiB and base64 inflates by 4/3, so 2 MiB is ~2.8 MiB of JSON —
+  inside the frame with room. A 1080p/1440p screenshot PNG is
+  usually well under this. Bigger images stay local with a log line
+  (once per copy, not every 300 ms poll); they are never silently
+  downscaled. Raising the cap later means chunking images or a
+  bigger frame, not a bigger constant. The decoded size is also
+  capped at **16 MP** (`MAX_CLIPBOARD_IMAGE_PIXELS`, 64 MiB RGBA):
+  a 2 MiB flat-colour PNG can decode to hundreds of megapixels, so
+  `decode_png` reads the dimensions from the IHDR chunk first and
+  rejects absurd sizes before decoding (review S1).
+- The engine (`sync.rs`) treats text and images as one clipboard:
+  one seen-set, one last-write-wins watermark, one pending slot.
+  `on_remote` validates an image envelope the same way it validates
+  text (finding 16): base64 must decode, the bytes must start with
+  the PNG magic (review S2 — checked before `remember()`, so a
+  hash-correct non-PNG payload cannot poison the seen-set or the
+  watermark), `size` must match the decoded length, the PNG must be
+  within the cap, and the recomputed SHA-256 must match the
+  envelope's hash. PNG decoding itself happens in the reader when
+  it decodes for `set_image` — a peer that sends non-PNG bytes with
+  a correct hash gets its image ignored with a warning.
+- Watcher disambiguation: a copy can carry both text and an image
+  (an image copied from a web page brings alt text / a URL). When
+  both changed in the same 300 ms poll the image wins and the text
+  is only baselined — sending both would make the peer apply one
+  and then the other. When only the text changed, the text goes.
+  When the image leaves (text copied over it), the text goes.
+  When the image is oversize or fails to encode, the text that came
+  with it is **not** baselined — it falls through to the text branch
+  and still syncs (review S4). Change detection compares raw RGBA
+  pixels (a memcmp, ~1 ms for 1080p); PNG encoding runs only on a
+  changed image, once per copy, because encoding every poll would
+  burn a CPU core.
+- `set_image` retries 4x with 40 ms gaps, same as `set_text`
+  (same Windows clipboard-lock hazard).
+
+### Auto-start
+
+- macOS: a LaunchAgent plist at
+  `~/Library/LaunchAgents/com.macwinsync.app.plist` (label = the
+  bundle id), `ProgramArguments` = the running binary's path,
+  `RunAtLoad`. Windows: the HKCU Run key (`MacWinSync`), written
+  via `reg.exe` — no new dependency; shelling out to OS tools is
+  already the pattern (powershell for the already-running dialog,
+  explorer for "Open log file"). Linux: an XDG autostart
+  `.desktop` file. The value always holds
+  `std::env::current_exe()`, so a debug build and an installed
+  build do not fight over one entry. The binary is GUI-subsystem,
+  so no console window opens at login.
+- Toggle in the status window ("This device" card) and in the tray
+  menu (a plain MenuItem whose label flips to "✓ Start at login",
+  like the pause item — no CheckMenuItem API surface). The
+  preference lives in `settings.json` (`SyncSettings.auto_start`),
+  but the OS entry is the source of truth: on startup the app
+  reconciles the two — a plist/key deleted by hand turns the
+  preference off instead of being silently recreated, and an entry
+  pointing at a moved app is rewritten with the current path.
+  Windows details (review S6): disabling checks entry existence
+  first instead of parsing `reg`'s locale-sensitive stderr, and a
+  non-ASCII exe path trusts the entry's existence because `reg
+  query` renders it in the console codepage and the path could
+  never match after `from_utf8_lossy`. Linux: the `.desktop`
+  `Exec` line is quoted so paths with spaces work (review S5).
+- The entry is only written, never loaded: the app is already
+  running when the user enables it, and loading a LaunchAgent for
+  a running app would launch a second copy (which the
+  single-instance guard would reject with a dialog).
+- Side fix: `apply_sync_folder` used to construct a fresh
+  `SyncSettings` with only the folder, which would have reset
+  `auto_start` to false on every folder change. It now loads the
+  existing settings and updates only the folder.
+
+### Multi-address discovery
+
+- `Discovery::start` now advertises **two explicit addresses**:
+  the LAN address from the default route first, then the
+  Tailscale address (100.64/10) when one exists. `ServiceInfo::new`
+  accepts a slice of addresses (`AsIpAddrs` for `&[IpAddr]`), so
+  no addr-auto is needed. When neither is known, the old addr-auto
+  fallback still applies.
+- Tailscale detection (`pick_tailscale_ip`, pure and tested):
+  only an interface whose name looks like Tailscale
+  (`tailscale*`, macOS `utun*`) qualifies. A 100.64/10 address on
+  an unnamed interface is an ISP CGNAT WAN address, not a tailnet
+  address, and is deliberately NOT picked — advertising it would be
+  a dead end that costs a 3 s dial timeout whenever LAN is down
+  (review S3).
+- Dial order (`sort_addresses`, refined): RFC1918 LAN IPv4 → CGNAT
+  100.64/10 → other IPv4 → global IPv6 → link-local IPv6 →
+  loopback. The dialer (`connect_to_peer`) already tries addresses
+  in order with a 3 s per-address timeout, so a peer on the same
+  Wi-Fi connects over LAN and a peer on another network falls back
+  to the tailnet address after one timeout. The v0.3.2 mDNS
+  sanitization and the v0.2.1 single-IP behaviour for the LAN
+  address are unchanged.
+
+### Clipboard history
+
+- `history.rs` (core) + `history.json` in the data dir, newest
+  first. Recorded when the watcher sees a new local copy and when
+  the reader applies a remote copy (with its source marked local /
+  remote). The engine's `is_known` check keeps the watcher from
+  recording the echo of a remote apply as a second "local" copy;
+  the store's `record` also dedups against the newest entry.
+- Caps: **100 entries** total, **10 image entries**, **16 MiB**
+  estimated serialized size (oldest images evicted first, then
+  oldest entries). Images store PNG base64 — a 2 MiB PNG is
+  ~2.8 MiB of base64, so the size cap is what actually bounds a
+  history full of screenshots.
+- UI: a "Clipboard history" card in the status window (newest
+  first, 20 rows shown), each row with a preview (first 80 chars
+  of text, or "Image · WxH"), size, source, time, and a Copy
+  button. Copy puts the entry back on the clipboard **and replays
+  it through the engine** (`replay_text` / `replay_image`), so it
+  syncs to the peer as a normal copy: a forced pending entry skips
+  the seen-set re-check in `poll`, which would otherwise drop it
+  because the hash is already known. Clear button wipes the list
+  and the file. No thumbnails: the CSP has no `data:` allowance,
+  and the list API (`get_history`) returns a light view without
+  the image payload so polling stays cheap.
+- Privacy: history holds clipboard contents — passwords, tokens,
+  private text. It is stored only in the local data dir, capped,
+  clearable, never uploaded, never synced (each machine keeps its
+  own list), and never leaves the machine except through the
+  normal clipboard sync of the single item the user re-copies.
+
+### Version
+
+App version bumped to **0.4.0** in `tauri.conf.json` only; the
+workspace `Cargo.toml` is untouched. `Cargo.lock` was regenerated
+(it was stale: the v0.3.4 merge added `objc2`, `if-addrs` and
+`tauri-plugin-dialog` to the manifests without updating the lock —
+`cargo update -p image --offline` picked those up too, so the lock
+now matches the manifests and `--locked` CI passes).
 
 ## v0.3.4 — reliable clipboard, device removal, no console window (2026-12-06)
 
