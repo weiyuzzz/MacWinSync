@@ -11,7 +11,6 @@ own Wi-Fi. No server, no cloud, no account.
   folder sync** for the sync folder (put a file in on one machine,
   it appears on the other; edits and deletes propagate too, even
   when the other machine was offline — deletes are tombstoned).
-  Clipboard images and auto-start are still planned, not built.
 - **v0.3.0:** works with older versions
   instead of breaking the connection — clipboard-only with v0.1,
   full file sync with v0.2; heartbeat + an honest "connected"
@@ -31,22 +30,30 @@ own Wi-Fi. No server, no cloud, no account.
   logged, and the TLS error no longer spams the log before pairing.
 - **v0.3.3:** the status window shows the real version (it used to
   hardcode "v0.2" in the header no matter what was installed).
-- **v0.3.4 (latest release):** clipboard finally reliable — read
+- **v0.3.4:** clipboard finally reliable — read
   timeouts are detected by OS error code (Windows WSAETIMEDOUT no
   longer kills the connection every 500 ms), the sender no longer
   starves behind the reader (clipboard arrived up to 14 s late),
   clipboard writes retry past transient collisions, App Nap no
   longer throttles the macOS clipboard poll, devices can be removed
   from the UI, and Windows builds never open a console window.
+- **v0.4.0 (latest release):** clipboard images sync like text
+  (screenshots, copied pictures — PNG, 2 MiB cap, only to peers
+  that support it); **auto-start** at login (macOS LaunchAgent,
+  Windows Run key, Linux autostart file — toggle in the status
+  window or tray menu); discovery advertises the LAN address
+  **and** the Tailscale address, dialling LAN first; and a local
+  **clipboard history** (100 entries, click one to copy it back —
+  history never leaves the machine).
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.3.4)
+## Download (v0.4.0)
 
 Latest release:
-[v0.3.4](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.4)
+[v0.4.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.4.0)
 — download the zips and unzip them (no GitHub login needed):
 
 - **macOS:** `macwinsync-macos.zip` (~11 MB, universal `.dmg`, arm64 + x86_64)
