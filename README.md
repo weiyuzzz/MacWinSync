@@ -6,7 +6,8 @@ own Wi-Fi. No server, no cloud, no account.
 - **v0.1:** LAN device discovery (mDNS), pairing with a
   6-digit code, encrypted clipboard **text** sync (copy on one machine,
   paste on the other — no manual send), tray app, background, lightweight.
-  The sync folder `~/Documents/MacWinSync` is created on first run.
+  The sync folder is created on first run: `~/MacWinSync` on macOS,
+  `~/Documents/MacWinSync` on Windows.
 - **v0.2:** everything in v0.1, plus **bidirectional
   folder sync** for the sync folder (put a file in on one machine,
   it appears on the other; edits and deletes propagate too, even
@@ -97,7 +98,7 @@ crates/macwinsync-core/     pure-Rust sync engine (no GUI deps)
     discovery.rs            mDNS discovery
     transport.rs            TLS 1.3 (mutual, pinned) + pairing handshake
     store.rs                device id + paired devices (atomic JSON)
-    syncfolder.rs           create ~/Documents/MacWinSync
+    syncfolder.rs           create ~/MacWinSync (macOS) / ~/Documents/MacWinSync (Windows)
   tests/sync_two_engines.rs end-to-end: two engines over loopback TLS
 apps/desktop/               Tauri v2 tray app (macOS + Windows)
   src/index.html            status page + pairing form
@@ -133,7 +134,11 @@ cargo tauri build
 
 On first run the app asks for nothing: it creates its data dir
 (macOS `~/Library/Application Support/MacWinSync`, Windows
-`%APPDATA%\MacWinSync`) and the folder `~/Documents/MacWinSync`.
+`%APPDATA%\MacWinSync`) and the sync folder — `~/MacWinSync` on macOS,
+`~/Documents/MacWinSync` on Windows. macOS deliberately avoids
+`~/Documents`: that tree is TCC-protected, and a missing or partial
+privacy grant made scans and renames stall (v0.4.1). An existing
+`~/Documents/MacWinSync` is moved to `~/MacWinSync` once on startup.
 
 Logs are also written to a file: macOS
 `~/Library/Logs/MacWinSync/macwinsync.log`, Windows

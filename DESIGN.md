@@ -25,7 +25,7 @@ apps/desktop (Tauri v2 tray app, macOS + Windows)
        ├─ discovery  — mDNS `_macwinsync._tcp` (mdns-sd)
        ├─ transport  — TLS 1.3 server/client, mTLS, pinned fingerprints
        ├─ store      — device id + paired devices (JSON, atomic write)
-       └─ syncfolder — ensure ~/Documents/MacWinSync exists
+       └─ syncfolder — ensure ~/MacWinSync exists (TCC-safe on macOS)
 ```
 
 The core has no Tauri dependency, so it compiles and tests on Linux.
@@ -171,7 +171,11 @@ sync for all peers. Device ids are validated as UUIDs at pairing time
 
 ## Sync folder (v0.1)
 
-On first run, create `~/Documents/MacWinSync` (both OSes) if missing.
+On first run, create the sync folder if missing: `~/MacWinSync` on
+macOS, `~/Documents/MacWinSync` on Windows. macOS moved out of
+`~/Documents` in v0.4.1 because TCC guards that tree and a missing or
+partial grant stalls scans and renames; an existing
+`~/Documents/MacWinSync` is renamed to `~/MacWinSync` once at startup.
 No watching, no transfer in v0.1. README states this explicitly.
 
 ## Tray app (desktop)

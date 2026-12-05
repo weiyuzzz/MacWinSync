@@ -147,12 +147,35 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(".macwinsync")
 }
 
-/// The v0.1 sync folder: `~/Documents/MacWinSync` on every OS.
-/// (Created on first run; folder *sync* itself is v0.2.)
-pub fn default_sync_folder() -> PathBuf {
+/// The pre-v0.4.1 sync folder: `~/Documents/MacWinSync`.
+///
+/// On macOS that tree is TCC-guarded (Documents is a privacy location):
+/// the first access raises a consent prompt, and a denied or
+/// half-granted answer makes renames and directory scans fail or
+/// stall — which in turn piles up sync connections. v0.4.1 moved the
+/// default out of there. This function stays so startup can migrate an
+/// existing folder instead of orphaning the user's files.
+pub fn legacy_sync_folder() -> PathBuf {
     dirs::document_dir()
         .unwrap_or_else(|| PathBuf::from("."))
         .join("MacWinSync")
+}
+
+/// Default sync folder. macOS: `~/MacWinSync`, outside the TCC-guarded
+/// `~/Documents` tree (see [`legacy_sync_folder`]). Windows keeps
+/// `~/Documents/MacWinSync`: no TCC there, and existing installs must
+/// not have their files move under them.
+pub fn default_sync_folder() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        return dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("MacWinSync");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        legacy_sync_folder()
+    }
 }
 
 /// Parse a PEM private key into rustls' PrivateKeyDer.
@@ -189,5 +212,27 @@ mod tests {
         assert_eq!(sanitize_device_name(".local"), "MacWinSync");
         assert_eq!(sanitize_device_name("   "), "MacWinSync");
         assert_eq!(sanitize_device_name("  MacBook-Air.local  "), "MacBook-Air");
+    }
+
+    /// v0.4.1: the macOS default must not live under `~/Documents`,
+    /// which TCC guards (scans/renames stall there).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn default_sync_folder_on_macos_is_outside_documents() {
+        let folder = default_sync_folder();
+        assert_eq!(folder.file_name().unwrap(), "MacWinSync");
+        let text = folder.to_string_lossy();
+        assert!(
+            !text.contains("/Documents/"),
+            "default sync folder must not be under ~/Documents: {text}"
+        );
+        assert_eq!(folder, dirs::home_dir().unwrap().join("MacWinSync"));
+    }
+
+    /// Windows is unaffected: it keeps the historical Documents folder.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn default_sync_folder_on_windows_keeps_documents() {
+        assert_eq!(default_sync_folder(), legacy_sync_folder());
     }
 }
