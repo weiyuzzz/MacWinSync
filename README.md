@@ -24,20 +24,29 @@ own Wi-Fi. No server, no cloud, no account.
   briefly-held port for a second copy (ports 53318/53319 sit inside
   macOS's ephemeral range) — bind retries 10x at 300 ms before
   showing the already-running dialog.
-- **v0.3.2 (latest release):** macOS now actually broadcasts its
+- **v0.3.2:** macOS now actually broadcasts its
   mDNS service — the device name is sanitized to a single DNS label
   (`MacBook-Air.local` → `MacBook-Air`), so Windows can discover
   and pair with the Mac; pairing success and probe failures are
   logged, and the TLS error no longer spams the log before pairing.
+- **v0.3.3:** the status window shows the real version (it used to
+  hardcode "v0.2" in the header no matter what was installed).
+- **v0.3.4 (latest release):** clipboard finally reliable — read
+  timeouts are detected by OS error code (Windows WSAETIMEDOUT no
+  longer kills the connection every 500 ms), the sender no longer
+  starves behind the reader (clipboard arrived up to 14 s late),
+  clipboard writes retry past transient collisions, App Nap no
+  longer throttles the macOS clipboard poll, devices can be removed
+  from the UI, and Windows builds never open a console window.
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.3.2)
+## Download (v0.3.4)
 
 Latest release:
-[v0.3.2](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.2)
+[v0.3.4](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.4)
 — download the zips and unzip them (no GitHub login needed):
 
 - **macOS:** `macwinsync-macos.zip` (~11 MB, universal `.dmg`, arm64 + x86_64)

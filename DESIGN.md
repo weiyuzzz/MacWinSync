@@ -465,14 +465,113 @@ change and no browser upload was needed.
 
 ### Tests
 
-`cargo test -p macwinsync-core`: **53 unit + 3 integration** pass
+`cargo test -p macwinsync-core`: **54 unit + 3 integration** pass
 (caps gating, Unknown fallback, version acceptance, heartbeat /
 recency, `recv_envelope` skip-boundary both sides, v0.3.2
-name-sanitization + migration). Desktop crate
+name-sanitization + migration, v0.3.4 WSAETIMEDOUT timeout-detection
+regression). Desktop crate
 is not typechecked on the Linux VM (no GTK/WebKit headers) — CI
 clippy is the gate for desktop code.
 
 ## v0.3.2 — mDNS instance name + pairing/probe observability (2026-12-05)
+
+## v0.3.4 — reliable clipboard, device removal, no console window (2026-12-06)
+
+Perez's own fix, rebased onto v0.3.3 (his commit 61dccc5 on
+`build-v032`). The clipboard and connection problems that survived
+v0.3.2 turned out to be three separate starvation/deadlock bugs,
+plus two platform behaviours.
+
+### Read timeouts are OS error codes, not substrings
+
+`is_read_timeout` used to match the message text (`"os error 11"`),
+which both missed Windows entirely (the message is localised) and
+swallowed unrelated codes (`"os error 11"` also matches 110 and
+111/ECONNREFUSED). It now parses the trailing `(os error N)` and
+compares exactly: EAGAIN 11 (Linux) / 35 (macOS), ETIMEDOUT 110 /
+60, WSAEWOULDBLOCK 10035, WSAETIMEDOUT 10060. On Windows an idle
+read with `SO_RCVTIMEO` reports 10060, and the old check treated it
+as fatal — every sync connection dropped 500 ms after opening while
+the sender was mid-write. Regression test covers the localised
+Windows message and the 111 must-stay-fatal case.
+
+### Sender and reader share one TLS stream, so they share one mutex
+
+The reader held the connection mutex for a 500 ms poll, and the
+sender blocked on the same mutex — measured 14.4 s between a
+clipboard envelope being queued and leaving the socket, with bursts
+losing intermediate copies (22 s end to end). Three changes:
+
+- Reader poll timeout 500 ms → 50 ms (`READ_POLL_TIMEOUT`), and the
+  reader sleeps 2 ms (`READ_YIELD`) after each poll timeout so the
+  woken sender wins the re-lock race instead of the reader.
+- Sender uses `try_lock` instead of blocking: on a miss it leaves
+  the envelope at the queue head and retries in 5 ms
+  (`BULK_BUSY_WAIT`), so nothing is dropped and nothing spins.
+- Write timeout 1500 ms (`WRITE_TIMEOUT`) on both directions: with
+  no write timeout a full TCP window deadlocked the pair (writer
+  holds the lock, peer's reader starves, neither drains). A timed-out
+  write drops the connection and the envelope stays at the queue head,
+  sent again after the reconnect — safe because a partial frame dies
+  with the connection and a duplicate full frame is harmless for
+  these envelope types. Trade-off: a link under ~43 KB/s can never
+  deliver one 64 KiB chunk inside 1500 ms, so file sync to such a
+  peer loops; fine on LAN.
+
+### Clipboard write retries
+
+The Windows clipboard is a single process-wide lock: `OpenClipboard`
+fails whenever any other process — including our own 300 ms poll —
+holds it open. Once open succeeds, arboard empties the clipboard
+before writing, so a failure at that stage both loses the synced
+text and wipes what the user had copied. `set_text` now retries 4
+times with 40 ms gaps before giving up.
+
+### macOS App Nap exemption
+
+When the window is unfocused, App Nap coalesced the 300 ms
+clipboard poll to ~7.5 s per pass (measured: 4 polls in 30 s),
+so clipboard sync arrived "whenever it felt like it" and copies
+between polls were silently dropped. `prevent_app_nap` holds an
+`NSActivityUserInitiatedAllowingIdleSystemSleep` assertion for the
+process lifetime (objc2, macOS-only dependency; a no-op stub on
+other platforms). Display sleep is unaffected.
+
+### remove_peer
+
+Forgets a paired device completely: `paired.json` entry, pinned
+certificate (`{id}.pem`, via `Store::remove_paired`, which also
+deletes the cert file), discovery address, live-connection
+bookkeeping and cached file-sync capability. A live connection's stream is replaced with a
+`ClosedStream` (read → EOF, write → BrokenPipe) and the original
+dropped, so its reader exits immediately instead of continuing to
+apply that peer's clipboard. The sender worker prunes queues for
+unpaired peers on every new envelope and, throttled to once a
+second, on the tick path too — otherwise a removed peer's queued
+file chunks would sit until the next clipboard copy arrived. The UI has a two-step Remove button
+per device (Remove → Confirm delete, 5 s to reconsider); after
+removal the peer is a stranger and re-pairing starts from scratch.
+
+### Windows: no console window, ever
+
+The `windows_subsystem = "windows"` attribute used to be gated on
+`not(debug_assertions)`, so every debug build opened a console
+window on launch. It now applies to all Windows builds. All
+diagnostics go to the log file; `diag()` (core `lib.rs` and a local
+one in `main.rs`) writes to stderr without ever panicking, because
+a GUI-subsystem process launched from Explorer has no valid std
+handles and `eprintln!` would abort the app on a failed write.
+Remaining `println!`/`eprintln!` calls were converted (startup
+banner now goes to the file log; pairing-allowed goes through
+`push_log`).
+
+### Logs and CSP
+
+The Logs card shows the durable log file path and an "Open log
+file" button (the in-app list is only a 200-entry ring buffer);
+"Clear logs" is now "Clear view". CSP gains `connect-src 'self'
+ipc: http://ipc.localhost` so `invoke()` works under the strict
+`default-src` policy.
 
 ## v0.3.3 — status window shows the real version (2026-12-06)
 
