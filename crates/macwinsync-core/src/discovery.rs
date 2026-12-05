@@ -137,6 +137,10 @@ impl Discovery {
         fingerprint: &str,
         port: u16,
     ) -> Result<(Self, std::sync::mpsc::Receiver<DiscoveryEvent>)> {
+        // v0.3.2: a DNS-SD instance name is a single label — sanitize
+        // defensively here too, so a legacy stored name with a dot
+        // (`MacBook-Air.local`) can never reach ServiceInfo::new.
+        let name = crate::device::sanitize_device_name(name);
         let daemon = ServiceDaemon::new().map_err(|e| err(format!("mDNS failed: {e}")))?;
         let host = format!("{id}.local.");
         let props = txt_properties(id, fingerprint);
@@ -146,9 +150,9 @@ impl Discovery {
             .collect();
         let primary = primary_local_ip();
         let info = match primary {
-            Some(ip) => ServiceInfo::new(SERVICE_TYPE, name, &host, ip, port, &props_ref[..])
+            Some(ip) => ServiceInfo::new(SERVICE_TYPE, &name, &host, ip, port, &props_ref[..])
                 .map_err(|e| err(format!("mDNS service info failed: {e}")))?,
-            None => ServiceInfo::new(SERVICE_TYPE, name, &host, "", port, &props_ref[..])
+            None => ServiceInfo::new(SERVICE_TYPE, &name, &host, "", port, &props_ref[..])
                 .map_err(|e| err(format!("mDNS service info failed: {e}")))?
                 .enable_addr_auto(),
         };
@@ -211,7 +215,7 @@ impl Discovery {
         Ok((
             Self {
                 daemon,
-                service_name: name.to_string(),
+                service_name: name,
             },
             rx,
         ))
