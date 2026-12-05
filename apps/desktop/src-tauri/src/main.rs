@@ -979,31 +979,47 @@ fn show_already_running_dialog() {
     }
 }
 
+/// Bind a port with retries: 53318/53319 sit inside macOS's ephemeral
+/// range (49152-65535), so an unrelated outbound connection can hold
+/// one briefly and a single failed bind does not prove another
+/// instance is running. Retry 10x at 300 ms (~3 s window), then show
+/// the already-running dialog and exit. The retry is logged to stderr
+/// and to the file log (same `[{ts_ms}] [warn]` format as push_log).
+fn bind_with_retry(port: u16, logger: &FileLogger) -> TcpListener {
+    for attempt in 0..10 {
+        match TcpListener::bind(("0.0.0.0", port)) {
+            Ok(l) => return l,
+            Err(e) if attempt < 9 => {
+                let line = format!(
+                    "[{}] [warn] bind {port} failed ({e}), retrying",
+                    macwinsync_core::now_ms()
+                );
+                eprintln!("{line}");
+                logger.write_line(&line);
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(_) => {
+                show_already_running_dialog();
+                std::process::exit(1);
+            }
+        }
+    }
+    unreachable!()
+}
+
 fn main() {
-    // Single-instance guard (C7): bind both ports up front. If
-    // either is taken, another copy is already running — show a
-    // dialog and exit instead of starting a second tray app whose
-    // listeners silently fail to bind.
-    let sync_listener = match TcpListener::bind(("0.0.0.0", SYNC_PORT)) {
-        Ok(l) => l,
-        Err(_) => {
-            show_already_running_dialog();
-            std::process::exit(1);
-        }
-    };
-    let pairing_listener = match TcpListener::bind(("0.0.0.0", PAIRING_PORT)) {
-        Ok(l) => l,
-        Err(_) => {
-            show_already_running_dialog();
-            std::process::exit(1);
-        }
-    };
-    // File logger (C8): initialise before AppState so the "started"
-    // line lands in the file.
+    // File logger (C8): initialise before the single-instance guard
+    // so a bind retry is recorded in the file log too.
     let file_logger = FileLogger::new();
     if !file_logger.is_enabled() {
         eprintln!("MacWinSync: file logging disabled (could not open log file)");
     }
+    // Single-instance guard (C7): bind both ports up front. If
+    // either stays taken after retries, another copy is already
+    // running — show a dialog and exit instead of starting a second
+    // tray app whose listeners silently fail to bind.
+    let sync_listener = bind_with_retry(SYNC_PORT, &file_logger);
+    let pairing_listener = bind_with_retry(PAIRING_PORT, &file_logger);
     let name = default_device_name();
     let store = Store::new(macwinsync_core::device::data_dir());
     let identity = store
