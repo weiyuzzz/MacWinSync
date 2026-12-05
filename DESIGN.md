@@ -418,13 +418,18 @@ discarded with `let _ =`.
 
 ### Single-instance guard
 
-`main()` binds ports 53318/53319 **before** starting Tauri. If
-either is already held, the new instance shows an OS dialog
-("MacWinSync is already running…") and exits with code 1 — no
-second window with no listeners. The bound listeners are passed
-to the sync/pairing servers, so the guard and the servers share
-the same sockets. Works on macOS and Windows (Linux falls back to
-the same dialog path).
+`main()` binds ports 53318/53319 **before** starting Tauri, with
+retries (v0.3.1): 53318/53319 sit inside macOS's ephemeral range
+(49152–65535), so an unrelated outbound connection can hold one
+briefly — a single failed bind does **not** prove another instance
+is running. `bind_with_retry` tries 10x at 300 ms (~3 s window),
+logging each retry to stderr and the file log, and only then shows
+the OS dialog (\"MacWinSync is already running…\") and exits with
+code 1. If either port stays held after retries, the new instance
+shows the dialog and exits — no second window with no listeners.
+The bound listeners are passed to the sync/pairing servers, so the
+guard and the servers share the same sockets. Works on macOS and
+Windows (Linux falls back to the same dialog path).
 
 ### Log to file
 
