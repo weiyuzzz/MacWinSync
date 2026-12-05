@@ -118,6 +118,14 @@
   .log-level.warn { color: #c2410c; }
   .log-level.error { color: #b91c1c; }
   .log-msg { word-break: break-word; }
+  .hist {
+    display: flex; justify-content: space-between; gap: 12px; align-items: flex-start;
+    padding: 10px 0; border-top: 1px solid var(--border); font-size: 14px;
+  }
+  .hist:first-of-type { border-top: none; }
+  .hist .preview { font-weight: 600; word-break: break-word; }
+  .hist .meta { color: var(--muted); font-size: 12px; margin-top: 3px; line-height: 1.5; }
+  .hist .st { flex-shrink: 0; }
 </style>
 </head>
 <body>
@@ -140,6 +148,11 @@
   <button id="browse_folder" class="secondary">Browse…</button>
   <p id="folder_result" class="muted"></p>
   <div class="row"><span class="k">Status</span><span class="v"><span class="pill" id="device">Loading&hellip;</span></span></div>
+  <div class="row"><span class="k">Start at login</span><span class="v" id="auto_start_state">&mdash;</span></div>
+  <p>
+    <button id="toggle_autostart" class="secondary">Enable auto-start</button>
+  </p>
+  <p id="autostart_result" class="muted"></p>
   <div class="row"><span class="k">Linked peers</span><span class="v" id="linked_peers">&mdash;</span></div>
   <div class="row"><span class="k">Files in folder</span><span class="v" id="file_count">&mdash;</span></div>
   <div class="row"><span class="k">Files synced</span><span class="v" id="files_synced">&mdash;</span></div>
@@ -183,6 +196,16 @@
   <label>Code <input id="code_in" placeholder="123456" maxlength="6"></label>
   <button id="pair" class="primary">Pair</button>
   <p id="result"></p>
+</div>
+
+<div class="card">
+  <h2>Clipboard history</h2>
+  <p>Recent clips on this device only — history is never synced and
+  never leaves this machine. Click Copy to put one back on the
+  clipboard; it syncs to the peer as a normal copy.</p>
+  <div id="history_list"><p class="muted">No history yet.</p></div>
+  <p id="history_result" class="muted"></p>
+  <p><button id="clear_history" class="secondary">Clear history</button></p>
 </div>
 
 <div class="card">
