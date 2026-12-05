@@ -4,5 +4,14 @@
 <dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MacWinSync needs access to your local network to discover and sync with your other devices on the same Wi-Fi.</string>
+    <!-- macOS 14+ refuses to browse mDNS services unless the app declares
+         them here. Without this the discovery daemon starts, binds 5353 and
+         blocks in kevent forever: no browser events, no announcements, and
+         the peer stays "offline" even though TCP to it works. The SDK does
+         not synthesize this key from the usage description. -->
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_macwinsync._tcp</string>
+    </array>
 </dict>
 </plist>
