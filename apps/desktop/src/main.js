@@ -25,7 +25,26 @@ function relTime(ms) {
   return Math.floor(diff / 86_400_000) + ' d ago';
 }
 
+let lastPaired = [];
+// Device id awaiting a second click ("Remove" → "Confirm?"). Deleting a
+// pairing is not undoable (the pinned certificate is gone), so the
+// button asks once more instead of firing on a stray click.
+let pendingRemove = null;
+
+async function removePeer(id) {
+  if (!invoke) return;
+  try {
+    await invoke('remove_peer', { id });
+    el('peer_result').textContent =
+      'Device removed. Its certificate is gone — pair it again to reconnect.';
+  } catch (e) {
+    el('peer_result').textContent = 'Could not remove device: ' + e;
+  }
+  await refresh();
+}
+
 function renderPaired(list) {
+  lastPaired = list;
   const box = el('paired_list');
   box.textContent = '';
   if (!list.length) {
@@ -73,6 +92,26 @@ function renderPaired(list) {
       pill.textContent = 'Offline';
     }
     right.appendChild(pill);
+    const remove = document.createElement('button');
+    remove.className = pendingRemove === d.id ? 'link armed' : 'link';
+    remove.textContent = pendingRemove === d.id ? 'Confirm delete' : 'Remove';
+    remove.title = 'Forget this device: removes the pairing and its certificate';
+    remove.addEventListener('click', () => {
+      if (pendingRemove === d.id) {
+        pendingRemove = null;
+        removePeer(d.id);
+        return;
+      }
+      pendingRemove = d.id;
+      setTimeout(() => {
+        if (pendingRemove === d.id) {
+          pendingRemove = null;
+          renderPaired(lastPaired);
+        }
+      }, 5000);
+      renderPaired(lastPaired);
+    });
+    right.appendChild(remove);
     row.appendChild(left);
     row.appendChild(right);
     box.appendChild(row);
@@ -263,6 +302,22 @@ el('clear_logs').onclick = async () => {
   try { await invoke('clear_logs'); } catch (e) { /* best-effort */ }
   refreshLogs();
 };
+// The in-app list is only the newest 200 entries; the file on disk is the
+// full history, so show its path and offer to reveal it.
+async function showLogPath() {
+  if (!invoke) return;
+  try {
+    const p = await invoke('get_log_path');
+    if (p) el('log_path').textContent = 'File: ' + p;
+  } catch (e) { /* best-effort */ }
+}
+el('open_log').onclick = async () => {
+  if (!invoke) return;
+  const out = el('log_path');
+  try { await invoke('open_log_file'); }
+  catch (e) { out.textContent = 'Could not open log file: ' + e; }
+};
+showLogPath();
 refreshLogs();
 // Same self-scheduling poll as refresh() (v0.2.1): never overlap.
 function scheduleLogs() { setTimeout(async () => { await refreshLogs(); scheduleLogs(); }, 2000); }
