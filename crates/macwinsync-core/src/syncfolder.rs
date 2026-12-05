@@ -92,6 +92,10 @@ fn migrate_legacy_default(store: &Store) {
 }
 
 /// Rename `from` to `to`, refusing to merge into an existing path.
+///
+/// Only the macOS migration calls this; the tests exercise it on every
+/// platform, hence the cfg-gated allow.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn move_folder(from: &Path, to: &Path) -> std::io::Result<()> {
     if to.exists() {
         return Err(std::io::Error::new(
