@@ -204,7 +204,7 @@ impl Store {
             if let Ok(identity) = self.identity_from_pems(name, &cert_pem, &key_pem) {
                 return Ok(identity);
             }
-            eprintln!("MacWinSync: stored identity is corrupt/mismatched; regenerating");
+            crate::diag("MacWinSync: stored identity is corrupt/mismatched; regenerating");
         }
         let identity = crate::device::DeviceIdentity::generate(name)?;
         self.atomic_write_mode("identity.pem", identity.cert_pem.as_bytes(), None)?;
@@ -307,18 +307,19 @@ impl Store {
             match self.load_peer_cert(&peer.id) {
                 Some(pem) => match crate::device::fingerprint_of_pem(&pem) {
                     Ok(fp) if fp == peer.fingerprint => pems.push(pem),
-                    Ok(_) => eprintln!(
+                    Ok(_) => crate::diag(format!(
                         "MacWinSync: peer {} cert does not match pinned fingerprint; skipping",
                         peer.id
-                    ),
-                    Err(_) => {
-                        eprintln!("MacWinSync: peer {} cert is unparseable; skipping", peer.id)
-                    }
+                    )),
+                    Err(_) => crate::diag(format!(
+                        "MacWinSync: peer {} cert is unparseable; skipping",
+                        peer.id
+                    )),
                 },
-                None => eprintln!(
+                None => crate::diag(format!(
                     "MacWinSync: paired peer {} has no stored certificate; skipping",
                     peer.id
-                ),
+                )),
             }
         }
         Ok(pems)
