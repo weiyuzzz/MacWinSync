@@ -167,15 +167,12 @@ pub fn legacy_sync_folder() -> PathBuf {
 /// not have their files move under them.
 pub fn default_sync_folder() -> PathBuf {
     #[cfg(target_os = "macos")]
-    {
-        return dirs::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("MacWinSync");
-    }
+    let folder = dirs::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("MacWinSync");
     #[cfg(not(target_os = "macos"))]
-    {
-        legacy_sync_folder()
-    }
+    let folder = legacy_sync_folder();
+    folder
 }
 
 /// Parse a PEM private key into rustls' PrivateKeyDer.
