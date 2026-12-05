@@ -29,27 +29,101 @@ pub enum DiscoveryEvent {
     Removed(String),
 }
 
-/// Prefer usable addresses: IPv4 first, then global IPv6, link-local
+/// Prefer usable addresses: RFC1918 LAN IPv4 first, then Tailscale
+/// CGNAT (100.64/10), then other IPv4, then global IPv6, link-local
 /// last, loopback last (NEW-8: a loopback address is never a peer).
+///
+/// The dialer tries addresses in this order with a short per-address
+/// timeout, so the LAN path is always tried before the Tailscale
+/// path, and a dead-end address costs one timeout, not the
+/// connection.
 pub fn sort_addresses(addrs: &mut [std::net::IpAddr]) {
     addrs.sort_by_key(|a| match a {
         std::net::IpAddr::V4(v4) => {
             if v4.is_loopback() {
-                3
+                5
+            } else if v4.is_private() {
+                0 // RFC1918 LAN (10/8, 172.16/12, 192.168/16)
+            } else if is_cgnat_100_64_10(v4) {
+                1 // Tailscale / Headscale (100.64.0.0/10)
             } else {
-                0
+                2 // other IPv4 (e.g. a public address)
             }
         }
         std::net::IpAddr::V6(v6) => {
             if v6.is_loopback() {
-                3
+                5
             } else if v6.segments()[0] & 0xffc0 == 0xfe80 {
-                2 // link-local (fe80::/10) — unusable without a scope id
+                4 // link-local (fe80::/10) — unusable without a scope id
             } else {
-                1
+                3
             }
         }
     });
+}
+
+/// True for 100.64.0.0/10 (CGNAT), the range Tailscale and Headscale
+/// assign to tailnet nodes. No std helper exists for this range.
+pub fn is_cgnat_100_64_10(v4: &std::net::Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000
+}
+
+/// Pick the Tailscale address out of an interface list, pure for
+/// testing. Only an interface whose name looks like Tailscale
+/// (`tailscale0`, `Tailscale`, macOS `utun*` — Tailscale's tunnel
+/// interface) qualifies. A 100.64/10 address on an unnamed interface
+/// is an ISP CGNAT WAN address, not a tailnet address — advertising
+/// it would be a dead end that costs a 3 s dial timeout whenever
+/// LAN is down, so it is deliberately NOT picked (review S3).
+pub fn pick_tailscale_ip(interfaces: &[(String, std::net::IpAddr)]) -> Option<std::net::IpAddr> {
+    interfaces
+        .iter()
+        .find(|(name, ip)| {
+            let n = name.to_lowercase();
+            (n.contains("tailscale") || n.starts_with("utun"))
+                && match ip {
+                    std::net::IpAddr::V4(v4) => is_cgnat_100_64_10(v4),
+                    _ => false,
+                }
+        })
+        .map(|(_, ip)| *ip)
+}
+
+/// This machine's Tailscale address (100.64/10), if a Tailscale
+/// interface exists. Best-effort: None when Tailscale is not running
+/// or has no address (LAN-only is the common case).
+pub fn tailscale_ip() -> Option<std::net::IpAddr> {
+    let interfaces: Vec<(String, std::net::IpAddr)> = if_addrs::get_if_addrs()
+        .map(|ifaces| {
+            ifaces
+                .into_iter()
+                .filter(|iface| !iface.addr.ip().is_loopback())
+                .map(|iface| (iface.name, iface.addr.ip()))
+                .collect()
+        })
+        .unwrap_or_default();
+    pick_tailscale_ip(&interfaces)
+}
+
+/// Addresses to advertise in mDNS (v0.4): the LAN address from the
+/// default route first, then the Tailscale address when one exists.
+/// The dialer tries them in this order, so a peer on the same Wi-Fi
+/// connects over LAN and a peer on another network (or behind a VPN
+/// that blocks LAN multicast) falls back to the tailnet address.
+/// Empty when neither is known — the caller falls back to addr-auto
+/// instead of advertising nothing.
+pub fn advertise_addresses() -> Vec<std::net::IpAddr> {
+    let mut addrs = Vec::new();
+    if let Some(primary) = primary_local_ip() {
+        addrs.push(primary);
+    }
+    if let Some(ts) = tailscale_ip() {
+        if !addrs.contains(&ts) {
+            addrs.push(ts);
+        }
+    }
+    addrs
 }
 
 /// This machine's own LAN addresses (loopback excluded), IPv4 first.
@@ -120,16 +194,18 @@ impl Discovery {
     /// Register this device on `port` and start browsing. `on_peer` is
     /// called on the browsing thread for each resolved peer.
     ///
-    /// Address advertisement (v0.2.1): the service is registered with
-    /// ONE explicit address — the default-route interface from
-    /// `primary_local_ip()` (e.g. 192.168.31.39) — not
+    /// Address advertisement (v0.2.1, extended in v0.4): the service
+    /// is registered with explicit addresses — the default-route
+    /// interface from `primary_local_ip()` (e.g. 192.168.31.39) plus
+    /// the Tailscale address when one exists (100.64/10) — not
     /// `enable_addr_auto()`. Addr-auto advertised every interface,
     /// so peers were offered Tailscale (100.64/10) and VM host-only
     /// (192.168.56.1) addresses first and dialled dead ends. When no
-    /// default route exists (offline LAN with no gateway) the primary
-    /// lookup returns None and we fall back to addr-auto, so the
-    /// service is still discoverable instead of advertising nothing.
-    /// Trade-off: the advertised address is picked once at startup —
+    /// usable address is known (offline LAN with no gateway, no
+    /// Tailscale) the lookup returns an empty list and we fall back
+    /// to addr-auto, so the service is still discoverable instead of
+    /// advertising nothing.
+    /// Trade-off: the advertised addresses are picked once at startup —
     /// switching Wi-Fi networks needs an app restart to re-advertise.
     pub fn start(
         id: &str,
@@ -148,13 +224,25 @@ impl Discovery {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        let primary = primary_local_ip();
-        let info = match primary {
-            Some(ip) => ServiceInfo::new(SERVICE_TYPE, &name, &host, ip, port, &props_ref[..])
-                .map_err(|e| err(format!("mDNS service info failed: {e}")))?,
-            None => ServiceInfo::new(SERVICE_TYPE, &name, &host, "", port, &props_ref[..])
+        let primary = advertise_addresses();
+        let info = if !primary.is_empty() {
+            // mdns-sd accepts a slice of addresses (AsIpAddrs for
+            // &[IpAddr]): LAN first, Tailscale second. The peer's
+            // dialer tries them in the order discovery delivers them
+            // (sorted LAN-first by sort_addresses on receipt).
+            ServiceInfo::new(
+                SERVICE_TYPE,
+                &name,
+                &host,
+                &primary[..],
+                port,
+                &props_ref[..],
+            )
+            .map_err(|e| err(format!("mDNS service info failed: {e}")))?
+        } else {
+            ServiceInfo::new(SERVICE_TYPE, &name, &host, "", port, &props_ref[..])
                 .map_err(|e| err(format!("mDNS service info failed: {e}")))?
-                .enable_addr_auto(),
+                .enable_addr_auto()
         };
         daemon
             .register(info)
@@ -265,6 +353,71 @@ mod tests {
     }
 
     #[test]
+    fn sort_addresses_puts_tailscale_after_lan_before_global_v6() {
+        // v0.4: the dialer tries LAN first, then the tailnet address.
+        let mut addrs = vec![
+            "2001:db8::1".parse().unwrap(),
+            "100.64.1.2".parse().unwrap(),
+            "192.168.1.5".parse().unwrap(),
+            "8.8.8.8".parse().unwrap(),
+        ];
+        sort_addresses(&mut addrs);
+        assert_eq!(addrs[0].to_string(), "192.168.1.5");
+        assert_eq!(addrs[1].to_string(), "100.64.1.2");
+        assert_eq!(addrs[2].to_string(), "8.8.8.8");
+        assert_eq!(addrs[3].to_string(), "2001:db8::1");
+    }
+
+    #[test]
+    fn cgnat_range_detection() {
+        assert!(is_cgnat_100_64_10(&"100.64.0.1".parse().unwrap()));
+        assert!(is_cgnat_100_64_10(&"100.127.255.255".parse().unwrap()));
+        assert!(!is_cgnat_100_64_10(&"100.63.255.255".parse().unwrap()));
+        assert!(!is_cgnat_100_64_10(&"100.128.0.1".parse().unwrap()));
+        assert!(!is_cgnat_100_64_10(&"192.168.1.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn pick_tailscale_ip_prefers_named_interface() {
+        let ifaces = vec![
+            ("eth0".to_string(), "100.64.1.2".parse().unwrap()),
+            ("utun4".to_string(), "100.64.1.3".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_tailscale_ip(&ifaces).map(|ip| ip.to_string()),
+            Some("100.64.1.3".to_string())
+        );
+        // No named interface: an unnamed CGNAT address is an ISP
+        // CGNAT WAN address, not a tailnet address — do not pick it
+        // (review S3: advertising it would be a dead-end dial).
+        let ifaces = vec![("eth0".to_string(), "100.64.1.2".parse().unwrap())];
+        assert_eq!(pick_tailscale_ip(&ifaces), None);
+        // No CGNAT address at all.
+        let ifaces = vec![("eth0".to_string(), "192.168.1.5".parse().unwrap())];
+        assert_eq!(pick_tailscale_ip(&ifaces), None);
+        // A named Tailscale interface with a non-CGNAT address is not
+        // a tailnet address either.
+        let ifaces = vec![("tailscale0".to_string(), "192.168.1.5".parse().unwrap())];
+        assert_eq!(pick_tailscale_ip(&ifaces), None);
+    }
+
+    #[test]
+    fn advertise_addresses_is_lan_first_tailscale_second() {
+        // On this VM there is no Tailscale interface, so the list is
+        // at most the primary LAN address — the ordering property is
+        // what this locks: primary first, no duplicates.
+        let addrs = advertise_addresses();
+        assert!(addrs.len() <= 2);
+        if let Some(primary) = primary_local_ip() {
+            assert_eq!(addrs[0], primary);
+        }
+        assert_eq!(
+            addrs.len(),
+            addrs.iter().collect::<std::collections::HashSet<_>>().len()
+        );
+    }
+
+    #[test]
     fn txt_round_trip() {
         let fp = "abcdef0123456789abcdef0123456789";
         let props = txt_properties("device-1", fp);
@@ -307,5 +460,31 @@ mod tests {
         .unwrap();
         assert!(!info.is_addr_auto());
         assert_eq!(info.get_addresses().len(), 1);
+    }
+
+    #[test]
+    fn service_info_accepts_lan_plus_tailscale_slice() {
+        // v0.4: registration passes a slice of addresses (LAN +
+        // Tailscale) — both must be advertised, no addr-auto.
+        let props = txt_properties("device-1", "abcdef0123456789abcdef0123456789");
+        let props_ref: Vec<(&str, &str)> = props
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let addrs: Vec<std::net::IpAddr> = vec![
+            "192.168.1.2".parse().unwrap(),
+            "100.64.1.2".parse().unwrap(),
+        ];
+        let info = ServiceInfo::new(
+            SERVICE_TYPE,
+            "TestMac",
+            "device-1.local.",
+            &addrs[..],
+            53318,
+            &props_ref[..],
+        )
+        .unwrap();
+        assert!(!info.is_addr_auto());
+        assert_eq!(info.get_addresses().len(), 2);
     }
 }
