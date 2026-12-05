@@ -7,12 +7,12 @@ own Wi-Fi. No server, no cloud, no account.
   6-digit code, encrypted clipboard **text** sync (copy on one machine,
   paste on the other — no manual send), tray app, background, lightweight.
   The sync folder `~/Documents/MacWinSync` is created on first run.
-- **v0.2 (this release):** everything in v0.1, plus **bidirectional
+- **v0.2:** everything in v0.1, plus **bidirectional
   folder sync** for the sync folder (put a file in on one machine,
   it appears on the other; edits and deletes propagate too, even
   when the other machine was offline — deletes are tombstoned).
   Clipboard images and auto-start are still planned, not built.
-- **v0.3.0 (in main, not yet released):** works with older versions
+- **v0.3.0 (latest release):** works with older versions
   instead of breaking the connection — clipboard-only with v0.1,
   full file sync with v0.2; heartbeat + an honest "connected"
   status (activity within the last 10 s, not a flickering socket
@@ -25,15 +25,14 @@ Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.2)
+## Download (v0.3.0)
 
-Latest installers are built by CI — open run
-[#67](https://github.com/weiyuzzz/MacWinSync/actions/runs/47111927631)
-and download from **Artifacts** (GitHub login required; artifacts are
-kept for 30 days):
+Latest release:
+[v0.3.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.0)
+— download the zips and unzip them (no GitHub login needed):
 
-- **macOS:** `macwinsync-macos` (~11 MB, universal `.dmg`, arm64 + x86_64)
-- **Windows:** `macwinsync-windows` (~3.6 MB, NSIS `.exe` installer)
+- **macOS:** `macwinsync-macos.zip` (~11 MB, universal `.dmg`, arm64 + x86_64)
+- **Windows:** `macwinsync-windows.zip` (~3.6 MB, NSIS `.exe` installer)
 
 macOS first launch: the app is unsigned, so Gatekeeper blocks the first
 open — right-click the app → **Open** → **Open**, once; afterwards it
