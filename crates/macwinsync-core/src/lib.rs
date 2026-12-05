@@ -15,6 +15,17 @@ pub mod transport;
 
 use std::fmt;
 
+/// Write a diagnostic line to stderr without ever panicking.
+///
+/// `eprintln!` panics when the write fails, and a Windows GUI-subsystem
+/// process started from Explorer has no valid std handles — a single
+/// warning would then abort the app. Core code uses this instead; the
+/// line is still visible when the binary is launched from a terminal.
+pub fn diag(msg: impl fmt::Display) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
 /// Error type for the core. Plain strings keep the crate dependency-light;
 /// callers map to user-facing messages.
 #[derive(Debug, Clone, PartialEq, Eq)]
