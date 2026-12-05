@@ -1347,7 +1347,11 @@ fn autostart_menu_label(enabled: bool) -> &'static str {
 /// Set auto-start and keep the tray label + settings in sync.
 /// The OS write runs first: if it fails, settings are untouched, so
 /// the UI never claims auto-start is on when the entry is missing.
-fn apply_auto_start(app: &AppHandle, state: &Arc<AppState>, enabled: bool) -> Result<bool, String> {
+fn apply_auto_start(
+    _app: &AppHandle,
+    state: &Arc<AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
     autostart_os_set(enabled)?;
     let mut settings = state.store.load_settings().unwrap_or_default();
     settings.auto_start = enabled;
