@@ -12,7 +12,7 @@ own Wi-Fi. No server, no cloud, no account.
   it appears on the other; edits and deletes propagate too, even
   when the other machine was offline — deletes are tombstoned).
   Clipboard images and auto-start are still planned, not built.
-- **v0.3.0 (latest release):** works with older versions
+- **v0.3.0:** works with older versions
   instead of breaking the connection — clipboard-only with v0.1,
   full file sync with v0.2; heartbeat + an honest "connected"
   status (activity within the last 10 s, not a flickering socket
@@ -20,15 +20,24 @@ own Wi-Fi. No server, no cloud, no account.
   running a useless window; logs are written to a file (see below);
   macOS asks for local-network permission on first launch. Details
   in [DESIGN.md](DESIGN.md).
+- **v0.3.1:** the single-instance guard no longer mistakes a
+  briefly-held port for a second copy (ports 53318/53319 sit inside
+  macOS's ephemeral range) — bind retries 10x at 300 ms before
+  showing the already-running dialog.
+- **v0.3.2 (latest release):** macOS now actually broadcasts its
+  mDNS service — the device name is sanitized to a single DNS label
+  (`MacBook-Air.local` → `MacBook-Air`), so Windows can discover
+  and pair with the Mac; pairing success and probe failures are
+  logged, and the TLS error no longer spams the log before pairing.
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.3.0)
+## Download (v0.3.2)
 
 Latest release:
-[v0.3.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.0)
+[v0.3.2](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.3.2)
 — download the zips and unzip them (no GitHub login needed):
 
 - **macOS:** `macwinsync-macos.zip` (~11 MB, universal `.dmg`, arm64 + x86_64)
