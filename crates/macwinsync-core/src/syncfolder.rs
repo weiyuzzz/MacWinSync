@@ -62,6 +62,7 @@ mod tests {
         store
             .save_settings(&SyncSettings {
                 sync_folder: Some(custom.clone()),
+                ..SyncSettings::default()
             })
             .unwrap();
         assert_eq!(resolve_sync_folder(&store), custom);
