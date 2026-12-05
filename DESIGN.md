@@ -474,6 +474,19 @@ clippy is the gate for desktop code.
 
 ## v0.3.2 — mDNS instance name + pairing/probe observability (2026-12-05)
 
+## v0.3.3 — status window shows the real version (2026-12-06)
+
+The status window header hardcoded `v0.2` in `index.html` and was
+never bumped, so every build since v0.2 displayed v0.2 even though
+the binary was 0.3.x (Info.plist / bundle version was correct all
+along). Now `get_status` returns a `version` field taken from
+`app.config().version` (tauri.conf.json, the single source of truth
+for releases — not the Cargo workspace version, which is 0.1.0),
+and `main.js` sets the header from it on each poll. The header's
+static text is version-free until the first poll lands.
+
+## v0.3.2 — mDNS instance name + pairing/probe observability (2026-12-05)
+
 ### mDNS instance name must be a single label
 
 macOS hostnames carry a trailing `.local` (`MacBook-Air.local`).
