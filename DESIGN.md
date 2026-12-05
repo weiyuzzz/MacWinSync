@@ -465,8 +465,54 @@ change and no browser upload was needed.
 
 ### Tests
 
-`cargo test -p macwinsync-core`: **48 unit + 3 integration** pass
+`cargo test -p macwinsync-core`: **53 unit + 3 integration** pass
 (caps gating, Unknown fallback, version acceptance, heartbeat /
-recency, `recv_envelope` skip-boundary both sides). Desktop crate
+recency, `recv_envelope` skip-boundary both sides, v0.3.2
+name-sanitization + migration). Desktop crate
 is not typechecked on the Linux VM (no GTK/WebKit headers) — CI
 clippy is the gate for desktop code.
+
+## v0.3.2 — mDNS instance name + pairing/probe observability (2026-12-05)
+
+### mDNS instance name must be a single label
+
+macOS hostnames carry a trailing `.local` (`MacBook-Air.local`).
+`default_device_name()` used to return it raw, and
+`Discovery::start` passed it unchanged to `ServiceInfo::new`, so
+the registered service name was
+`MacBook-Air.local._macwinsync._tcp.local.` — five labels, never
+resolvable — and the Mac never appeared in mDNS browsing at all
+(`dns-sd -B _macwinsync._tcp` showed only the Windows peer).
+Discovery dead also meant `probe_peer` (whose address table is
+filled only by discovery) always returned false: peer permanently
+offline, sync never started. Windows names (`DESKTOP-RNBV6M6`)
+have no dot, so they worked.
+
+Fix, three layers, all via `device::sanitize_device_name`
+(first label of the name, fallback `MacWinSync`):
+
+- `default_device_name()` sanitizes at the source.
+- `Discovery::start` sanitizes defensively before
+  `ServiceInfo::new` (protects a legacy stored name).
+- Migration: `Store::identity_from_pems` normalizes a stored
+  `device.json` name containing a dot and writes it back.
+  Pairing is keyed by device id + cert fingerprint, so a
+  display-name change cannot break pairing; the write is
+  best-effort and never fails startup.
+
+### Observability (P1)
+
+- Successful pairing logs `paired with {name} ({id})` (info).
+- `probe_peer` logs the reason for each failure branch (debug
+  level — the probe loop runs every 30 s and `probe_all` already
+  logs the reachable/offline transition once).
+- `connect_to_peer` failures go to `push_log("warn")` instead of
+  `eprintln!` (invisible for a GUI-launched app); it now takes
+  `&Arc<AppState>`.
+- `spawn_discovery` warns when `identity.fingerprint()` fails
+  (was a silent return); each discovered peer is logged with id +
+  addresses (debug).
+- `spawn_tls_server` stays quiet while no peers are paired yet:
+  the verifier cannot be built with an empty root store, and that
+  is the expected pre-pairing state — the 5 s `TLS config failed`
+  spam is gone. A config failure WITH peers is still logged.
