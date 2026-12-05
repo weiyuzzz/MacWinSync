@@ -33,9 +33,29 @@ impl Clipboard for SystemClipboard {
     }
 
     fn set_text(&mut self, text: &str) -> Result<()> {
-        self.inner
-            .set_text(text)
-            .map_err(|e| crate::err(format!("clipboard write failed: {e}")))
+        // The Windows clipboard is a single process-wide lock:
+        // `OpenClipboard` fails ("Could not place the specified text to
+        // the clipboard") whenever any other process — including our own
+        // 300 ms poll in the watcher thread — holds it open. Once open
+        // succeeds, arboard empties the clipboard before writing, so a
+        // failure at that stage both loses the synced text and wipes
+        // what the user had copied. Retry a few times before giving up.
+        let mut last: Option<String> = None;
+        for attempt in 0..4 {
+            match self.inner.set_text(text) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last = Some(e.to_string());
+                    if attempt < 3 {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                    }
+                }
+            }
+        }
+        Err(crate::err(format!(
+            "clipboard write failed: {}",
+            last.unwrap_or_else(|| "unknown".to_string())
+        )))
     }
 }
 
