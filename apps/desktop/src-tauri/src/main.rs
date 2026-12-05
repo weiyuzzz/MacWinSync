@@ -14,7 +14,7 @@
 // console cannot abort the app.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
-use macwinsync_core::clipboard::{Clipboard, SystemClipboard};
+use macwinsync_core::clipboard::{decode_png, encode_png, Clipboard, SystemClipboard};
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
 use macwinsync_core::discovery::{Discovery, DiscoveryEvent};
@@ -22,12 +22,15 @@ use macwinsync_core::filesync::{
     scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine, LocalChange, MetaDecision,
     RemoteAction,
 };
+use macwinsync_core::history::{
+    record as record_history_entry, HistoryEntry, HistoryKind, HistorySource,
+};
 use macwinsync_core::protocol::{
-    is_recently_active, Envelope, FileEntry, MessageType, PeerFileCaps, CAP_FILE_SYNC,
-    HEARTBEAT_INTERVAL_MS,
+    is_recently_active, Envelope, FileEntry, MessageType, PeerFileCaps, PeerImageCaps,
+    CAP_CLIPBOARD_IMAGE, CAP_FILE_SYNC, HEARTBEAT_INTERVAL_MS, MAX_CLIPBOARD_IMAGE_BYTES,
 };
 use macwinsync_core::store::Store;
-use macwinsync_core::sync::SyncEngine;
+use macwinsync_core::sync::{hash_bytes, hash_text, AppliedClipboard, SyncEngine};
 use macwinsync_core::syncfolder::ensure_sync_folder_for;
 use macwinsync_core::transport::{
     accept_tls, build_client_config, build_server_config, build_tofu_server_config,
@@ -157,6 +160,9 @@ struct Status {
     paused: bool,
     paired: Vec<PairedDeviceInfo>,
     sync_folder: String,
+    /// Whether this machine starts at login (v0.4). The OS mechanism
+    /// is the source of truth; settings.json mirrors it.
+    auto_start: bool,
     /// Seconds left on the current pairing window, 0 when closed.
     pairing_seconds_left: u64,
     /// This machine's LAN addresses, IPv4 first.
@@ -405,6 +411,20 @@ struct AppState {
     /// File-sync capability per peer id, learned from Hello caps and
     /// file envelopes (A1). File traffic is gated on this.
     peer_file_caps: Mutex<HashMap<String, PeerFileCaps>>,
+    /// Clipboard-image capability per peer id (v0.4), same pattern as
+    /// file caps. Image traffic is gated on this.
+    peer_image_caps: Mutex<HashMap<String, PeerImageCaps>>,
+    /// Peers already warned about a dropped clipboard image (v0.4).
+    /// Lives in AppState, not the sender worker, so it clears with
+    /// the caps on disconnect and on a fresh Hello — a peer that
+    /// upgrades then downgrades must warn again instead of dropping
+    /// images silently (review S7).
+    image_drop_warned: Mutex<std::collections::HashSet<String>>,
+    /// Clipboard history, newest first (v0.4). Local only, capped,
+    /// persisted to history.json on every record.
+    history: Mutex<VecDeque<HistoryEntry>>,
+    /// The tray "Start at login" item, so its label can flip (v0.4).
+    autostart_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// ms of the last envelope sent to or received from each peer
     /// (B4/B5). Drives the recency-based `connected` flag.
     peer_last_activity: Mutex<HashMap<String, u64>>,
@@ -542,7 +562,15 @@ impl AppState {
             // (Do NOT clear in register_conn: it runs after
             // note_peer_hello in handle_sync_connection and would
             // wipe just-learned caps.)
+            // Same for image capability (v0.4): a v0.3.4 peer
+            // re-connecting must not be sent ClipboardImage envelopes
+            // it parses as Unknown and drops.
             self.peer_file_caps.lock().unwrap().remove(peer_id);
+            self.peer_image_caps.lock().unwrap().remove(peer_id);
+            // And the warn-once flag with it, so the next
+            // connection warns again if the peer still cannot
+            // receive images (review S7).
+            self.image_drop_warned.lock().unwrap().remove(peer_id);
         }
     }
 
@@ -556,8 +584,18 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Record a peer's file-sync capability from its Hello. No
-    /// manifest is sent here — the caller sends it once the
+    /// Whether this peer advertised clipboard-image capability (v0.4).
+    fn peer_image_capable(&self, peer_id: &str) -> bool {
+        self.peer_image_caps
+            .lock()
+            .unwrap()
+            .get(peer_id)
+            .map(|c| c.capable())
+            .unwrap_or(false)
+    }
+
+    /// Record a peer's file-sync and image capability from its Hello.
+    /// No manifest is sent here — the caller sends it once the
     /// connection is registered.
     fn note_peer_hello(&self, peer_id: &str, caps: u32) {
         self.peer_file_caps
@@ -566,6 +604,29 @@ impl AppState {
             .entry(peer_id.to_string())
             .or_default()
             .on_hello(caps);
+        self.peer_image_caps
+            .lock()
+            .unwrap()
+            .entry(peer_id.to_string())
+            .or_default()
+            .on_hello(caps);
+        // A fresh Hello means a fresh connection: the warn-once flag
+        // resets so a peer that still cannot receive images warns
+        // again (review S7).
+        self.image_drop_warned.lock().unwrap().remove(peer_id);
+    }
+
+    /// Record one clipboard history entry (v0.4): newest first, caps
+    /// enforced by `history::record`, persisted to history.json.
+    /// A failed save is logged, not fatal — history is a convenience.
+    fn record_history(&self, entry: HistoryEntry) {
+        let mut history = self.history.lock().unwrap();
+        record_history_entry(&mut history, entry);
+        let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+        drop(history);
+        if let Err(e) = self.store.save_history(&snapshot) {
+            self.push_log("warn", format!("failed to save clipboard history: {e}"));
+        }
     }
 
     /// Send a file envelope to a peer, but only if the peer advertised
@@ -759,6 +820,14 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         .unwrap()
         .to_string_lossy()
         .into_owned();
+    // Auto-start (v0.4): the preference in settings.json, synced from
+    // the OS mechanism on startup and by the toggle. Best-effort: a
+    // corrupt settings file reads as off.
+    let auto_start = state
+        .store
+        .load_settings()
+        .map(|s| s.auto_start)
+        .unwrap_or(false);
     Ok(Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -817,6 +886,7 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         file_count,
         connections: state.sync_connections.load(Ordering::SeqCst),
         sync_folder,
+        auto_start,
     })
 }
 
@@ -909,9 +979,428 @@ fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     state.peers.lock().unwrap().remove(&id);
     state.peer_live.lock().unwrap().remove(&id);
     state.peer_file_caps.lock().unwrap().remove(&id);
+    state.peer_image_caps.lock().unwrap().remove(&id);
     state.store.remove_paired(&id).map_err(|e| e.to_string())?;
     state.push_log("info", format!("removed paired device {}", short_id(&id)));
     Ok(())
+}
+
+/// What the status window shows for one history entry (v0.4). The
+/// image payload itself is deliberately NOT sent to the frontend —
+/// a 2 MiB PNG is ~2.8 MiB of base64, and the list only needs the
+/// preview, size and time. `apply_history` re-reads the full entry
+/// from the backend store by id.
+#[derive(Debug, Clone, Serialize)]
+struct HistoryEntryView {
+    id: String,
+    kind: String,
+    source: String,
+    preview: String,
+    size_kb: u64,
+    ts_ms: u64,
+}
+
+impl From<&HistoryEntry> for HistoryEntryView {
+    fn from(e: &HistoryEntry) -> Self {
+        Self {
+            id: e.id.clone(),
+            kind: match e.kind {
+                HistoryKind::Text => "text".to_string(),
+                HistoryKind::Image => "image".to_string(),
+            },
+            source: match e.source {
+                HistorySource::Local => "local".to_string(),
+                HistorySource::Remote => "remote".to_string(),
+            },
+            preview: e.preview(),
+            size_kb: e.size_bytes / 1024,
+            ts_ms: e.ts_ms,
+        }
+    }
+}
+
+/// The clipboard history, newest first (v0.4). Local only — history
+/// is never synced between machines. Async for the same reason as
+/// `get_status` (v0.2.1): never run a polled command on the main
+/// thread.
+#[tauri::command]
+async fn get_history(app: AppHandle) -> Result<Vec<HistoryEntryView>, String> {
+    let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
+    let history = state
+        .history
+        .lock()
+        .unwrap()
+        .iter()
+        .map(HistoryEntryView::from)
+        .collect();
+    Ok(history)
+}
+
+/// Clear the clipboard history (v0.4): in-memory list and the
+/// persisted history.json. The clipboard itself is untouched.
+#[tauri::command]
+fn clear_history(state: State<'_, Arc<AppState>>) {
+    state.history.lock().unwrap().clear();
+    let _ = state.store.save_history(&[]);
+    state.push_log("info", "clipboard history cleared".to_string());
+}
+
+/// Copy a history entry back to the clipboard (v0.4). The watcher
+/// sees the change and the engine replays it to the peer as a normal
+/// copy — `replay_*` bypasses the seen-set, which holds this
+/// content's hash precisely because it was copied before. The
+/// watcher does not record it as a new history entry: the hash is
+/// already known, so it is treated as an echo.
+#[tauri::command]
+fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), String> {
+    let state = state.inner().clone();
+    let entry = state
+        .history
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|e| e.id == id)
+        .cloned()
+        .ok_or_else(|| "history entry not found".to_string())?;
+    let mut clipboard = SystemClipboard::new().map_err(|e| e.to_string())?;
+    let now = macwinsync_core::now_ms();
+    match entry.kind {
+        HistoryKind::Text => {
+            let text = entry.text.clone().unwrap_or_default();
+            clipboard.set_text(&text).map_err(|e| e.to_string())?;
+            state.engine.lock().unwrap().replay_text(&text, now);
+        }
+        HistoryKind::Image => {
+            use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+            let b64 = entry.image_b64.clone().unwrap_or_default();
+            let png = B64.decode(&b64).map_err(|e| e.to_string())?;
+            let img = decode_png(&png).map_err(|e| e.to_string())?;
+            clipboard.set_image(img).map_err(|e| e.to_string())?;
+            state.engine.lock().unwrap().replay_image(&png, now);
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Auto-start (v0.4)
+// ---------------------------------------------------------------------------
+//
+// The OS mechanism is the source of truth; settings.json only mirrors
+// the user's preference. macOS: a LaunchAgent plist in
+// ~/Library/LaunchAgents (label = the bundle id, `com.macwinsync.app`).
+// Windows: the HKCU Run key, via reg.exe (no new dependency — shelling
+// out to OS tools is already the pattern here: powershell for the
+// already-running dialog, explorer for "Open log file"). Linux:
+// an XDG autostart .desktop file. The plist/Run value/.desktop Exec
+// line always holds `std::env::current_exe()` — the path of the
+// running binary — so a debug build and an installed build do not
+// fight over one entry, and a moved app is re-pointed on startup.
+//
+// The entry is only ever written, never loaded: the app is already
+// running when the user enables it, and loading a LaunchAgent for a
+// running app would launch a second copy (which the single-instance
+// guard would reject with a dialog).
+
+const AUTOSTART_LABEL: &str = "com.macwinsync.app";
+
+/// Path of the currently running binary, as the auto-start entry must
+/// record it. None when it cannot be determined (then auto-start is
+/// unavailable — better than recording a wrong path).
+fn autostart_current_exe() -> Option<String> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_entry_path() -> Option<PathBuf> {
+    std::env::var("HOME").ok().map(|home| {
+        PathBuf::from(home)
+            .join("Library/LaunchAgents")
+            .join(format!("{AUTOSTART_LABEL}.plist"))
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_entry_text() -> Option<String> {
+    std::fs::read_to_string(autostart_entry_path()?).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_os_enabled() -> bool {
+    match (autostart_entry_text(), autostart_current_exe()) {
+        (Some(text), Some(exe)) => text.contains(&xml_escape(&exe)),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_os_entry_exists() -> bool {
+    autostart_entry_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn autostart_os_set(enabled: bool) -> Result<(), String> {
+    let path = autostart_entry_path().ok_or("cannot find home directory")?;
+    if !enabled {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let exe = autostart_current_exe().ok_or("cannot determine app path")?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \
+         \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n<dict>\n  <key>Label</key>\n  \
+         <string>{AUTOSTART_LABEL}</string>\n  <key>ProgramArguments</key>\n  \
+         <array>\n    <string>{}</string>\n  </array>\n  \
+         <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n",
+        xml_escape(&exe)
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, plist).map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn autostart_os_enabled() -> bool {
+    let Some(exe) = autostart_current_exe() else {
+        return false;
+    };
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "MacWinSync",
+        ])
+        .output();
+    let Ok(o) = out else {
+        return false;
+    };
+    if !o.status.success() {
+        return false;
+    }
+    if !exe.is_ascii() {
+        // `reg query` renders the value in the console codepage, so
+        // a non-ASCII exe path is mangled by from_utf8_lossy and
+        // could never match — trust the entry's existence instead
+        // (review S6). The entry is one we wrote; a stale path with
+        // a non-ASCII exe is a corner the startup rewrite skips
+        // rather than rewriting on every launch.
+        return true;
+    }
+    String::from_utf8_lossy(&o.stdout).contains(&exe)
+}
+
+#[cfg(target_os = "windows")]
+fn autostart_os_entry_exists() -> bool {
+    let out = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "MacWinSync",
+        ])
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
+#[cfg(target_os = "windows")]
+fn autostart_os_set(enabled: bool) -> Result<(), String> {
+    if !enabled {
+        // Deleting a missing value fails; check existence first
+        // instead of parsing reg's stderr, whose wording is
+        // locale-sensitive (review S6 — on a non-English Windows
+        // the old "unable to find" check never matched).
+        if !autostart_os_entry_exists() {
+            return Ok(());
+        }
+        let out = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "MacWinSync",
+                "/f",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!(
+                "reg delete failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        return Ok(());
+    }
+    let exe = autostart_current_exe().ok_or("cannot determine app path")?;
+    // The Run value is the quoted exe path (standard for paths with
+    // spaces). The binary is GUI-subsystem, so no console window
+    // opens at login.
+    let value = format!("\"{exe}\"");
+    let out = std::process::Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "MacWinSync",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &value,
+            "/f",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(format!(
+            "reg add failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_entry_path() -> Option<PathBuf> {
+    std::env::var("HOME").ok().map(|home| {
+        PathBuf::from(home)
+            .join(".config/autostart")
+            .join("macwinsync.desktop")
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_os_enabled() -> bool {
+    let Some(exe) = autostart_current_exe() else {
+        return false;
+    };
+    match autostart_entry_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+        Some(text) => text.contains(&format!("Exec=\"{exe}\"")),
+        None => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_os_entry_exists() -> bool {
+    autostart_entry_path().map(|p| p.exists()).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn autostart_os_set(enabled: bool) -> Result<(), String> {
+    let path = autostart_entry_path().ok_or("cannot find home directory")?;
+    if !enabled {
+        if path.exists() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+        }
+        return Ok(());
+    }
+    let exe = autostart_current_exe().ok_or("cannot determine app path")?;
+    // The Exec line is quoted so paths with spaces still work
+    // (review S5); the .desktop file is UTF-8, so no codepage issue.
+    let desktop = format!(
+        "[Desktop Entry]\nType=Application\nName=MacWinSync\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n"
+    );
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, desktop).map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn autostart_os_enabled() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn autostart_os_entry_exists() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+fn autostart_os_set(_enabled: bool) -> Result<(), String> {
+    Err("auto-start is not supported on this platform".to_string())
+}
+
+/// Label for the tray menu item, so the state is visible without
+/// opening the status window.
+fn autostart_menu_label(enabled: bool) -> &'static str {
+    if enabled {
+        "✓ Start at login"
+    } else {
+        "Start at login"
+    }
+}
+
+/// Set auto-start and keep the tray label + settings in sync.
+/// The OS write runs first: if it fails, settings are untouched, so
+/// the UI never claims auto-start is on when the entry is missing.
+fn apply_auto_start(app: &AppHandle, state: &Arc<AppState>, enabled: bool) -> Result<bool, String> {
+    autostart_os_set(enabled)?;
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.auto_start = enabled;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    if let Some(item) = state.autostart_item.lock().unwrap().as_ref() {
+        let _ = item.set_text(autostart_menu_label(enabled));
+    }
+    state.push_log(
+        "info",
+        if enabled {
+            "auto-start enabled".to_string()
+        } else {
+            "auto-start disabled".to_string()
+        },
+    );
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn set_auto_start(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    apply_auto_start(&app, &state, enabled)
+}
+
+/// Reconcile the auto-start preference with the OS entry on startup
+/// (v0.4). The OS entry is the truth: if the user removed it by hand
+/// (System Settings, regedit, deleting the plist), the preference
+/// turns off instead of being silently recreated. If the entry exists
+/// but points at a different path (the app moved), it is rewritten
+/// with the current path — the user asked for auto-start, only the
+/// location is stale. Never fails startup.
+fn sync_autostart_on_startup(state: &Arc<AppState>) {
+    let mut enabled = autostart_os_enabled();
+    if !enabled && autostart_os_entry_exists() {
+        if autostart_os_set(true).is_ok() {
+            enabled = true;
+            state.push_log(
+                "info",
+                "auto-start entry updated to the current app location".to_string(),
+            );
+        }
+    }
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    if settings.auto_start != enabled {
+        settings.auto_start = enabled;
+        let _ = state.store.save_settings(&settings);
+    }
 }
 
 /// Change the sync folder: validate the path, create it, persist the
@@ -945,11 +1434,13 @@ fn pick_sync_folder(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<S
 
 /// Shared by `set_sync_folder` and `pick_sync_folder`: create the
 /// folder, persist the override, update the running state, log it.
+/// Loads the existing settings first (v0.4 fix): constructing a fresh
+/// `SyncSettings` here used to reset every other setting (auto-start)
+/// to its default whenever the folder changed.
 fn apply_sync_folder(state: &Arc<AppState>, path: PathBuf) -> Result<String, String> {
     macwinsync_core::syncfolder::ensure_sync_folder_at(&path).map_err(|e| e.to_string())?;
-    let settings = macwinsync_core::store::SyncSettings {
-        sync_folder: Some(path.clone()),
-    };
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.sync_folder = Some(path.clone());
     state
         .store
         .save_settings(&settings)
@@ -1307,8 +1798,22 @@ fn main() {
         file_tx,
         file_logger,
         peer_file_caps: Mutex::new(HashMap::new()),
+        peer_image_caps: Mutex::new(HashMap::new()),
+        image_drop_warned: Mutex::new(std::collections::HashSet::new()),
         peer_last_activity: Mutex::new(HashMap::new()),
+        // Clipboard history (v0.4): restore the previous run's list.
+        // A corrupt history.json loads as empty (see Store).
+        history: Mutex::new(
+            store
+                .load_history()
+                .into_iter()
+                .collect::<VecDeque<HistoryEntry>>(),
+        ),
+        autostart_item: Mutex::new(None),
     });
+    // Auto-start (v0.4): reconcile the preference with the OS entry
+    // before the tray menu is built, so its label starts correct.
+    sync_autostart_on_startup(&state);
     // Restore delete tombstones from the previous run.
     if let Ok(tombs) = store.load_tombstones() {
         state.file_engine.lock().unwrap().set_tombstones(tombs);
@@ -1359,7 +1864,11 @@ fn main() {
             clear_logs,
             get_log_path,
             open_log_file,
-            remove_peer
+            remove_peer,
+            get_history,
+            clear_history,
+            apply_history,
+            set_auto_start
         ])
         .setup(move |app| {
             // Status window (finding 1): hosts the pairing form and shows
@@ -1382,6 +1891,12 @@ fn main() {
                 MenuItem::with_id(app, "code", "Show pairing code", true, None::<&str>)?;
             let folder_item =
                 MenuItem::with_id(app, "folder", "Open sync folder", true, None::<&str>)?;
+            // Auto-start (v0.4): a plain MenuItem whose label flips,
+            // like the pause item — no CheckMenuItem API surface. The
+            // label is set from the synced preference at the end of
+            // setup, once the state is in hand.
+            let autostart_item =
+                MenuItem::with_id(app, "autostart", "Start at login", true, None::<&str>)?;
             let allow_item = MenuItem::with_id(
                 app,
                 "allow_pairing",
@@ -1398,6 +1913,7 @@ fn main() {
                     &code_item,
                     &allow_item,
                     &folder_item,
+                    &autostart_item,
                     &PredefinedMenuItem::separator(app)?,
                     &quit_item,
                 ],
@@ -1412,6 +1928,15 @@ fn main() {
             // Keep the pause item so its label can flip to "Resume sync".
             let state: State<'_, Arc<AppState>> = app.state();
             *state.pause_item.lock().unwrap() = Some(pause_item);
+            // Same for auto-start: label reflects the synced preference.
+            let _ = autostart_item.set_text(autostart_menu_label(
+                state
+                    .store
+                    .load_settings()
+                    .map(|s| s.auto_start)
+                    .unwrap_or(false),
+            ));
+            *state.autostart_item.lock().unwrap() = Some(autostart_item);
             Ok(())
         })
         .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -1430,6 +1955,20 @@ fn main() {
                 let state: State<'_, Arc<AppState>> = app.state();
                 let paused = !state.is_paused();
                 apply_paused(app, &state, paused);
+            }
+            "autostart" => {
+                // Toggle auto-start (v0.4): the current state comes
+                // from settings.json, which the startup sync keeps in
+                // step with the OS entry.
+                let state: State<'_, Arc<AppState>> = app.state();
+                let enabled = state
+                    .store
+                    .load_settings()
+                    .map(|s| s.auto_start)
+                    .unwrap_or(false);
+                if let Err(e) = apply_auto_start(app, &state, !enabled) {
+                    state.push_log("warn", format!("auto-start failed: {e}"));
+                }
             }
             "allow_pairing" => {
                 let state: State<'_, Arc<AppState>> = app.state();
@@ -1483,25 +2022,115 @@ fn spawn_sync_loop(
             }
         };
         let mut last_text: Option<String> = None;
+        // Last image seen, raw RGBA (v0.4). Change detection compares
+        // the raw pixels (a memcmp, ~1 ms for a 1080p image) — PNG
+        // encoding every 300 ms just to detect "no change" would burn
+        // a CPU core. Only a changed image is PNG-encoded, and only
+        // once per copy.
+        let mut last_image: Option<arboard::ImageData<'static>> = None;
         loop {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let current = clipboard.get_text().ok().flatten();
+            let current_text = clipboard.get_text().ok().flatten();
+            let current_image = clipboard.get_image().ok().flatten();
             if watcher_state.is_paused() {
                 // While paused, track the clipboard so a copy made during
                 // the pause is not retroactively sent on resume.
-                last_text = current;
+                last_text = current_text;
+                last_image = current_image;
                 continue;
             }
-            if current != last_text {
-                if let Some(text) = &current {
-                    let now = macwinsync_core::now_ms();
-                    watcher_state
-                        .engine
-                        .lock()
-                        .unwrap()
-                        .on_local_clipboard(text, now);
+            // Which half of the clipboard changed? A copy can carry
+            // both text and an image (e.g. an image copied from a web
+            // page brings its alt text / URL as text). The image is
+            // what the user copied, so when both changed in the same
+            // poll the image wins and the text is only baselined —
+            // sending both would make the peer apply one and then the
+            // other, ending with whichever arrived last.
+            let image_changed = match (&current_image, &last_image) {
+                (None, None) => false,
+                (Some(_), None) | (None, Some(_)) => true,
+                (Some(a), Some(b)) => {
+                    a.width != b.width
+                        || a.height != b.height
+                        || a.bytes.as_ref() != b.bytes.as_ref()
                 }
-                last_text = current;
+            };
+            let text_changed = current_text != last_text;
+            let image_arrived = image_changed && current_image.is_some();
+            let now = macwinsync_core::now_ms();
+            // True once the image copy is actually queued for sync
+            // (or is an echo the peer already has). Only then is the
+            // text that came with the copy baselined — when the image
+            // is oversize or fails to encode, the text falls through
+            // to the text branch below and still syncs (review S4).
+            let mut image_queued = false;
+            if image_arrived {
+                // Safe: image_arrived implies current_image is Some.
+                let img = current_image.as_ref().unwrap();
+                let (width, height) = (img.width as u32, img.height as u32);
+                match encode_png(img) {
+                    Ok(png) => {
+                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                            // Log once per oversized copy (the hash only
+                            // changes on a new copy, so this does not
+                            // spam every 300 ms while it sits there).
+                            watcher_state.push_log(
+                                "warn",
+                                format!(
+                                    "image too large to sync ({} KB, max {} KB); stays local, text still syncs",
+                                    png.len() / 1024,
+                                    MAX_CLIPBOARD_IMAGE_BYTES / 1024
+                                ),
+                            );
+                        } else {
+                            let hash = hash_bytes(&png);
+                            if !watcher_state.engine.lock().unwrap().is_known(&hash, now) {
+                                watcher_state
+                                    .engine
+                                    .lock()
+                                    .unwrap()
+                                    .on_local_image(&png, now);
+                                watcher_state.record_history(HistoryEntry::image(
+                                    &png,
+                                    width,
+                                    height,
+                                    HistorySource::Local,
+                                    now,
+                                ));
+                            }
+                            image_queued = true;
+                        }
+                    }
+                    Err(e) => {
+                        watcher_state.push_log("warn", format!("PNG encode failed: {e}"));
+                    }
+                }
+                if image_queued {
+                    // The text that came with this image copy is part
+                    // of the same copy — baseline it, do not send it.
+                    last_text = current_text.clone();
+                }
+            }
+            if text_changed && !image_queued {
+                if let Some(text) = &current_text {
+                    let hash = hash_text(text);
+                    if !watcher_state.engine.lock().unwrap().is_known(&hash, now) {
+                        watcher_state
+                            .engine
+                            .lock()
+                            .unwrap()
+                            .on_local_clipboard(text, now);
+                        watcher_state.record_history(HistoryEntry::text(
+                            text,
+                            HistorySource::Local,
+                            now,
+                        ));
+                    }
+                }
+                last_text = current_text.clone();
+            }
+            if image_changed {
+                last_image = current_image;
             }
             let env = {
                 let now = macwinsync_core::now_ms();
@@ -1626,6 +2255,13 @@ fn spawn_sender_worker(
                 }
                 next_attempt.retain(|id, _| ids.contains(id.as_str()));
                 bulk_drop_warned.retain(|id| ids.contains(id.as_str()));
+                // The image warn-once flag lives in AppState and is
+                // pruned here alongside the local one (review S7).
+                state
+                    .image_drop_warned
+                    .lock()
+                    .unwrap()
+                    .retain(|id| ids.contains(id.as_str()));
                 let conn_ids: Vec<String> = state.conns.lock().unwrap().keys().cloned().collect();
                 for id in conn_ids {
                     if !ids.contains(id.as_str()) {
@@ -1725,7 +2361,35 @@ fn spawn_sender_worker(
                     let Some(env) = prio.get(&peer_id).and_then(|q| q.front()).cloned() else {
                         break;
                     };
-                    let is_clipboard = env.msg_type == MessageType::ClipboardText;
+                    // Capability gating (v0.4): never send a clipboard
+                    // image to a peer that has not advertised image
+                    // support — a v0.3.4 peer parses it as Unknown and
+                    // drops it, but the sender would keep it queued
+                    // and retry forever. Drop it and warn once per
+                    // peer; the user can still copy text to that peer.
+                    if env.is_image_type() && !state.peer_image_capable(&peer_id) {
+                        prio.get_mut(&peer_id).unwrap().pop_front();
+                        state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
+                        if state
+                            .image_drop_warned
+                            .lock()
+                            .unwrap()
+                            .insert(peer_id.clone())
+                        {
+                            state.push_log(
+                                "warn",
+                                format!(
+                                    "dropping clipboard image for peer {} (no image support)",
+                                    short_id(&peer_id)
+                                ),
+                            );
+                        }
+                        continue;
+                    }
+                    let is_clipboard = matches!(
+                        env.msg_type,
+                        MessageType::ClipboardText | MessageType::ClipboardImage
+                    );
                     // Never block on the connection mutex: the reader
                     // holds it for `READ_POLL_TIMEOUT` at a time and
                     // would otherwise starve this worker — measured
@@ -1988,6 +2652,29 @@ fn handle_sync_connection(
         // outbound one) — drop the duplicate.
         return false;
     }
+    // Hello reply (v0.4, review B1): the dialling side never gets a
+    // Hello back otherwise — its reader only learns caps from file
+    // or image envelopes, and images have no proactive signal like
+    // the manifest. Without this reply, an outbound connection never
+    // learns the peer's image capability and images in that
+    // direction are dropped by the sender gate until the peer
+    // happens to send an image first. A v0.3.4 peer ignores the
+    // reply (`_ => {}` in its reader) and masks only the 0x01 bit,
+    // so it is safe to send to old peers. Sent directly here (not
+    // via the sender worker) so it is the first envelope the
+    // dialler's reader sees; the manifest from register_conn
+    // follows through the worker.
+    {
+        let hello = Envelope::hello_caps(
+            &state.identity.id,
+            0,
+            macwinsync_core::now_ms(),
+            CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE,
+        );
+        if let Ok(mut guard) = shared.lock() {
+            let _ = send_envelope(&mut *guard, &hello);
+        }
+    }
     spawn_conn_reader(state.clone(), peer.id, shared);
     true
 }
@@ -2197,6 +2884,19 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                     } else {
                         false
                     };
+                    // Image capability (v0.4): an image envelope from
+                    // a peer proves it speaks clipboard images even
+                    // if its Hello advertised no caps. No manifest
+                    // answer is needed for images.
+                    if env.is_image_type() {
+                        state
+                            .peer_image_caps
+                            .lock()
+                            .unwrap()
+                            .entry(peer_id.clone())
+                            .or_default()
+                            .on_envelope(&env);
+                    }
                     // The send happens after the caps lock is released
                     // (never hold two mutexes across a send).
                     if became_capable {
@@ -2204,16 +2904,74 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                     }
                     let now = macwinsync_core::now_ms();
                     match env.msg_type {
-                        MessageType::ClipboardText => {
-                            let text = state.engine.lock().unwrap().on_remote(&env, now);
-                            if let Some(text) = text {
-                                if let Err(e) = clipboard.set_text(&text) {
-                                    state.push_log(
-                                        "warn",
-                                        format!("failed to write received clipboard: {e}"),
-                                    );
+                        MessageType::Hello => {
+                            // The peer's Hello reply on a connection we
+                            // dialled (v0.4, review B1): this is how
+                            // an outbound connection learns the peer's
+                            // image capability — the inbound side
+                            // answers our Hello with its own caps right
+                            // after registering the connection. A probe
+                            // Hello carries caps=0, which is a no-op.
+                            state.note_peer_hello(&peer_id, env.caps());
+                        }
+                        MessageType::ClipboardText | MessageType::ClipboardImage => {
+                            let applied = state.engine.lock().unwrap().on_remote(&env, now);
+                            if let Some(applied) = applied {
+                                match applied {
+                                    AppliedClipboard::Text(text) => {
+                                        if let Err(e) = clipboard.set_text(&text) {
+                                            state.push_log(
+                                                "warn",
+                                                format!("failed to write received clipboard: {e}"),
+                                            );
+                                        } else {
+                                            state.record_history(HistoryEntry::text(
+                                                &text,
+                                                HistorySource::Remote,
+                                                now,
+                                            ));
+                                        }
+                                        state.record_sync_received(&peer_id);
+                                    }
+                                    AppliedClipboard::Image(png) => {
+                                        // The engine already verified
+                                        // base64, size and hash; a
+                                        // decode failure here means the
+                                        // peer sent non-PNG bytes with
+                                        // a correct hash — ignore it.
+                                        match decode_png(&png) {
+                                            Ok(img) => {
+                                                let (width, height) =
+                                                    (img.width as u32, img.height as u32);
+                                                if let Err(e) = clipboard.set_image(img) {
+                                                    state.push_log(
+                                                        "warn",
+                                                        format!(
+                                                            "failed to write received image: {e}"
+                                                        ),
+                                                    );
+                                                } else {
+                                                    state.record_history(HistoryEntry::image(
+                                                        &png,
+                                                        width,
+                                                        height,
+                                                        HistorySource::Remote,
+                                                        now,
+                                                    ));
+                                                }
+                                                state.record_sync_received(&peer_id);
+                                            }
+                                            Err(e) => {
+                                                state.push_log(
+                                                    "warn",
+                                                    format!(
+                                                        "received image is not a valid PNG: {e}"
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
                                 }
-                                state.record_sync_received(&peer_id);
                             }
                         }
                         // File sync (v0.2). While paused, file
@@ -2438,13 +3196,13 @@ fn connect_and_register(
     // lock, and the sender worker must never wait long to write.
     let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
     let _ = stream.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
-    // Hello with our file-sync capability (A1), so the peer can gate
-    // its manifest to us.
+    // Hello with our file-sync and clipboard-image capability (A1,
+    // v0.4), so the peer can gate its manifest and its images to us.
     let hello = Envelope::hello_caps(
         &state.identity.id,
         0,
         macwinsync_core::now_ms(),
-        CAP_FILE_SYNC,
+        CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE,
     );
     if send_envelope(&mut stream, &hello).is_err() {
         return None;
