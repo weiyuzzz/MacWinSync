@@ -14,6 +14,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Chunk payloads are base64 in the JSON envelopes (v0.2 file sync).
 base64 = "0.22"
+# Same spec as macwinsync-core: main.rs names arboard::ImageData in
+# the clipboard watcher, so it must be a direct dep here.
+arboard = "3.6"
 # Same spec as macwinsync-core: main.rs names rustls::ClientConfig /
 # rustls::ServerConfig in signatures, so it must be a direct dep here.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
