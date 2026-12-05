@@ -1,0 +1,157 @@
+name: Release
+
+# Build the actual installers from the tagged commit and attach them to a
+# GitHub release. This is the only supported way to ship MacWinSync: before
+# v0.4.1 installers were built by hand, so a release could be cut from a
+# working tree that did not contain the connectivity fixes (that is exactly
+# how v0.3.4 shipped without NSBonjourServices and could not connect to a
+# Mac). Anything published from here is built from the tag and gated on the
+# checks below.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and publish (e.g. v0.4.1)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  macos:
+    name: Build macOS (universal)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache Tauri CLI
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri
+          key: cargo-tauri-v2-macos-1
+
+      - name: Install Tauri CLI
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
+
+      - name: Build universal app
+        working-directory: apps/desktop
+        run: cargo tauri build --target universal-apple-darwin --bundles dmg
+
+      # Gate: macOS 14+ silently drops mDNS unless the service type is
+      # declared. If this fails the release must not ship.
+      - name: Verify NSBonjourServices in the bundled Info.plist
+        run: |
+          set -euo pipefail
+          APP=$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP" || { echo "no .app produced"; exit 1; }
+          /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$APP/Contents/Info.plist" \
+            | grep -q "_macwinsync._tcp"
+          echo "NSBonjourServices present in $APP"
+
+      - name: Collect dmg
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg out/
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-dmg
+          path: out/*.dmg
+
+  windows:
+    name: Build Windows (NSIS)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache Tauri CLI
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-tauri.exe
+          key: cargo-tauri-v2-windows-1
+
+      - name: Install Tauri CLI
+        shell: bash
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
+
+      - name: Build installer
+        working-directory: apps/desktop
+        run: cargo tauri build
+
+      # Gate: a GUI-subsystem binary is what keeps the console window from
+      # flashing on every launch. Subsystem 3 (console) would regress that.
+      - name: Verify GUI subsystem
+        shell: pwsh
+        run: |
+          $exe = "target/release/MacWinSync.exe"
+          if (-not (Test-Path $exe)) { throw "missing $exe" }
+          $fs = [IO.File]::OpenRead($exe)
+          try {
+            $br = New-Object IO.BinaryReader($fs)
+            $fs.Position = 0x3c
+            $pe = $br.ReadInt32()
+            $fs.Position = $pe + 0x5c
+            $subsystem = $br.ReadInt16()
+          } finally { $fs.Close() }
+          if ($subsystem -ne 2) { throw "subsystem=$subsystem, expected 2 (GUI)" }
+          Write-Host "GUI subsystem OK"
+
+      - name: Collect installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cp target/release/bundle/nsis/*.exe out/
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: out/*.exe
+
+  publish:
+    name: Publish release
+    runs-on: ubuntu-latest
+    needs: [macos, windows]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List assets
+        run: ls -lhR dist
+
+      - name: Create or update the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$REPO" \
+              --title "MacWinSync ${TAG#v}" \
+              --notes "Built from tag \`$TAG\` by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。"
+          fi
