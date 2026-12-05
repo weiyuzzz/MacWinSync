@@ -31,6 +31,22 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Advertised in the Hello envelope's `caps` field.
 pub const CAP_FILE_SYNC: u32 = 0x01;
 
+/// Capability bit: the peer speaks the v0.4 clipboard-image message
+/// type (ClipboardImage). Advertised in the Hello envelope's `caps`
+/// field. A v0.3.4 peer parses a ClipboardImage envelope as
+/// `MessageType::Unknown` (serde `#[serde(other)]`) and skips it, so
+/// image envelopes must only be sent to peers that advertise this bit.
+pub const CAP_CLIPBOARD_IMAGE: u32 = 0x02;
+
+/// Largest clipboard image we will send, in raw PNG bytes (v0.4).
+/// The wire frame cap is 4 MiB and base64 inflates by 4/3, so a 2 MiB
+/// PNG is ~2.8 MiB of JSON — inside the frame with room to spare. A
+/// 1080p/1440p screenshot PNG is usually well under this; a bigger
+/// image stays local and is logged, not silently truncated or
+/// downscaled. Raising the cap later means chunking images or a
+/// bigger frame, not a bigger constant.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 2 * 1024 * 1024;
+
 /// How often a peer sends a heartbeat Ping while idle. Must stay below
 /// `CONNECTED_RECENCY_MS` so a healthy idle peer always has a fresh
 /// heartbeat inside the recency window.
@@ -51,6 +67,9 @@ pub enum MessageType {
     Hello,
     Ping,
     ClipboardText,
+    /// One clipboard image, PNG bytes base64'd in `data` (v0.4).
+    /// `size` is the PNG byte length, `hash` its SHA-256 hex.
+    ClipboardImage,
     Bye,
     /// Full manifest of the sender's sync folder (v0.2).
     FileManifest,
@@ -83,6 +102,11 @@ impl MessageType {
                 | MessageType::FileDone
                 | MessageType::FileDelete
         )
+    }
+
+    /// True for the v0.4 clipboard-image message type.
+    pub fn is_image_type(&self) -> bool {
+        matches!(self, MessageType::ClipboardImage)
     }
 }
 
@@ -178,6 +202,11 @@ impl Envelope {
         self.msg_type.is_file_type()
     }
 
+    /// True when this envelope carries a clipboard-image message type.
+    pub fn is_image_type(&self) -> bool {
+        self.msg_type.is_image_type()
+    }
+
     pub fn clipboard_text(origin: &str, seq: u64, ts_ms: u64, text: &str) -> Self {
         Self {
             v: PROTOCOL_VERSION,
@@ -192,6 +221,26 @@ impl Envelope {
             mtime_ms: None,
             offset: None,
             data: None,
+            files: None,
+            caps: None,
+        }
+    }
+
+    pub fn clipboard_image(origin: &str, seq: u64, ts_ms: u64, png: &[u8]) -> Self {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        Self {
+            v: PROTOCOL_VERSION,
+            msg_type: MessageType::ClipboardImage,
+            origin: origin.to_string(),
+            seq,
+            ts_ms,
+            text: None,
+            hash: Some(crate::sync::hash_bytes(png)),
+            path: None,
+            size: Some(png.len() as u64),
+            mtime_ms: None,
+            offset: None,
+            data: Some(B64.encode(png)),
             files: None,
             caps: None,
         }
@@ -420,6 +469,39 @@ impl PeerFileCaps {
     }
 }
 
+/// Capability state machine for one peer: tracks whether the peer can
+/// speak clipboard images, from its Hello caps and from any image
+/// envelope it sends. Mirrors PeerFileCaps; capability is sticky —
+/// once observed, it is never revoked for the lifetime of the
+/// connection.
+#[derive(Debug, Clone, Default)]
+pub struct PeerImageCaps {
+    capable: bool,
+}
+
+impl PeerImageCaps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Learn from a Hello envelope's advertised capability bits.
+    pub fn on_hello(&mut self, caps: u32) {
+        self.capable |= caps & CAP_CLIPBOARD_IMAGE != 0;
+    }
+
+    /// Learn from any envelope: a peer sending an image envelope
+    /// speaks clipboard images even if its Hello advertised no caps.
+    pub fn on_envelope(&mut self, env: &Envelope) {
+        if env.is_image_type() {
+            self.capable = true;
+        }
+    }
+
+    pub fn capable(&self) -> bool {
+        self.capable
+    }
+}
+
 /// True when `last_activity_ms` is within CONNECTED_RECENCY_MS of
 /// `now_ms` — the peer counts as recently active / connected.
 pub fn is_recently_active(last_activity_ms: u64, now_ms: u64) -> bool {
@@ -541,10 +623,53 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_image_round_trip() {
+        let png = vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4];
+        let env = Envelope::clipboard_image("dev-a", 7, 1_700_000_000_000, &png);
+        assert_eq!(env.msg_type, MessageType::ClipboardImage);
+        assert!(env.is_image_type());
+        assert!(!env.is_file_type());
+        assert_eq!(env.size, Some(png.len() as u64));
+        assert_eq!(
+            env.hash.as_deref(),
+            Some(crate::sync::hash_bytes(&png).as_str())
+        );
+        let frame = encode(&env).unwrap();
+        let (decoded, consumed) = decode(&frame).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded.msg_type, MessageType::ClipboardImage);
+        // The base64 payload decodes back to the same PNG bytes.
+        use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+        assert_eq!(B64.decode(decoded.data.unwrap()).unwrap(), png);
+    }
+
+    #[test]
+    fn peer_image_caps_state_machine() {
+        let mut caps = PeerImageCaps::new();
+        assert!(!caps.capable());
+        caps.on_hello(0);
+        assert!(!caps.capable());
+        // File-sync alone does not imply image support.
+        caps.on_hello(CAP_FILE_SYNC);
+        assert!(!caps.capable());
+        caps.on_hello(CAP_CLIPBOARD_IMAGE);
+        assert!(caps.capable());
+
+        let mut caps = PeerImageCaps::new();
+        let clip = Envelope::clipboard_text("dev", 1, 100, "hi");
+        caps.on_envelope(&clip);
+        assert!(!caps.capable());
+        let img = Envelope::clipboard_image("dev", 2, 100, &[1, 2, 3]);
+        caps.on_envelope(&img);
+        assert!(caps.capable());
+    }
+
+    #[test]
     fn is_file_type_covers_every_variant() {
         assert!(!MessageType::Hello.is_file_type());
         assert!(!MessageType::Ping.is_file_type());
         assert!(!MessageType::ClipboardText.is_file_type());
+        assert!(!MessageType::ClipboardImage.is_file_type());
         assert!(!MessageType::Bye.is_file_type());
         assert!(!MessageType::Unknown.is_file_type());
         assert!(MessageType::FileManifest.is_file_type());
@@ -553,6 +678,15 @@ mod tests {
         assert!(MessageType::FileChunk.is_file_type());
         assert!(MessageType::FileDone.is_file_type());
         assert!(MessageType::FileDelete.is_file_type());
+    }
+
+    #[test]
+    fn is_image_type_covers_only_clipboard_image() {
+        assert!(MessageType::ClipboardImage.is_image_type());
+        assert!(!MessageType::ClipboardText.is_image_type());
+        assert!(!MessageType::Hello.is_image_type());
+        assert!(!MessageType::FileChunk.is_image_type());
+        assert!(!MessageType::Unknown.is_image_type());
     }
 
     #[test]
