@@ -110,15 +110,33 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Make a device name safe as a DNS-SD instance name: a DNS-SD
+/// instance is a single DNS label, so an embedded dot is invalid.
+/// macOS hostnames carry a trailing `.local` (`MacBook-Air.local`),
+/// which used to be passed through unchanged and produced the
+/// unresolvable service name `MacBook-Air.local._macwinsync._tcp.local.`
+/// — the Mac never appeared in mDNS browsing (v0.3.2). Take the first
+/// label; fall back to `MacWinSync` when nothing is left.
+pub fn sanitize_device_name(raw: &str) -> String {
+    let first = raw.split('.').next().unwrap_or("").trim();
+    if first.is_empty() {
+        "MacWinSync".to_string()
+    } else {
+        first.to_string()
+    }
+}
+
 /// Default device name: the real hostname (not env vars — launchd/GUI
 /// launches do not set HOSTNAME, so env lookup gave every Mac the same
-/// fallback name; finding 13).
+/// fallback name; finding 13). Sanitized (v0.3.2): a macOS hostname
+/// like `MacBook-Air.local` is not a valid DNS-SD instance name.
 pub fn default_device_name() -> String {
-    hostname::get()
+    let raw = hostname::get()
         .ok()
         .and_then(|h| h.into_string().ok())
         .filter(|h| !h.is_empty())
-        .unwrap_or_else(|| "MacWinSync".to_string())
+        .unwrap_or_else(|| "MacWinSync".to_string());
+    sanitize_device_name(&raw)
 }
 
 /// Local data directory for this app (per OS conventions).
@@ -143,4 +161,33 @@ pub fn private_key_from_pem(key_pem: &str) -> Result<rustls::pki_types::PrivateK
     rustls_pemfile::private_key(&mut reader)
         .map_err(|e| err(format!("private key parse failed: {e}")))?
         .ok_or_else(|| err("no private key found in PEM"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_device_name_strips_macos_local_suffix() {
+        assert_eq!(sanitize_device_name("MacBook-Air.local"), "MacBook-Air");
+    }
+
+    #[test]
+    fn sanitize_device_name_leaves_plain_names_alone() {
+        assert_eq!(sanitize_device_name("DESKTOP-RNBV6M6"), "DESKTOP-RNBV6M6");
+    }
+
+    #[test]
+    fn sanitize_device_name_takes_first_label_only() {
+        assert_eq!(sanitize_device_name("foo.bar.local"), "foo");
+    }
+
+    #[test]
+    fn sanitize_device_name_falls_back_when_nothing_left() {
+        assert_eq!(sanitize_device_name(""), "MacWinSync");
+        assert_eq!(sanitize_device_name("..."), "MacWinSync");
+        assert_eq!(sanitize_device_name(".local"), "MacWinSync");
+        assert_eq!(sanitize_device_name("   "), "MacWinSync");
+        assert_eq!(sanitize_device_name("  MacBook-Air.local  "), "MacBook-Air");
+    }
 }
