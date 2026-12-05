@@ -22,12 +22,19 @@ pub struct PairedDevice {
     pub last_seen_ms: u64,
 }
 
-/// User settings, currently only the sync folder override.
+/// User settings: sync folder override + auto-start preference.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct SyncSettings {
     /// Custom sync folder; None means the default `~/Documents/MacWinSync`.
     #[serde(default)]
     pub sync_folder: Option<PathBuf>,
+    /// Start at login (v0.4). This is the user's preference; the OS
+    /// mechanism (LaunchAgent plist / Run key / .desktop file) is the
+    /// source of truth — the app syncs this field from it on startup,
+    /// so a plist deleted by hand turns the preference off instead of
+    /// being silently recreated.
+    #[serde(default)]
+    pub auto_start: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +122,21 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Load the clipboard history (v0.4); missing or corrupt file
+    /// means an empty history, never a startup failure — history is
+    /// a convenience, not state the app depends on.
+    pub fn load_history(&self) -> Vec<crate::history::HistoryEntry> {
+        match self.read("history.json") {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn save_history(&self, entries: &[crate::history::HistoryEntry]) -> Result<()> {
+        let bytes = serde_json::to_vec(entries)?;
+        self.atomic_write("history.json", &bytes)
     }
 
     /// Load the device record, or create + persist a fresh one.
