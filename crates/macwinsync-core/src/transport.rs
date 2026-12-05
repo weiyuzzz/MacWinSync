@@ -197,10 +197,10 @@ fn root_store_from_pems(pems: &[&str]) -> Result<rustls::RootCertStore> {
         match pem_to_der(pem) {
             Ok(der) => {
                 if let Err(e) = store.add(CertificateDer::from(der)) {
-                    eprintln!("MacWinSync: trust store add failed: {e}");
+                    crate::diag(format!("MacWinSync: trust store add failed: {e}"));
                 }
             }
-            Err(e) => eprintln!("MacWinSync: skipping unparseable peer cert: {e}"),
+            Err(e) => crate::diag(format!("MacWinSync: skipping unparseable peer cert: {e}")),
         }
     }
     Ok(store)
@@ -346,7 +346,7 @@ pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>
             Ok(Some((env, _))) => return Ok(Some(env)),
             Ok(None) => return Err(err("incomplete frame from peer")),
             Err(DecodeError::InvalidJson(msg)) => {
-                eprintln!("MacWinSync: skipping undecodable frame: {msg}");
+                crate::diag(format!("MacWinSync: skipping undecodable frame: {msg}"));
                 skipped += 1;
                 if skipped > MAX_SKIPPED_FRAMES {
                     return Err(err(format!(
@@ -361,17 +361,46 @@ pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>
 
 /// True when a transport error is just a socket read timeout (no data
 /// yet), not a real failure. `Error` erases `io::ErrorKind`, so this
-/// matches the OS message text: EAGAIN is "os error 11" on Linux,
-/// "os error 35" on macOS, and WSAEWOULDBLOCK "os error 10035" on
-/// Windows. Reader threads poll with a short read timeout and must
-/// not drop the connection on idle.
+/// matches the `(os error N)` suffix: EAGAIN is 11 on Linux, 35 on
+/// macOS, WSAEWOULDBLOCK 10035 on Windows; a read that hits
+/// `SO_RCVTIMEO` reports ETIMEDOUT — 110 on Linux, 60 on macOS and
+/// WSAETIMEDOUT 10060 on Windows. Reader threads poll with a short
+/// read timeout and must not drop the connection on idle.
+///
+/// The code is parsed and compared exactly. A substring match on
+/// "os error 11" would also swallow "os error 110" and "os error 111"
+/// (ECONNREFUSED), and a plain "timed out" match misses Windows
+/// entirely because the OS localises that message.
 pub fn is_read_timeout(e: &Error) -> bool {
+    is_socket_timeout(e)
+}
+
+/// Same predicate, named for the write side: a blocking write that hit
+/// `SO_SNDTIMEO` reports the identical OS codes, and it means the peer
+/// is slow, not gone.
+pub fn is_socket_timeout(e: &Error) -> bool {
+    if let Some(code) = os_error_code(&e.0) {
+        return matches!(
+            code,
+            11      // EAGAIN, Linux
+                | 35    // EAGAIN, macOS
+                | 110   // ETIMEDOUT, Linux
+                | 60    // ETIMEDOUT, macOS
+                | 10035 // WSAEWOULDBLOCK, Windows
+                | 10060 // WSAETIMEDOUT, Windows: SO_RCVTIMEO fired
+        );
+    }
     let m = e.0.as_str();
-    m.contains("os error 11")
-        || m.contains("os error 35")
-        || m.contains("os error 10035")
-        || m.contains("Resource temporarily unavailable")
-        || m.contains("timed out")
+    m.contains("Resource temporarily unavailable") || m.contains("timed out")
+}
+
+/// Extract N from the trailing `(os error N)` that std appends to
+/// `io::Error` messages. `None` when the message carries no code.
+fn os_error_code(msg: &str) -> Option<i32> {
+    let idx = msg.rfind("os error ")?;
+    let rest = &msg[idx + "os error ".len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +574,39 @@ mod tests {
         )));
         assert!(!is_read_timeout(&Error(
             "frame too large: 99999999".to_string()
+        )));
+    }
+
+    /// Regression (v0.3.2 Windows): an idle read on a socket with
+    /// `SO_RCVTIMEO` set reports WSAETIMEDOUT — 10060 — and Windows
+    /// localises the message, so only the numeric code identifies it.
+    /// Before this fix every idle connection died 500 ms after it
+    /// opened: connect, read timeout, "fatal" error, drop, redial.
+    #[test]
+    fn is_read_timeout_matches_socket_recv_timeout_on_windows() {
+        // Localised text is irrelevant: the code carries the meaning.
+        assert!(is_read_timeout(&Error(
+            "由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 (os error 10060)"
+                .to_string()
+        )));
+        assert!(is_read_timeout(&Error(
+            "A connection attempt failed because the connected party did not properly respond (os error 10060)"
+                .to_string()
+        )));
+        // ETIMEDOUT on the unix side of the same case.
+        assert!(is_read_timeout(&Error(
+            "Connection timed out (os error 110)".to_string()
+        )));
+        assert!(is_read_timeout(&Error(
+            "Operation timed out (os error 60)".to_string()
+        )));
+        // Exact match: 111 (ECONNREFUSED) and 1103 must stay fatal.
+        // A substring match on "os error 11" used to swallow these.
+        assert!(!is_read_timeout(&Error(
+            "Connection refused (os error 111)".to_string()
+        )));
+        assert!(!is_read_timeout(&Error(
+            "Some other failure (os error 1103)".to_string()
         )));
     }
 
