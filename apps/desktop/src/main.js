@@ -94,6 +94,10 @@ async function refresh() {
   try {
     const s = await invoke('get_status');
     el('device_name').textContent = s.device_name;
+    // Header version comes from the backend (tauri.conf.json via
+    // get_status), never a hardcoded string — index.html used to say
+    // "v0.2" for every build.
+    if (s.version) el('app_version').textContent = 'v' + s.version + ' · Mac ↔ Windows clipboard + file sync';
     el('device_id').textContent = s.device_id;
     el('local_ips').textContent =
       s.local_addresses && s.local_addresses.length
