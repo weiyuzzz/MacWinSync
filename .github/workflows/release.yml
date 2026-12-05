@@ -117,7 +117,8 @@ jobs:
       - name: Verify GUI subsystem
         shell: pwsh
         run: |
-          $exe = "target/release/MacWinSync.exe"
+          # The binary is named after the Cargo package, not productName.
+          $exe = "target/release/macwinsync-desktop.exe"
           if (-not (Test-Path $exe)) { throw "missing $exe" }
           $fs = [IO.File]::OpenRead($exe)
           try {
