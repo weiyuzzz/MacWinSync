@@ -920,24 +920,49 @@ fn probe_all(state: &Arc<AppState>) {
 /// hello, close. Uses the same connect path as the sender worker, so
 /// a success here means a real sync would work.
 fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+    // Reasons are logged at debug level: the probe loop runs every
+    // 30 s, and probe_all already logs the reachable/offline
+    // transition once (warn) — a warn per attempt would re-spam the
+    // 200-entry ring. The reason is still in the file log and the
+    // log viewer when diagnosing an offline peer.
     let addrs = match state.peers.lock().unwrap().get(peer_id) {
         Some(a) if !a.is_empty() => a.clone(),
-        _ => return false,
+        _ => {
+            // An empty address table means discovery never delivered
+            // this peer — the key diagnostic for a discovery failure.
+            state.push_log(
+                "debug",
+                format!("probe {peer_id}: no addresses known (not discovered)"),
+            );
+            return false;
+        }
     };
     let pems = state.store.peer_cert_pems().unwrap_or_default();
     let pem_refs: Vec<&str> = pems.iter().map(|s| s.as_str()).collect();
     let config = match build_client_config(&state.identity, &pem_refs) {
         Ok(c) => Arc::new(c),
-        Err(_) => return false,
+        Err(e) => {
+            state.push_log(
+                "debug",
+                format!("probe {peer_id}: client config failed: {e}"),
+            );
+            return false;
+        }
     };
-    let Some(mut stream) = connect_to_peer(&config, &addrs) else {
+    let Some(mut stream) = connect_to_peer(state, &config, &addrs) else {
+        // Per-address failures are already logged by connect_to_peer.
+        state.push_log("debug", format!("probe {peer_id}: connect failed"));
         return false;
     };
     // Reachability only: a plain Hello with no caps, so the probed
     // peer does not treat this probe as a file-capable connection
     // and send a manifest into a socket about to close (review fix).
     let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
-    send_envelope(&mut stream, &hello).is_ok()
+    let ok = send_envelope(&mut stream, &hello).is_ok();
+    if !ok {
+        state.push_log("debug", format!("probe {peer_id}: hello send failed"));
+    }
+    ok
 }
 
 /// Background probe loop: re-check every paired peer every 30 s, so
@@ -1542,7 +1567,12 @@ fn spawn_sender_worker(
 /// NEW-3: read/write timeouts bound the TLS handshake and every send —
 /// a peer that accepts TCP but never handshakes cannot wedge the
 /// worker (the old code only bounded the TCP connect).
+/// Dial a peer's addresses in order, returning the first stream that
+/// connects. Failures go to the in-app/file log (v0.3.2): eprintln is
+/// invisible for a GUI-launched app, so a connect failure used to
+/// leave no trace at all.
 fn connect_to_peer(
+    state: &Arc<AppState>,
     config: &Arc<rustls::ClientConfig>,
     addrs: &[SocketAddr],
 ) -> Option<macwinsync_core::transport::TlsClientStream> {
@@ -1557,7 +1587,7 @@ fn connect_to_peer(
                     .set_write_timeout(Some(Duration::from_secs(10)));
                 return Some(stream);
             }
-            Err(e) => eprintln!("MacWinSync: connect to {addr} failed: {e}"),
+            Err(e) => state.push_log("warn", format!("connect to {addr} failed: {e}")),
         }
     }
     None
@@ -1572,7 +1602,20 @@ fn spawn_tls_server(state: Arc<AppState>, listener: TcpListener) {
             let config = match server_config_for(&state) {
                 Ok(c) => Arc::new(c),
                 Err(e) => {
-                    state.push_log("warn", format!("TLS config failed: {e}"));
+                    // No peers paired yet: the client verifier cannot
+                    // be built with an empty root store, and that is
+                    // the expected state before the first pairing —
+                    // wait quietly instead of logging the same error
+                    // every 5 s (v0.3.2). A failure WITH peers is a
+                    // real problem and is still logged every time.
+                    let has_peers = state
+                        .store
+                        .load_paired()
+                        .map(|p| !p.is_empty())
+                        .unwrap_or(true);
+                    if has_peers {
+                        state.push_log("warn", format!("TLS config failed: {e}"));
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(5));
                     continue;
                 }
@@ -2112,7 +2155,7 @@ fn connect_and_register(
             return None;
         }
     };
-    let mut stream = connect_to_peer(&config, addrs)?;
+    let mut stream = connect_to_peer(state, &config, addrs)?;
     // Short read timeout: the reader thread polls under the connection
     // lock, and the sender worker must never wait long to write.
     let _ = stream
@@ -2152,7 +2195,15 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
     std::thread::spawn(move || {
         let fingerprint = match identity.fingerprint() {
             Ok(f) => f,
-            Err(_) => return,
+            Err(e) => {
+                // v0.3.2: was a silent return — discovery never
+                // started and nothing said why.
+                state.push_log(
+                    "warn",
+                    format!("discovery failed: cannot fingerprint identity: {e}"),
+                );
+                return;
+            }
         };
         let (_discovery, rx) =
             match Discovery::start(&identity.id, &identity.name, &fingerprint, SYNC_PORT) {
@@ -2174,6 +2225,22 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
                         .iter()
                         .map(|a| SocketAddr::new(*a, peer.port))
                         .collect();
+                    // v0.3.2: record what discovery actually
+                    // delivered — id + addresses — so an empty peer
+                    // table is diagnosable instead of silent.
+                    let addr_list = peer
+                        .addresses
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    state.push_log(
+                        "debug",
+                        format!(
+                            "discovered peer {} ({}) at {}",
+                            peer.id, peer.name, addr_list
+                        ),
+                    );
                     state.peers.lock().unwrap().insert(peer.id, addrs);
                 }
                 DiscoveryEvent::Removed(peer_id) => {
@@ -2286,6 +2353,13 @@ fn handle_pairing_connection(
         *state.pairing_code.lock().unwrap() = PairingCode::generate();
         *state.pairing_open_until.lock().unwrap() = 0;
         *state.pairing_failures.lock().unwrap() = 0;
+        // v0.3.2: a successful pairing used to leave no log line at
+        // all, so a completed pairing was indistinguishable from
+        // "nothing ever connected".
+        state.push_log(
+            "info",
+            format!("paired with {} ({})", req.name, req.device_id),
+        );
     }
     let _ = stream.write_all((serde_json::to_string(&resp).unwrap() + "\n").as_bytes());
     let _ = stream.flush();
