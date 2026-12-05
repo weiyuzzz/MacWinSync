@@ -30,6 +30,9 @@ let lastPaired = [];
 // pairing is not undoable (the pinned certificate is gone), so the
 // button asks once more instead of firing on a stray click.
 let pendingRemove = null;
+// Current auto-start state, from the last get_status poll. The toggle
+// button flips this value.
+let autoStart = { value: false };
 
 async function removePeer(id) {
   if (!invoke) return;
@@ -180,6 +183,12 @@ async function refresh() {
     el('file_count').textContent = String(s.file_count ?? 0);
     el('files_synced').textContent = String(s.files_synced ?? 0);
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
+    // Auto-start (v0.4): state comes from the backend (settings.json,
+    // synced with the OS entry on startup and by the toggle).
+    autoStart.value = !!s.auto_start;
+    el('auto_start_state').textContent = autoStart.value ? 'On' : 'Off';
+    el('toggle_autostart').textContent =
+      autoStart.value ? 'Disable auto-start' : 'Enable auto-start';
     renderPaired(s.paired || []);
     const code = await invoke('show_pairing_code');
     showCode(code);
@@ -195,6 +204,17 @@ function showCode(code) {
   elCode.style.fontSize = code ? '30px' : '16px';
 }
 
+el('toggle_autostart').onclick = async () => {
+  if (!invoke) return;
+  const out = el('autostart_result');
+  try {
+    const enabled = await invoke('set_auto_start', { enabled: !autoStart.value });
+    out.textContent = enabled
+      ? 'Auto-start enabled: the app launches at login.'
+      : 'Auto-start disabled.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change auto-start: ' + e; }
+};
 el('refresh').onclick = async () => {
   if (!invoke) return;
   // Refresh re-probes every peer right now; the result arrives
@@ -322,3 +342,65 @@ refreshLogs();
 // Same self-scheduling poll as refresh() (v0.2.1): never overlap.
 function scheduleLogs() { setTimeout(async () => { await refreshLogs(); scheduleLogs(); }, 2000); }
 scheduleLogs();
+
+// Clipboard history (v0.4): newest first, at most 20 rows shown.
+// The backend caps the list at 100 entries; the view carries no
+// image payload, only the preview/size, so polling stays cheap.
+async function refreshHistory() {
+  if (!invoke) return;
+  try {
+    const entries = await invoke('get_history');
+    const box = el('history_list');
+    box.textContent = '';
+    if (!entries.length) {
+      const p = document.createElement('p');
+      p.className = 'muted';
+      p.textContent = 'No history yet.';
+      box.appendChild(p);
+      return;
+    }
+    for (const e of entries.slice(0, 20)) {
+      const row = document.createElement('div');
+      row.className = 'hist';
+      const left = document.createElement('div');
+      const preview = document.createElement('div');
+      preview.className = 'preview';
+      preview.textContent = e.preview;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = e.kind + ' · ' + e.size_kb + ' KB · ' +
+        (e.source === 'local' ? 'this device' : 'from peer') + ' · ' +
+        relTime(e.ts_ms);
+      left.appendChild(preview);
+      left.appendChild(meta);
+      const right = document.createElement('div');
+      right.className = 'st';
+      const copy = document.createElement('button');
+      copy.className = 'link';
+      copy.textContent = 'Copy';
+      copy.title = 'Put this back on the clipboard (syncs to the peer)';
+      copy.addEventListener('click', async () => {
+        const out = el('history_result');
+        try {
+          await invoke('apply_history', { id: e.id });
+          out.textContent = 'Copied to clipboard.';
+        } catch (err) { out.textContent = 'Could not copy: ' + err; }
+      });
+      right.appendChild(copy);
+      row.appendChild(left);
+      row.appendChild(right);
+      box.appendChild(row);
+    }
+  } catch (e) { /* status window is best-effort */ }
+}
+el('clear_history').onclick = async () => {
+  if (!invoke) return;
+  try {
+    await invoke('clear_history');
+    el('history_result').textContent = 'History cleared.';
+  } catch (e) { /* best-effort */ }
+  refreshHistory();
+};
+refreshHistory();
+function scheduleHistory() { setTimeout(async () => { await refreshHistory(); scheduleHistory(); }, 2000); }
+scheduleHistory();
