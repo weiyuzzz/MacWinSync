@@ -52,7 +52,9 @@ jobs:
 
       - name: Build universal app
         working-directory: apps/desktop
-        run: cargo tauri build --target universal-apple-darwin --bundles dmg
+        # `app,dmg`: bundling a dmg cleans up the .app it was made from, and
+        # the Info.plist gate below has to inspect that bundle.
+        run: cargo tauri build --target universal-apple-darwin --bundles app,dmg
 
       # Gate: macOS 14+ silently drops mDNS unless the service type is
       # declared. If this fails the release must not ship.
@@ -60,9 +62,18 @@ jobs:
         run: |
           set -euo pipefail
           APP=$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
-          test -n "$APP" || { echo "no .app produced"; exit 1; }
-          /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$APP/Contents/Info.plist" \
-            | grep -q "_macwinsync._tcp"
+          if [ -z "$APP" ]; then
+            echo "no .app in bundle/macos; tree follows:"
+            ls -laR target/universal-apple-darwin/release/bundle || true
+            exit 1
+          fi
+          echo "checking $APP/Contents/Info.plist"
+          if ! /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$APP/Contents/Info.plist" \
+            | grep -q "_macwinsync._tcp"; then
+            echo "NSBonjourServices missing — Info.plist follows:"
+            /usr/libexec/PlistBuddy -c "Print" "$APP/Contents/Info.plist" || true
+            exit 1
+          fi
           echo "NSBonjourServices present in $APP"
 
       - name: Collect dmg
