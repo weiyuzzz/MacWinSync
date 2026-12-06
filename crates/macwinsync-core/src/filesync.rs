@@ -364,6 +364,23 @@ impl FileEngine {
         self.tombstones = tombstones;
     }
 
+    /// Drop tombstones for files that exist again under the sync
+    /// root (Phase 0, Issue #3). Returns how many were pruned.
+    ///
+    /// This is the same rule the scanner already applies in
+    /// `on_local_scan` (a reappearing file clears its tombstone) —
+    /// the startup pass just applies it before the first scan, so a
+    /// file recreated between the last scan and a crash does not
+    /// stay tombstoned. Only the safe case is pruned: a tombstone
+    /// whose path is not a valid rel path, or whose file is still
+    /// absent, is kept.
+    pub fn prune_stale_tombstones(&mut self) -> usize {
+        let before = self.tombstones.len();
+        self.tombstones
+            .retain(|path, _| !validate_rel_path(path) || !self.root.join(path).is_file());
+        before - self.tombstones.len()
+    }
+
     /// Feed a fresh scan. Returns local changes: new/modified files
     /// to push, and vanished files to tombstone + delete remotely.
     /// A vanished file that reappears clears its tombstone.
@@ -599,6 +616,33 @@ impl FileEngine {
     }
 }
 
+/// Delete orphaned incoming-transfer temp files (`.part`) left by a
+/// crashed or interrupted run (Phase 0, Issue #3). Returns how many
+/// files were removed.
+///
+/// Safe to delete: a `.part` file is an unrenamed incoming transfer
+/// with no persistent index — the next manifest exchange
+/// re-downloads the file from scratch. Call only at startup, before
+/// any transfer thread runs: a live transfer's `.part` is
+/// indistinguishable from an orphaned one. Files that are not
+/// `*.part`, and a missing tmp dir, are left alone; errors are
+/// swallowed per file.
+pub fn cleanup_stale_parts(root: &Path) -> usize {
+    let dir = root.join(FILE_TMP_DIR);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "part") && std::fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,5 +811,39 @@ mod tests {
             DeleteOutcome::Deleted
         );
         assert!(!root.join("k.txt").exists());
+    }
+
+    #[test]
+    fn cleanup_stale_parts_removes_only_part_files() {
+        let root = tmp_root();
+        let tmp = root.join(FILE_TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("peer-0123456789abcdef.part"), b"partial").unwrap();
+        std::fs::write(tmp.join("peer-fedcba9876543210.part"), b"partial").unwrap();
+        std::fs::write(tmp.join("keep.txt"), b"not a transfer").unwrap();
+        assert_eq!(cleanup_stale_parts(&root), 2);
+        assert!(!tmp.join("peer-0123456789abcdef.part").exists());
+        assert!(!tmp.join("peer-fedcba9876543210.part").exists());
+        assert!(tmp.join("keep.txt").exists());
+        // Second run: nothing left to remove.
+        assert_eq!(cleanup_stale_parts(&root), 0);
+    }
+
+    #[test]
+    fn cleanup_stale_parts_missing_tmp_dir_is_zero() {
+        let root = tmp_root();
+        assert_eq!(cleanup_stale_parts(&root), 0);
+    }
+
+    #[test]
+    fn prune_stale_tombstones_drops_recreated_files_only() {
+        let root = tmp_root();
+        write_file(&root, "back.txt", "recreated after a crash");
+        let mut eng = FileEngine::new(root);
+        eng.tombstones.insert("back.txt".to_string(), 1000);
+        eng.tombstones.insert("gone.txt".to_string(), 1000);
+        assert_eq!(eng.prune_stale_tombstones(), 1);
+        assert!(!eng.tombstones().contains_key("back.txt"));
+        assert!(eng.tombstones().contains_key("gone.txt"));
     }
 }

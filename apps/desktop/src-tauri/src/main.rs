@@ -19,8 +19,8 @@ use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
 use macwinsync_core::discovery::{Discovery, DiscoveryEvent};
 use macwinsync_core::filesync::{
-    scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine, LocalChange, MetaDecision,
-    RemoteAction,
+    cleanup_stale_parts, scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine,
+    LocalChange, MetaDecision, RemoteAction,
 };
 use macwinsync_core::history::{
     record as record_history_entry, HistoryEntry, HistoryKind, HistorySource,
@@ -43,7 +43,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -57,6 +57,122 @@ use tauri::{AppHandle, Manager, State, WebviewWindowBuilder};
 /// for terminal launches.
 fn diag(msg: impl std::fmt::Display) {
     let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
+/// Lock a mutex, recovering from poisoning instead of panicking
+/// (Phase 0, Issue #3).
+///
+/// A thread that panics while holding a `Mutex` poisons it, and the
+/// old `.lock().unwrap()` then panicked in every other thread that
+/// touched the same lock — one thread's panic cascaded into a
+/// whole-app crash. Recovering with `into_inner()` is safe here:
+/// the guarded values (peer maps, engines, log ring, history) are
+/// rebuilt from the next scan / manifest / message, and a partially
+/// written entry is at worst one stale line. The recovery is logged
+/// once, at warn, to the file log so a poisoned lock stays visible
+/// in diagnostics instead of silent.
+///
+/// Deadlock note: on the success path this takes no other lock. On
+/// the poison path it only writes to the file logger, whose own
+/// mutex already recovers with `unwrap_or_else(|e| e.into_inner())`
+/// — and the file-logger lock is never held while an AppState lock
+/// is taken, so lock ordering is unchanged from the old code.
+///
+/// `parking_lot` was considered and rejected for this fix: it is a
+/// new dependency and would change lock semantics for every lock in
+/// the app at once. The helper keeps the change reviewable and
+/// confined to the 75 call sites that used to unwrap.
+fn lock_or_recover<'a, T>(
+    mutex: &'a Mutex<T>,
+    what: &str,
+    logger: &FileLogger,
+) -> MutexGuard<'a, T> {
+    match mutex.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            logger.write_line(&format!(
+                "[{}] [warn] mutex poisoned ({}), recovering",
+                macwinsync_core::now_ms(),
+                what
+            ));
+            poisoned.into_inner()
+        }
+    }
+}
+
+/// Install a panic hook that records the panic in the file log
+/// (Phase 0, Issue #3). A GUI app has no visible stdout, so without
+/// this a background thread dying was silent — the tray icon stayed
+/// up while sync had stopped. The hook only touches the file
+/// logger, never an AppState lock, so it is safe to run on a thread
+/// that panicked while holding one. Call once, before any thread
+/// spawns; the logger must outlive the process, hence the `Arc`.
+fn install_panic_hook(logger: Arc<FileLogger>) {
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let message = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "unknown panic".to_string()
+        };
+        let location = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "?".to_string());
+        let line = format!(
+            "[{}] [error] panic in thread {name} at {location}: {message}",
+            macwinsync_core::now_ms()
+        );
+        diag(&line);
+        logger.write_line(&line);
+    }));
+}
+
+/// Show a startup-failure dialog (Phase 0, Issue #3). Same
+/// platform pattern as `show_already_running_dialog`: native dialog
+/// on macOS/Windows, stderr on anything else. Best-effort; errors
+/// ignored.
+fn show_startup_error_dialog(msg: &str) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(format!(
+                "display dialog \"{msg}\" buttons {{\"OK\"}} default button \"OK\" with title \"MacWinSync\""
+            ))
+            .status();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("powershell")
+            .arg("-Command")
+            .arg(format!(
+                "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('{msg}', 'MacWinSync')"
+            ))
+            .status();
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        diag(format!("MacWinSync: {msg}"));
+    }
+}
+
+/// Fail startup gracefully (Phase 0, Issue #3): record the reason in
+/// the file log, show the user a dialog, and exit cleanly — instead
+/// of the old `.expect(...)` panic, which crashed with no
+/// explanation a GUI user could see.
+fn fail_startup(logger: &FileLogger, msg: &str) -> ! {
+    let line = format!(
+        "[{}] [error] startup failed: {msg}",
+        macwinsync_core::now_ms()
+    );
+    diag(&line);
+    logger.write_line(&line);
+    show_startup_error_dialog(msg);
+    std::process::exit(1);
 }
 
 /// Cap on simultaneous sync connections (finding 7).
@@ -181,6 +297,11 @@ struct Status {
     /// Diagnostic only since v0.3.0: the status text keys off the
     /// recency-based `connected` flag per device, not this count.
     connections: usize,
+    /// Whether the durable file log opened (Phase 0, Issue #3).
+    /// False means diagnostics live only in the 200-entry in-app
+    /// ring — the status window says so instead of silently
+    /// showing an empty log path.
+    log_file_enabled: bool,
 }
 
 /// Read + Write as a single trait: a trait object allows only one
@@ -406,8 +527,10 @@ struct AppState {
     /// file scanner (local changes, manifests) and the reader threads
     /// (FileRequest replies, DeleteRemote). Consumer: sender worker.
     file_tx: std::sync::mpsc::Sender<(String, Envelope)>,
-    /// Rotating log file on disk (C8).
-    file_logger: FileLogger,
+    /// Rotating log file on disk (C8). Shared (`Arc`) so the panic
+    /// hook installed in `main()` can write to it before the state
+    /// exists (Phase 0, Issue #3).
+    file_logger: Arc<FileLogger>,
     /// File-sync capability per peer id, learned from Hello caps and
     /// file envelopes (A1). File traffic is gated on this.
     peer_file_caps: Mutex<HashMap<String, PeerFileCaps>>,
@@ -432,7 +555,7 @@ struct AppState {
 
 impl AppState {
     fn is_paused(&self) -> bool {
-        self.engine.lock().unwrap().is_paused()
+        lock_or_recover(&self.engine, "engine", &self.file_logger).is_paused()
     }
 
     /// Append a line to the in-app log (oldest drops off past the cap)
@@ -440,7 +563,7 @@ impl AppState {
     fn push_log(&self, level: &str, message: String) {
         let ts_ms = macwinsync_core::now_ms();
         {
-            let mut logs = self.logs.lock().unwrap();
+            let mut logs = lock_or_recover(&self.logs, "logs", &self.file_logger);
             logs.push_back(LogEntry {
                 ts_ms,
                 level: level.to_string(),
@@ -459,7 +582,7 @@ impl AppState {
     /// connections at once, inbound + outbound).
     fn mark_peer_live(&self, peer_id: &str) {
         let first = {
-            let mut live = self.peer_live.lock().unwrap();
+            let mut live = lock_or_recover(&self.peer_live, "peer_live", &self.file_logger);
             let n = live.entry(peer_id.to_string()).or_insert(0);
             *n += 1;
             *n == 1
@@ -473,7 +596,7 @@ impl AppState {
     /// Logs only on the 1 -> 0 transition.
     fn unmark_peer_live(&self, peer_id: &str) {
         let gone = {
-            let mut live = self.peer_live.lock().unwrap();
+            let mut live = lock_or_recover(&self.peer_live, "peer_live", &self.file_logger);
             match live.get_mut(peer_id) {
                 Some(n) => {
                     *n = n.saturating_sub(1);
@@ -517,7 +640,7 @@ impl AppState {
     /// last-seen on success.
     fn register_conn(&self, peer_id: &str, conn: SharedConn) -> bool {
         {
-            let mut conns = self.conns.lock().unwrap();
+            let mut conns = lock_or_recover(&self.conns, "conns", &self.file_logger);
             if conns.contains_key(peer_id) {
                 return false;
             }
@@ -532,14 +655,16 @@ impl AppState {
     }
 
     fn get_conn(&self, peer_id: &str) -> Option<SharedConn> {
-        self.conns.lock().unwrap().get(peer_id).cloned()
+        lock_or_recover(&self.conns, "conns", &self.file_logger)
+            .get(peer_id)
+            .cloned()
     }
 
     /// Drop the registered connection, but only if it is still the one
     /// in the map (a newer connection may have replaced it).
     fn drop_conn(&self, peer_id: &str, conn: &SharedConn) {
         let removed = {
-            let mut conns = self.conns.lock().unwrap();
+            let mut conns = lock_or_recover(&self.conns, "conns", &self.file_logger);
             let same = conns
                 .get(peer_id)
                 .map(|c| Arc::ptr_eq(c, conn))
@@ -565,12 +690,19 @@ impl AppState {
             // Same for image capability (v0.4): a v0.3.4 peer
             // re-connecting must not be sent ClipboardImage envelopes
             // it parses as Unknown and drops.
-            self.peer_file_caps.lock().unwrap().remove(peer_id);
-            self.peer_image_caps.lock().unwrap().remove(peer_id);
+            lock_or_recover(&self.peer_file_caps, "peer_file_caps", &self.file_logger)
+                .remove(peer_id);
+            lock_or_recover(&self.peer_image_caps, "peer_image_caps", &self.file_logger)
+                .remove(peer_id);
             // And the warn-once flag with it, so the next
             // connection warns again if the peer still cannot
             // receive images (review S7).
-            self.image_drop_warned.lock().unwrap().remove(peer_id);
+            lock_or_recover(
+                &self.image_drop_warned,
+                "image_drop_warned",
+                &self.file_logger,
+            )
+            .remove(peer_id);
         }
     }
 
@@ -613,14 +745,19 @@ impl AppState {
         // A fresh Hello means a fresh connection: the warn-once flag
         // resets so a peer that still cannot receive images warns
         // again (review S7).
-        self.image_drop_warned.lock().unwrap().remove(peer_id);
+        lock_or_recover(
+            &self.image_drop_warned,
+            "image_drop_warned",
+            &self.file_logger,
+        )
+        .remove(peer_id);
     }
 
     /// Record one clipboard history entry (v0.4): newest first, caps
     /// enforced by `history::record`, persisted to history.json.
     /// A failed save is logged, not fatal — history is a convenience.
     fn record_history(&self, entry: HistoryEntry) {
-        let mut history = self.history.lock().unwrap();
+        let mut history = lock_or_recover(&self.history, "history", &self.file_logger);
         record_history_entry(&mut history, entry);
         let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
         drop(history);
@@ -668,7 +805,7 @@ impl AppState {
             return;
         }
         let (entries, tombs) = {
-            let eng = self.file_engine.lock().unwrap();
+            let eng = lock_or_recover(&self.file_engine, "file_engine", &self.file_logger);
             (eng.local_manifest(), eng.tombstones().clone())
         };
         let now = macwinsync_core::now_ms();
@@ -697,7 +834,8 @@ impl AppState {
     /// Record a clipboard sync (status window + log), both directions.
     fn record_sync_sent(&self, peer_id: &str) {
         let now = macwinsync_core::now_ms();
-        *self.last_sync.lock().unwrap() = (now, "sent".to_string());
+        *lock_or_recover(&self.last_sync, "last_sync", &self.file_logger) =
+            (now, "sent".to_string());
         self.peer_last_sync
             .lock()
             .unwrap()
@@ -710,7 +848,8 @@ impl AppState {
 
     fn record_sync_received(&self, peer_id: &str) {
         let now = macwinsync_core::now_ms();
-        *self.last_sync.lock().unwrap() = (now, "received".to_string());
+        *lock_or_recover(&self.last_sync, "last_sync", &self.file_logger) =
+            (now, "received".to_string());
         self.peer_last_sync
             .lock()
             .unwrap()
@@ -789,13 +928,26 @@ fn same_subnet24(a: IpAddr, b: IpAddr) -> bool {
 async fn get_status(app: AppHandle) -> Result<Status, String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     let now = macwinsync_core::now_ms();
-    let seconds_left = state.pairing_open_until.lock().unwrap().saturating_sub(now) / 1000;
-    let peers = state.peers.lock().unwrap().clone();
-    let live = state.peer_live.lock().unwrap().clone();
-    let probes = state.peer_probe.lock().unwrap().clone();
-    let peer_syncs = state.peer_last_sync.lock().unwrap().clone();
-    let (last_sync_ms, last_sync_kind) = state.last_sync.lock().unwrap().clone();
-    let activity = state.peer_last_activity.lock().unwrap().clone();
+    let seconds_left = lock_or_recover(
+        &state.pairing_open_until,
+        "pairing_open_until",
+        &state.file_logger,
+    )
+    .saturating_sub(now)
+        / 1000;
+    let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
+    let live = lock_or_recover(&state.peer_live, "peer_live", &state.file_logger).clone();
+    let probes = lock_or_recover(&state.peer_probe, "peer_probe", &state.file_logger).clone();
+    let peer_syncs =
+        lock_or_recover(&state.peer_last_sync, "peer_last_sync", &state.file_logger).clone();
+    let (last_sync_ms, last_sync_kind) =
+        lock_or_recover(&state.last_sync, "last_sync", &state.file_logger).clone();
+    let activity = lock_or_recover(
+        &state.peer_last_activity,
+        "peer_last_activity",
+        &state.file_logger,
+    )
+    .clone();
     // The one real LAN address (default-route interface), if known.
     let primary = macwinsync_core::discovery::primary_local_ip();
     // Hoist every MutexGuard-derived value into a plain local BEFORE
@@ -804,8 +956,11 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     // borrowing `state` when the async future drops it — E0597. A
     // `let` drops the guard at the end of its own statement, so the
     // struct below only holds owned values.
-    let files_synced = state.file_engine.lock().unwrap().files_synced;
-    let file_count = state.file_engine.lock().unwrap().local_manifest().len();
+    let files_synced =
+        lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).files_synced;
+    let file_count = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .local_manifest()
+        .len();
     // App version from the Tauri config (tauri.conf.json), the single
     // source of truth for releases — NOT the Cargo workspace version
     // (0.1.0) and NOT a hardcoded string in the frontend.
@@ -887,6 +1042,7 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         connections: state.sync_connections.load(Ordering::SeqCst),
         sync_folder,
         auto_start,
+        log_file_enabled: state.file_logger.is_enabled(),
     })
 }
 
@@ -899,7 +1055,10 @@ async fn get_logs(app: AppHandle) -> Result<Vec<LogEntry>, String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     // Same hoisting as get_status (CI #63): the guard must be dropped
     // before the return expression, not inside it.
-    let logs = state.logs.lock().unwrap().iter().cloned().collect();
+    let logs = lock_or_recover(&state.logs, "logs", &state.file_logger)
+        .iter()
+        .cloned()
+        .collect();
     Ok(logs)
 }
 
@@ -907,7 +1066,7 @@ async fn get_logs(app: AppHandle) -> Result<Vec<LogEntry>, String> {
 /// never the log file on disk — the file is the durable record.
 #[tauri::command]
 fn clear_logs(state: State<'_, Arc<AppState>>) {
-    state.logs.lock().unwrap().clear();
+    lock_or_recover(&state.logs, "logs", &state.file_logger).clear();
 }
 
 /// Absolute path of the durable log file ("" when logging is disabled).
@@ -967,7 +1126,7 @@ fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     // Take the connection out of the map and replace its stream with a
     // dead one: dropping the original shuts the socket down.
-    let live = state.conns.lock().unwrap().remove(&id);
+    let live = lock_or_recover(&state.conns, "conns", &state.file_logger).remove(&id);
     if let Some(conn) = live {
         if let Ok(mut guard) = conn.lock() {
             let dead: Box<dyn ReadWrite + Send> = Box::new(ClosedStream);
@@ -976,10 +1135,15 @@ fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
         }
         state.unmark_peer_live(&id);
     }
-    state.peers.lock().unwrap().remove(&id);
-    state.peer_live.lock().unwrap().remove(&id);
-    state.peer_file_caps.lock().unwrap().remove(&id);
-    state.peer_image_caps.lock().unwrap().remove(&id);
+    lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&id);
+    lock_or_recover(&state.peer_live, "peer_live", &state.file_logger).remove(&id);
+    lock_or_recover(&state.peer_file_caps, "peer_file_caps", &state.file_logger).remove(&id);
+    lock_or_recover(
+        &state.peer_image_caps,
+        "peer_image_caps",
+        &state.file_logger,
+    )
+    .remove(&id);
     state.store.remove_paired(&id).map_err(|e| e.to_string())?;
     state.push_log("info", format!("removed paired device {}", short_id(&id)));
     Ok(())
@@ -1040,7 +1204,7 @@ async fn get_history(app: AppHandle) -> Result<Vec<HistoryEntryView>, String> {
 /// persisted history.json. The clipboard itself is untouched.
 #[tauri::command]
 fn clear_history(state: State<'_, Arc<AppState>>) {
-    state.history.lock().unwrap().clear();
+    lock_or_recover(&state.history, "history", &state.file_logger).clear();
     let _ = state.store.save_history(&[]);
     state.push_log("info", "clipboard history cleared".to_string());
 }
@@ -1068,7 +1232,7 @@ fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), Stri
         HistoryKind::Text => {
             let text = entry.text.clone().unwrap_or_default();
             clipboard.set_text(&text).map_err(|e| e.to_string())?;
-            state.engine.lock().unwrap().replay_text(&text, now);
+            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_text(&text, now);
         }
         HistoryKind::Image => {
             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -1076,7 +1240,7 @@ fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), Stri
             let png = B64.decode(&b64).map_err(|e| e.to_string())?;
             let img = decode_png(&png).map_err(|e| e.to_string())?;
             clipboard.set_image(img).map_err(|e| e.to_string())?;
-            state.engine.lock().unwrap().replay_image(&png, now);
+            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_image(&png, now);
         }
     }
     Ok(())
@@ -1361,7 +1525,9 @@ fn apply_auto_start(
         .store
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
-    if let Some(item) = state.autostart_item.lock().unwrap().as_ref() {
+    if let Some(item) =
+        lock_or_recover(&state.autostart_item, "autostart_item", &state.file_logger).as_ref()
+    {
         let _ = item.set_text(autostart_menu_label(enabled));
     }
     state.push_log(
@@ -1449,10 +1615,10 @@ fn apply_sync_folder(state: &Arc<AppState>, path: PathBuf) -> Result<String, Str
         .store
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
-    *state.sync_folder.lock().unwrap() = path.clone();
+    *lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger) = path.clone();
     // The file engine follows the folder: manifests and transfers
     // reset, the next scan rebuilds from the new location.
-    state.file_engine.lock().unwrap().set_root(path.clone());
+    lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).set_root(path.clone());
     state.push_log("info", format!("sync folder changed to {}", path.display()));
     Ok(path.to_string_lossy().into_owned())
 }
@@ -1466,7 +1632,7 @@ fn set_paused(app: AppHandle, state: State<'_, Arc<AppState>>, paused: bool) {
 /// the pause came from the tray menu or the status window (NEW-6).
 fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool) {
     {
-        let mut engine = state.engine.lock().unwrap();
+        let mut engine = lock_or_recover(&state.engine, "engine", &state.file_logger);
         if paused {
             engine.pause();
         } else {
@@ -1481,7 +1647,9 @@ fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool) {
             "sync resumed".to_string()
         },
     );
-    if let Some(item) = state.pause_item.lock().unwrap().as_ref() {
+    if let Some(item) =
+        lock_or_recover(&state.pause_item, "pause_item", &state.file_logger).as_ref()
+    {
         let _ = item.set_text(if paused { "Resume sync" } else { "Pause sync" });
     }
     if let Some(t) = app.tray_by_id("main") {
@@ -1499,9 +1667,17 @@ fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool) {
 fn allow_pairing(state: State<'_, Arc<AppState>>) -> String {
     let code = PairingCode::generate();
     let code_str = code.as_str().to_string();
-    *state.pairing_code.lock().unwrap() = code;
-    *state.pairing_open_until.lock().unwrap() = macwinsync_core::now_ms() + 60_000;
-    *state.pairing_failures.lock().unwrap() = 0;
+    *lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger) = code;
+    *lock_or_recover(
+        &state.pairing_open_until,
+        "pairing_open_until",
+        &state.file_logger,
+    ) = macwinsync_core::now_ms() + 60_000;
+    *lock_or_recover(
+        &state.pairing_failures,
+        "pairing_failures",
+        &state.file_logger,
+    ) = 0;
     state.push_log("info", "pairing window opened (60s)".to_string());
     code_str
 }
@@ -1510,10 +1686,18 @@ fn allow_pairing(state: State<'_, Arc<AppState>>) -> String {
 /// (NEW-5: never display a dead code as if it were valid).
 #[tauri::command]
 fn show_pairing_code(state: State<'_, Arc<AppState>>) -> String {
-    if macwinsync_core::now_ms() >= *state.pairing_open_until.lock().unwrap() {
+    if macwinsync_core::now_ms()
+        >= *lock_or_recover(
+            &state.pairing_open_until,
+            "pairing_open_until",
+            &state.file_logger,
+        )
+    {
         return String::new();
     }
-    state.pairing_code.lock().unwrap().as_str().to_string()
+    lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger)
+        .as_str()
+        .to_string()
 }
 
 /// Initiate pairing with a peer: send the code shown on the peer's
@@ -1578,7 +1762,8 @@ fn probe_all(state: &Arc<AppState>) {
     }
     let peers = state.store.load_paired().unwrap_or_default();
     for peer in &peers {
-        let live = state.peer_live.lock().unwrap().contains_key(&peer.id);
+        let live = lock_or_recover(&state.peer_live, "peer_live", &state.file_logger)
+            .contains_key(&peer.id);
         let reachable = live || probe_peer(state, &peer.id);
         let prev = state
             .peer_probe
@@ -1610,7 +1795,7 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     // transition once (warn) — a warn per attempt would re-spam the
     // 200-entry ring. The reason is still in the file log and the
     // log viewer when diagnosing an offline peer.
-    let addrs = match state.peers.lock().unwrap().get(peer_id) {
+    let addrs = match lock_or_recover(&state.peers, "peers", &state.file_logger).get(peer_id) {
         Some(a) if !a.is_empty() => a.clone(),
         _ => {
             // v0.4.2: discovery is only the primary source. It can be
@@ -1778,7 +1963,11 @@ fn main() {
     prevent_app_nap();
     // File logger (C8): initialise before the single-instance guard
     // so a bind retry is recorded in the file log too.
-    let file_logger = FileLogger::new();
+    let file_logger = Arc::new(FileLogger::new());
+    // Panic hook (Phase 0, Issue #3): install before any thread
+    // spawns, so a background thread dying is recorded in the file
+    // log instead of vanishing silently.
+    install_panic_hook(file_logger.clone());
     if !file_logger.is_enabled() {
         diag("MacWinSync: file logging disabled (could not open log file)");
     }
@@ -1790,10 +1979,25 @@ fn main() {
     let pairing_listener = bind_with_retry(PAIRING_PORT, &file_logger);
     let name = default_device_name();
     let store = Store::new(macwinsync_core::device::data_dir());
-    let identity = store
-        .identity_or_create(&name)
-        .expect("failed to load/create device identity");
-    let sync_folder = ensure_sync_folder_for(&store).expect("failed to create sync folder");
+    // Startup failures (Phase 0, Issue #3): the old `.expect(...)`
+    // panicked with no explanation a GUI user could see. Fail
+    // gracefully instead: log it, show a dialog, exit cleanly.
+    let identity = match store.identity_or_create(&name) {
+        Ok(id) => id,
+        Err(e) => fail_startup(
+            &file_logger,
+            &format!("Could not load or create the device identity ({e}). Check the app data folder and try again."),
+        ),
+    };
+    let sync_folder = match ensure_sync_folder_for(&store) {
+        Ok(folder) => folder,
+        Err(e) => fail_startup(
+            &file_logger,
+            &format!(
+                "Could not create the sync folder ({e}). Check the folder setting and try again."
+            ),
+        ),
+    };
     // No console any more: record the startup banner in the durable log.
     file_logger.write_line(&format!(
         "[{}] [info] sync folder {}",
@@ -1804,6 +2008,9 @@ fn main() {
     // produce file envelopes; the sender worker consumes them.
     let (file_tx, file_rx) = std::sync::mpsc::channel::<(String, Envelope)>();
 
+    // Keep a logger handle for the run-error path below: the
+    // state's copy moves into the Tauri builder.
+    let startup_logger = file_logger.clone();
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
@@ -1847,9 +2054,34 @@ fn main() {
     // before the tray menu is built, so its label starts correct.
     sync_autostart_on_startup(&state);
     // Restore delete tombstones from the previous run.
+    let mut tombstone_count = 0usize;
     if let Ok(tombs) = store.load_tombstones() {
-        state.file_engine.lock().unwrap().set_tombstones(tombs);
+        tombstone_count = tombs.len();
+        lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+            .set_tombstones(tombs);
     }
+    // Crash-residue cleanup (Phase 0, Issue #3): orphaned `.part`
+    // files are unrenamed incoming transfers with no persistent
+    // index, so they are safe to delete — but only here, at startup,
+    // before any transfer thread runs. Tombstones are pruned only
+    // by the safe rule in `prune_stale_tombstones` (file exists
+    // again under the sync root); anything else is kept and only
+    // counted, never deleted on a guess.
+    let parts_removed = cleanup_stale_parts(&sync_folder);
+    let stale_tombstones = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .prune_stale_tombstones();
+    if stale_tombstones > 0 {
+        let tombs = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+            .tombstones()
+            .clone();
+        let _ = store.save_tombstones(&tombs);
+    }
+    state.push_log(
+        "info",
+        format!(
+            "startup cleanup: restored {tombstone_count} delete tombstone(s), removed {parts_removed} orphaned transfer file(s), pruned {stale_tombstones} stale tombstone(s)"
+        ),
+    );
     state.push_log(
         "info",
         format!(
@@ -1867,7 +2099,7 @@ fn main() {
     // only way the dialer ever learns where the peer is.
     {
         let paired = store.load_paired().unwrap_or_default();
-        let mut table = state.peers.lock().unwrap();
+        let mut table = lock_or_recover(&state.peers, "peers", &state.file_logger);
         let mut seeded = 0usize;
         for peer in &paired {
             let addrs: Vec<SocketAddr> = peer
@@ -1909,7 +2141,7 @@ fn main() {
         });
     }
 
-    tauri::Builder::default()
+    let run_result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
@@ -1988,7 +2220,8 @@ fn main() {
 
             // Keep the pause item so its label can flip to "Resume sync".
             let state: State<'_, Arc<AppState>> = app.state();
-            *state.pause_item.lock().unwrap() = Some(pause_item);
+            *lock_or_recover(&state.pause_item, "pause_item", &state.file_logger) =
+                Some(pause_item);
             // Same for auto-start: label reflects the synced preference.
             let _ = autostart_item.set_text(autostart_menu_label(
                 state
@@ -1997,7 +2230,8 @@ fn main() {
                     .map(|s| s.auto_start)
                     .unwrap_or(false),
             ));
-            *state.autostart_item.lock().unwrap() = Some(autostart_item);
+            *lock_or_recover(&state.autostart_item, "autostart_item", &state.file_logger) =
+                Some(autostart_item);
             Ok(())
         })
         .on_menu_event(move |app, event| match event.id.as_ref() {
@@ -2044,7 +2278,8 @@ fn main() {
             }
             "folder" => {
                 let state: State<'_, Arc<AppState>> = app.state();
-                let path = state.sync_folder.lock().unwrap().clone();
+                let path =
+                    lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger).clone();
                 #[cfg(target_os = "macos")]
                 let _ = std::process::Command::new("open").arg(&path).spawn();
                 #[cfg(target_os = "windows")]
@@ -2055,8 +2290,12 @@ fn main() {
             "quit" => app.exit(0),
             _ => {}
         })
-        .run(tauri::generate_context!())
-        .expect("failed to run MacWinSync");
+        .run(tauri::generate_context!());
+    // Startup failure (Phase 0, Issue #3): the old `.expect(...)`
+    // panicked with no explanation a GUI user could see.
+    if let Err(e) = run_result {
+        fail_startup(&startup_logger, &format!("MacWinSync failed to start: {e}"));
+    }
 }
 
 /// Clipboard watcher: polls the OS clipboard and feeds the engine; emitted
@@ -2068,7 +2307,7 @@ fn spawn_sync_loop(
     sync_listener: TcpListener,
 ) {
     let (tx, rx) = std::sync::mpsc::channel::<Envelope>();
-    *state.send_tx.lock().unwrap() = Some(tx.clone());
+    *lock_or_recover(&state.send_tx, "send_tx", &state.file_logger) = Some(tx.clone());
     spawn_sender_worker(state.clone(), rx, file_rx);
     // The watcher thread gets its own Arc clone: the closure moves
     // what it captures, and `state` is still needed below for the
@@ -2145,7 +2384,13 @@ fn spawn_sync_loop(
                             );
                         } else {
                             let hash = hash_bytes(&png);
-                            if !watcher_state.engine.lock().unwrap().is_known(&hash, now) {
+                            if !lock_or_recover(
+                                &watcher_state.engine,
+                                "engine",
+                                &watcher_state.file_logger,
+                            )
+                            .is_known(&hash, now)
+                            {
                                 watcher_state
                                     .engine
                                     .lock()
@@ -2175,7 +2420,9 @@ fn spawn_sync_loop(
             if text_changed && !image_queued {
                 if let Some(text) = &current_text {
                     let hash = hash_text(text);
-                    if !watcher_state.engine.lock().unwrap().is_known(&hash, now) {
+                    if !lock_or_recover(&watcher_state.engine, "engine", &watcher_state.file_logger)
+                        .is_known(&hash, now)
+                    {
                         watcher_state
                             .engine
                             .lock()
@@ -2195,7 +2442,8 @@ fn spawn_sync_loop(
             }
             let env = {
                 let now = macwinsync_core::now_ms();
-                watcher_state.engine.lock().unwrap().poll(now)
+                lock_or_recover(&watcher_state.engine, "engine", &watcher_state.file_logger)
+                    .poll(now)
             };
             if let Some(env) = env {
                 if tx.send(env).is_err() {
@@ -2323,7 +2571,11 @@ fn spawn_sender_worker(
                     .lock()
                     .unwrap()
                     .retain(|id| ids.contains(id.as_str()));
-                let conn_ids: Vec<String> = state.conns.lock().unwrap().keys().cloned().collect();
+                let conn_ids: Vec<String> =
+                    lock_or_recover(&state.conns, "conns", &state.file_logger)
+                        .keys()
+                        .cloned()
+                        .collect();
                 for id in conn_ids {
                     if !ids.contains(id.as_str()) {
                         if let Some(c) = state.get_conn(&id) {
@@ -2351,12 +2603,16 @@ fn spawn_sender_worker(
                 }
             }
             let now = macwinsync_core::now_ms();
-            let peers = state.peers.lock().unwrap().clone();
+            let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
             // Heartbeat (B4): keep idle connections alive and prove
             // both directions still work. One Ping per peer every
             // HEARTBEAT_INTERVAL_MS, only when no Ping is already
             // queued for that peer.
-            let live_peers: Vec<String> = state.conns.lock().unwrap().keys().cloned().collect();
+            let live_peers: Vec<String> =
+                lock_or_recover(&state.conns, "conns", &state.file_logger)
+                    .keys()
+                    .cloned()
+                    .collect();
             for peer_id in live_peers {
                 let last_ping = last_ping_ms.get(&peer_id).copied().unwrap_or(0);
                 if now.saturating_sub(last_ping) < HEARTBEAT_INTERVAL_MS {
@@ -2418,7 +2674,8 @@ fn spawn_sender_worker(
                             None => {
                                 // Stale address? Drop it so the next attempt
                                 // retries after re-discovery (finding 12).
-                                state.peers.lock().unwrap().remove(&peer_id);
+                                lock_or_recover(&state.peers, "peers", &state.file_logger)
+                                    .remove(&peer_id);
                                 next_attempt
                                     .insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
                                 continue;
@@ -2763,7 +3020,9 @@ fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry) {
     }
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
     let now = macwinsync_core::now_ms();
-    let root = state.file_engine.lock().unwrap().root().to_path_buf();
+    let root = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .root()
+        .to_path_buf();
     let tx = &state.file_tx;
     if tx
         .send((
@@ -2822,7 +3081,8 @@ fn spawn_file_scanner(state: Arc<AppState>) {
                 continue;
             }
             let now = macwinsync_core::now_ms();
-            let root = state.sync_folder.lock().unwrap().clone();
+            let root =
+                lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger).clone();
             let (manifest, skipped) = match scan_dir(&root, Some(&last_manifest)) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2891,7 +3151,9 @@ fn spawn_file_scanner(state: Arc<AppState>) {
                 }
             }
             // Persist tombstones when they changed.
-            let tombs = state.file_engine.lock().unwrap().tombstones().clone();
+            let tombs = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                .tombstones()
+                .clone();
             if tombs != last_tombstones && state.store.save_tombstones(&tombs).is_ok() {
                 last_tombstones = tombs;
             }
@@ -2928,7 +3190,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
         };
         loop {
             let env = {
-                let mut guard = conn.lock().unwrap();
+                let mut guard = lock_or_recover(&conn, "connection", &state.file_logger);
                 recv_envelope(&mut *guard)
             };
             match env {
@@ -2947,7 +3209,11 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                     // manifest — this is how a v0.2 peer that sent
                     // its manifest first gets ours back.
                     let became_capable = if env.is_file_type() {
-                        let mut caps = state.peer_file_caps.lock().unwrap();
+                        let mut caps = lock_or_recover(
+                            &state.peer_file_caps,
+                            "peer_file_caps",
+                            &state.file_logger,
+                        );
                         let entry = caps.entry(peer_id.clone()).or_default();
                         let before = entry.capable();
                         entry.on_envelope(&env);
@@ -2986,7 +3252,9 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                             state.note_peer_hello(&peer_id, env.caps());
                         }
                         MessageType::ClipboardText | MessageType::ClipboardImage => {
-                            let applied = state.engine.lock().unwrap().on_remote(&env, now);
+                            let applied =
+                                lock_or_recover(&state.engine, "engine", &state.file_logger)
+                                    .on_remote(&env, now);
                             if let Some(applied) = applied {
                                 match applied {
                                     AppliedClipboard::Text(text) => {
@@ -3085,7 +3353,12 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                         }
                         MessageType::FileRequest if !state.is_paused() => {
                             if let Some(path) = &env.path {
-                                let entry = state.file_engine.lock().unwrap().on_file_request(path);
+                                let entry = lock_or_recover(
+                                    &state.file_engine,
+                                    "file_engine",
+                                    &state.file_logger,
+                                )
+                                .on_file_request(path);
                                 if let Some(entry) = entry {
                                     send_file_to_peer(&state, &peer_id, &entry);
                                 }
@@ -3363,10 +3636,11 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
                             peer.id, peer.name, addr_list
                         ),
                     );
-                    state.peers.lock().unwrap().insert(peer.id, addrs);
+                    lock_or_recover(&state.peers, "peers", &state.file_logger)
+                        .insert(peer.id, addrs);
                 }
                 DiscoveryEvent::Removed(peer_id) => {
-                    state.peers.lock().unwrap().remove(&peer_id);
+                    lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&peer_id);
                 }
             }
         }
@@ -3443,16 +3717,30 @@ fn handle_pairing_connection(
         _ => return,
     };
     let accept = {
-        let code_ok = req.code == state.pairing_code.lock().unwrap().as_str();
-        let window_open = macwinsync_core::now_ms() < *state.pairing_open_until.lock().unwrap();
+        let code_ok = req.code
+            == lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger).as_str();
+        let window_open = macwinsync_core::now_ms()
+            < *lock_or_recover(
+                &state.pairing_open_until,
+                "pairing_open_until",
+                &state.file_logger,
+            );
         window_open && code_ok
     };
     if !accept {
-        let mut failures = state.pairing_failures.lock().unwrap();
+        let mut failures = lock_or_recover(
+            &state.pairing_failures,
+            "pairing_failures",
+            &state.file_logger,
+        );
         *failures += 1;
         if *failures >= MAX_PAIRING_FAILURES {
             // Too many guesses: close the window (finding 4).
-            *state.pairing_open_until.lock().unwrap() = 0;
+            *lock_or_recover(
+                &state.pairing_open_until,
+                "pairing_open_until",
+                &state.file_logger,
+            ) = 0;
         }
     }
     let resp = match handle_pair_request(
@@ -3472,9 +3760,18 @@ fn handle_pairing_connection(
     if accept {
         // Rotate the code after a successful pairing (finding 4) and
         // close the window.
-        *state.pairing_code.lock().unwrap() = PairingCode::generate();
-        *state.pairing_open_until.lock().unwrap() = 0;
-        *state.pairing_failures.lock().unwrap() = 0;
+        *lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger) =
+            PairingCode::generate();
+        *lock_or_recover(
+            &state.pairing_open_until,
+            "pairing_open_until",
+            &state.file_logger,
+        ) = 0;
+        *lock_or_recover(
+            &state.pairing_failures,
+            "pairing_failures",
+            &state.file_logger,
+        ) = 0;
         // v0.3.2: a successful pairing used to leave no log line at
         // all, so a completed pairing was indistinguishable from
         // "nothing ever connected".
@@ -3485,4 +3782,46 @@ fn handle_pairing_connection(
     }
     let _ = stream.write_all((serde_json::to_string(&resp).unwrap() + "\n").as_bytes());
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A disabled file logger for tests: no path, no file handle,
+    /// so `write_line` is a no-op and nothing touches the disk.
+    fn disabled_logger() -> FileLogger {
+        FileLogger {
+            path: PathBuf::new(),
+            file: Mutex::new(None),
+        }
+    }
+
+    /// Issue #3 acceptance, at the helper level: a thread that
+    /// panics while holding the lock must not take the app down
+    /// with it — the next holder recovers the guarded value and a
+    /// warn lands in the file log (here a no-op logger, so only
+    /// the recovery is asserted).
+    #[test]
+    fn lock_or_recover_survives_poisoning() {
+        let logger = disabled_logger();
+        let mutex = Arc::new(Mutex::new(41u32));
+        let holder = mutex.clone();
+        let handle = std::thread::spawn(move || {
+            let mut guard = holder.lock().unwrap();
+            *guard = 42;
+            panic!("simulated holder panic");
+        });
+        assert!(handle.join().is_err());
+        let guard = lock_or_recover(&mutex, "test", &logger);
+        assert_eq!(*guard, 42);
+    }
+
+    #[test]
+    fn lock_or_recover_returns_value_when_unpoisoned() {
+        let logger = disabled_logger();
+        let mutex = Mutex::new("hello".to_string());
+        let guard = lock_or_recover(&mutex, "test", &logger);
+        assert_eq!(*guard, "hello");
+    }
 }
