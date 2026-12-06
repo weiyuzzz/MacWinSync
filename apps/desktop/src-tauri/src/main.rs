@@ -17,7 +17,9 @@
 use macwinsync_core::clipboard::{decode_png, encode_png, Clipboard, SystemClipboard};
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
-use macwinsync_core::discovery::{Discovery, DiscoveryEvent};
+use macwinsync_core::discovery::{
+    addresses_changed, advertise_addresses, Discovery, DiscoveryEvent,
+};
 use macwinsync_core::filesync::{
     cleanup_stale_parts, scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine,
     LocalChange, MetaDecision, RemoteAction,
@@ -37,6 +39,7 @@ use macwinsync_core::transport::{
     connect_tls_timeout, handle_pair_request, peer_fingerprint, pin_peer_from_response,
     recv_envelope, send_envelope, send_pair_request_tls, PairingRequest, PAIRING_PORT, SYNC_PORT,
 };
+use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -230,6 +233,13 @@ const BULK_BUSY_WAIT: Duration = Duration::from_millis(5);
 const WRITE_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Failed pairing attempts before the window is force-closed (finding 4).
 const MAX_PAIRING_FAILURES: u32 = 5;
+/// How long the status window shows "Waking up… reconnecting" after
+/// a wake is detected (Phase 1, #1). The recovery itself (drop conns
+/// -> re-register -> probe) usually finishes in a few seconds; the
+/// window covers a slow probe pass (3 s per address per peer) without
+/// leaving the pill stuck if a probe thread is debounced away. It is
+/// a display window only — recovery does not stop when it expires.
+const RECONNECTING_WINDOW_MS: u64 = 15_000;
 /// Outbox capacity in the sender worker (finding 3).
 const OUTBOX_CAP: usize = 10;
 /// Bulk (file) outbox capacity per peer (v0.2). A 256 MiB file is
@@ -302,6 +312,10 @@ struct Status {
     /// ring — the status window says so instead of silently
     /// showing an empty log path.
     log_file_enabled: bool,
+    /// True while a wake recovery is in progress (Phase 1, #1):
+    /// the status window shows "Waking up… reconnecting" instead
+    /// of a stale Online/Offline.
+    reconnecting: bool,
 }
 
 /// Read + Write as a single trait: a trait object allows only one
@@ -551,6 +565,35 @@ struct AppState {
     /// ms of the last envelope sent to or received from each peer
     /// (B4/B5). Drives the recency-based `connected` flag.
     peer_last_activity: Mutex<HashMap<String, u64>>,
+    /// mDNS discovery session, kept so the wake / network-change
+    /// handlers can re-register it with fresh addresses (Phase 1,
+    /// #1/#2). None when discovery never started.
+    discovery: Mutex<Option<Discovery>>,
+    /// The address set currently advertised via mDNS (Phase 1, #2).
+    /// The network watcher compares fresh enumeration against this;
+    /// a mismatch means the Wi-Fi / DHCP address changed and the
+    /// service must be re-registered.
+    advertised_addrs: Mutex<Vec<IpAddr>>,
+    /// ms until which the status window shows "Waking up…
+    /// reconnecting" (Phase 1, #1). Set by the wake handler; read
+    /// by `get_status`. A deadline, not a flag, so no thread ever
+    /// has to remember to clear it.
+    reconnecting_until_ms: AtomicU64,
+    /// Set by the wake / network-change handlers; the sender worker
+    /// clears its per-peer retry backoff (`next_attempt`) on its
+    /// next iteration (Phase 1, #1/#2). The backoff itself stays
+    /// local to the worker — this flag is the only cross-thread
+    /// signal, so no lock ordering changes.
+    reset_backoff: AtomicBool,
+    /// Set by the wake handler; the file scanner runs a scan
+    /// immediately instead of waiting out its 2 s tick, and forces
+    /// a manifest send (Phase 1, #1).
+    scan_now: AtomicBool,
+    /// Set by the wake handler; the clipboard watcher re-reads the
+    /// clipboard into its baseline without sending, so pre-sleep
+    /// content is not re-sent as if it were a fresh copy
+    /// (Phase 1, #1).
+    rebaseline_clipboard: AtomicBool,
 }
 
 impl AppState {
@@ -703,6 +746,40 @@ impl AppState {
                 &self.file_logger,
             )
             .remove(peer_id);
+        }
+    }
+
+    /// Drop every live sync connection right now (Phase 1, #1/#2).
+    ///
+    /// Wake / network-change recovery must not wait out the 60 s
+    /// read timeout: each connection's stream is replaced with a
+    /// dead one (the `ClosedStream` pattern from `remove_peer`),
+    /// so its reader thread sees EOF and exits promptly, and the
+    /// socket itself is closed when the old stream is dropped.
+    /// Bookkeeping goes through `drop_conn` per peer, so
+    /// `peer_live`, caps and the warn-once flags are cleared
+    /// exactly as on any other disconnect.
+    ///
+    /// Lock order: the conns map is cloned first and its guard
+    /// dropped; each connection lock is then taken on its own
+    /// (never while holding another AppState lock), and `drop_conn`
+    /// takes the map lock after the stream swap. A reader thread
+    /// holds its connection lock for at most `READ_POLL_TIMEOUT`
+    /// (50 ms), so the blocking take below is bounded.
+    fn drop_all_conns(&self) {
+        let conns: Vec<(String, SharedConn)> =
+            lock_or_recover(&self.conns, "conns", &self.file_logger)
+                .iter()
+                .map(|(id, conn)| (id.clone(), conn.clone()))
+                .collect();
+        for (peer_id, conn) in &conns {
+            {
+                let mut guard = lock_or_recover(conn, "connection", &self.file_logger);
+                let dead: Box<dyn ReadWrite + Send> = Box::new(ClosedStream);
+                let old = std::mem::replace(&mut *guard, dead);
+                drop(old);
+            }
+            self.drop_conn(peer_id, conn);
         }
     }
 
@@ -1043,6 +1120,9 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         sync_folder,
         auto_start,
         log_file_enabled: state.file_logger.is_enabled(),
+        // Phase 1, #1: a wake recovery is in progress until the
+        // reconnecting window set by the wake handler expires.
+        reconnecting: now < state.reconnecting_until_ms.load(Ordering::SeqCst),
     })
 }
 
@@ -1736,7 +1816,7 @@ fn request_pairing(
         .lock()
         .unwrap()
         .insert(resp.device_id.clone(), vec![sync_addr]);
-    remember_peer_addrs(state.inner(), &resp.device_id, &[sync_addr]);
+    remember_peer_addr(state.inner(), &resp.device_id, &sync_addr);
     state.push_log(
         "info",
         format!("paired with {} ({})", resp.name, short_id(&resp.device_id)),
@@ -1835,7 +1915,7 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
             return false;
         }
     };
-    let Some(mut stream) = connect_to_peer(state, &config, &addrs) else {
+    let Some((mut stream, ok_addr)) = connect_to_peer(state, &config, &addrs) else {
         // Per-address failures are already logged by connect_to_peer.
         state.push_log("debug", format!("probe {peer_id}: connect failed"));
         return false;
@@ -1847,6 +1927,10 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     let ok = send_envelope(&mut stream, &hello).is_ok();
     if !ok {
         state.push_log("debug", format!("probe {peer_id}: hello send failed"));
+    } else {
+        // The peer answered here — record exactly this address as
+        // proven (Phase 1, #2), so the next dial tries it first.
+        remember_peer_addr(state, peer_id, &ok_addr);
     }
     ok
 }
@@ -2040,6 +2124,14 @@ fn main() {
         peer_image_caps: Mutex::new(HashMap::new()),
         image_drop_warned: Mutex::new(std::collections::HashSet::new()),
         peer_last_activity: Mutex::new(HashMap::new()),
+        discovery: Mutex::new(None),
+        // Seeded with the current addresses; spawn_discovery refreshes
+        // it once the session is up (Phase 1, #2).
+        advertised_addrs: Mutex::new(advertise_addresses()),
+        reconnecting_until_ms: AtomicU64::new(0),
+        reset_backoff: AtomicBool::new(false),
+        scan_now: AtomicBool::new(false),
+        rebaseline_clipboard: AtomicBool::new(false),
         // Clipboard history (v0.4): restore the previous run's list.
         // A corrupt history.json loads as empty (see Store).
         history: Mutex::new(
@@ -2105,7 +2197,7 @@ fn main() {
             let addrs: Vec<SocketAddr> = peer
                 .last_addrs
                 .iter()
-                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                .filter_map(|r| r.addr.parse::<SocketAddr>().ok())
                 .collect();
             if !addrs.is_empty() {
                 table.entry(peer.id.clone()).or_insert(addrs);
@@ -2131,6 +2223,8 @@ fn main() {
     spawn_pairing_listener(state.clone(), pairing_listener);
     // Background: reachability probe every 30 s (connection status).
     spawn_probe_loop(state.clone());
+    // Background: wake + network-change recovery (Phase 1, #1/#2).
+    spawn_network_watcher(state.clone());
     // First probe soon after startup, so device states resolve in
     // ~2 s instead of waiting for the first 30 s tick.
     {
@@ -2328,10 +2422,29 @@ fn spawn_sync_loop(
         // a CPU core. Only a changed image is PNG-encoded, and only
         // once per copy.
         let mut last_image: Option<arboard::ImageData<'static>> = None;
+        // Wake detector (Phase 1, #1): this loop sleeps 300 ms per
+        // pass, so a gap far past that means the machine slept —
+        // the wake recovery runs on the spot. See `wake.rs` for why
+        // this is a clock jump and not a `RunEvent`.
+        let mut wake_detector = WakeDetector::new(WAKE_JUMP_THRESHOLD);
         loop {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            if let Some(slept) = wake_detector.tick() {
+                handle_wake(&watcher_state, slept);
+            }
             let current_text = clipboard.get_text().ok().flatten();
             let current_image = clipboard.get_image().ok().flatten();
+            if watcher_state
+                .rebaseline_clipboard
+                .swap(false, Ordering::SeqCst)
+            {
+                // Phase 1, #1: just woke — take the post-wake
+                // clipboard as the baseline without sending it, so
+                // pre-sleep content is not re-sent as a fresh copy.
+                last_text = current_text;
+                last_image = current_image;
+                continue;
+            }
             if watcher_state.is_paused() {
                 // While paused, track the clipboard so a copy made during
                 // the pause is not retroactively sent on resume.
@@ -2603,6 +2716,12 @@ fn spawn_sender_worker(
                 }
             }
             let now = macwinsync_core::now_ms();
+            // Phase 1, #1/#2: a wake or network change resets the
+            // per-peer retry backoff — the next attempt runs now,
+            // not after the 5 s backoff.
+            if state.reset_backoff.swap(false, Ordering::SeqCst) {
+                next_attempt.clear();
+            }
             let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
             // Heartbeat (B4): keep idle connections alive and prove
             // both directions still work. One Ping per peer every
@@ -2832,14 +2951,17 @@ fn spawn_sender_worker(
 /// a peer that accepts TCP but never handshakes cannot wedge the
 /// worker (the old code only bounded the TCP connect).
 /// Dial a peer's addresses in order, returning the first stream that
-/// connects. Failures go to the in-app/file log (v0.3.2): eprintln is
+/// connects — plus the address it answered at, so the caller can
+/// record exactly that address as proven (Phase 1, #2: the old code
+/// remembered the whole tried list, including dead addresses).
+/// Failures go to the in-app/file log (v0.3.2): eprintln is
 /// invisible for a GUI-launched app, so a connect failure used to
 /// leave no trace at all.
 fn connect_to_peer(
     state: &Arc<AppState>,
     config: &Arc<rustls::ClientConfig>,
     addrs: &[SocketAddr],
-) -> Option<macwinsync_core::transport::TlsClientStream> {
+) -> Option<(macwinsync_core::transport::TlsClientStream, SocketAddr)> {
     for addr in addrs {
         match connect_tls_timeout(addr, config.clone(), CONNECT_TIMEOUT) {
             Ok(stream) => {
@@ -2849,7 +2971,7 @@ fn connect_to_peer(
                 let _ = stream
                     .get_ref()
                     .set_write_timeout(Some(Duration::from_secs(10)));
-                return Some(stream);
+                return Some((stream, *addr));
             }
             Err(e) => state.push_log("warn", format!("connect to {addr} failed: {e}")),
         }
@@ -3076,7 +3198,14 @@ fn spawn_file_scanner(state: Arc<AppState>) {
         let mut last_tombstones: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
         loop {
-            std::thread::sleep(Duration::from_secs(2));
+            // Phase 1, #1: a wake sets `scan_now`, so the scan runs
+            // immediately instead of waiting out the 2 s tick — and
+            // forces a manifest send below, so the peer learns what
+            // changed while we slept without waiting 60 s.
+            let wake_scan = state.scan_now.swap(false, Ordering::SeqCst);
+            if !wake_scan {
+                std::thread::sleep(Duration::from_secs(2));
+            }
             if state.is_paused() {
                 continue;
             }
@@ -3157,8 +3286,9 @@ fn spawn_file_scanner(state: Arc<AppState>) {
             if tombs != last_tombstones && state.store.save_tombstones(&tombs).is_ok() {
                 last_tombstones = tombs;
             }
-            // Convergence: re-send the manifest every 60 s.
-            if now - last_manifest_sent >= 60_000 {
+            // Convergence: re-send the manifest every 60 s — or
+            // immediately after a wake (Phase 1, #1).
+            if now - last_manifest_sent >= 60_000 || wake_scan {
                 last_manifest_sent = now;
                 for peer in &paired {
                     state.send_manifest_to(&peer.id);
@@ -3535,7 +3665,7 @@ fn connect_and_register(
             return None;
         }
     };
-    let mut stream = connect_to_peer(state, &config, addrs)?;
+    let (mut stream, ok_addr) = connect_to_peer(state, &config, addrs)?;
     // Short read timeout: the reader thread polls under the connection
     // lock, and the sender worker must never wait long to write.
     let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
@@ -3558,24 +3688,24 @@ fn connect_and_register(
         return None; // another connection won the race; drop ours
     }
     state.sync_connections.fetch_add(1, Ordering::SeqCst);
-    // v0.4.2: this peer just answered here — remember the address so
-    // a future start can dial it without mDNS.
-    remember_peer_addrs(state, peer_id, addrs);
+    // v0.4.2: this peer just answered here — remember exactly this
+    // address (Phase 1, #2: the old code stored the whole tried
+    // list, dead addresses included) so a future start can dial it
+    // without mDNS.
+    remember_peer_addr(state, peer_id, &ok_addr);
     spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone());
     Some(shared)
 }
 
-/// Persist the addresses a peer was just reached at (v0.4.2).
+/// Persist the address a peer was just reached at (v0.4.2, Phase 1 #2).
 ///
 /// Best-effort: a write failure only costs the fallback, never the
-/// live connection. `set_peer_addrs` is a no-op when the list is
-/// unchanged, so calling this on every reconnect is cheap.
-fn remember_peer_addrs(state: &Arc<AppState>, peer_id: &str, addrs: &[SocketAddr]) {
-    if addrs.is_empty() {
-        return;
-    }
-    let list: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-    let _ = state.store.set_peer_addrs(peer_id, &list);
+/// live connection. `note_peer_addr_ok` is a no-op when the list is
+/// unchanged (same front address inside the quiet window), so
+/// calling this on every reconnect and every successful probe is
+/// cheap.
+fn remember_peer_addr(state: &Arc<AppState>, peer_id: &str, addr: &SocketAddr) {
+    let _ = state.store.note_peer_addr_ok(peer_id, addr);
 }
 
 /// Build a TLS server config from the currently paired peers' certs
@@ -3600,7 +3730,7 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
                 return;
             }
         };
-        let (_discovery, rx) =
+        let (discovery, rx) =
             match Discovery::start(&identity.id, &identity.name, &fingerprint, SYNC_PORT) {
                 Ok(d) => d,
                 Err(e) => {
@@ -3608,41 +3738,278 @@ fn spawn_discovery(state: Arc<AppState>, identity: DeviceIdentity) {
                     return;
                 }
             };
-        for event in rx.iter() {
-            match event {
-                DiscoveryEvent::Found(peer) => {
-                    // Never list ourselves (nit 19).
-                    if peer.id == identity.id {
-                        continue;
-                    }
-                    let addrs: Vec<SocketAddr> = peer
-                        .addresses
-                        .iter()
-                        .map(|a| SocketAddr::new(*a, peer.port))
-                        .collect();
-                    // v0.3.2: record what discovery actually
-                    // delivered — id + addresses — so an empty peer
-                    // table is diagnosable instead of silent.
-                    let addr_list = peer
-                        .addresses
+        // Keep the session in AppState so the wake / network-change
+        // handlers can re-register it (Phase 1, #1/#2).
+        *lock_or_recover(
+            &state.advertised_addrs,
+            "advertised_addrs",
+            &state.file_logger,
+        ) = advertise_addresses();
+        *lock_or_recover(&state.discovery, "discovery", &state.file_logger) = Some(discovery);
+        run_discovery_events(&state, &identity, rx);
+    });
+}
+
+/// The discovery event loop: fills `state.peers` from mDNS and
+/// evicts peers that leave. Shared by startup (`spawn_discovery`)
+/// and by the restart path (`restart_discovery`), which runs it on
+/// its own thread.
+fn run_discovery_events(
+    state: &Arc<AppState>,
+    identity: &DeviceIdentity,
+    rx: std::sync::mpsc::Receiver<DiscoveryEvent>,
+) {
+    for event in rx.iter() {
+        match event {
+            DiscoveryEvent::Found(peer) => {
+                // Never list ourselves (nit 19).
+                if peer.id == identity.id {
+                    continue;
+                }
+                let addrs: Vec<SocketAddr> = peer
+                    .addresses
+                    .iter()
+                    .map(|a| SocketAddr::new(*a, peer.port))
+                    .collect();
+                // v0.3.2: record what discovery actually
+                // delivered — id + addresses — so an empty peer
+                // table is diagnosable instead of silent.
+                let addr_list = peer
+                    .addresses
+                    .iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                state.push_log(
+                    "debug",
+                    format!(
+                        "discovered peer {} ({}) at {}",
+                        peer.id, peer.name, addr_list
+                    ),
+                );
+                lock_or_recover(&state.peers, "peers", &state.file_logger).insert(peer.id, addrs);
+            }
+            DiscoveryEvent::Removed(peer_id) => {
+                lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&peer_id);
+            }
+        }
+    }
+}
+
+/// (Re)start discovery from scratch when the session is gone
+/// (Phase 1, #1): discovery never started at launch, or a previous
+/// re-register failed hard. Runs the event loop on its own thread,
+/// like `spawn_discovery`.
+///
+/// The check-and-store runs under the discovery lock, so two
+/// racing restarts (wake vs. the startup thread still bringing
+/// discovery up) cannot create two sessions: the loser sees
+/// `Some` and returns.
+fn restart_discovery(state: &Arc<AppState>) {
+    let identity = state.identity.clone();
+    let fingerprint = match identity.fingerprint() {
+        Ok(f) => f,
+        Err(e) => {
+            state.push_log(
+                "warn",
+                format!("discovery restart failed: cannot fingerprint identity: {e}"),
+            );
+            return;
+        }
+    };
+    let started = {
+        let mut slot = lock_or_recover(&state.discovery, "discovery", &state.file_logger);
+        if slot.is_some() {
+            return;
+        }
+        match Discovery::start(&identity.id, &identity.name, &fingerprint, SYNC_PORT) {
+            Ok((discovery, rx)) => {
+                *slot = Some(discovery);
+                Ok(rx)
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    match started {
+        Ok(rx) => {
+            *lock_or_recover(
+                &state.advertised_addrs,
+                "advertised_addrs",
+                &state.file_logger,
+            ) = advertise_addresses();
+            let s = state.clone();
+            std::thread::spawn(move || run_discovery_events(&s, &identity, rx));
+            state.push_log("info", "discovery restarted".to_string());
+        }
+        Err(e) => {
+            state.push_log("warn", format!("discovery restart failed: {e}"));
+        }
+    }
+}
+
+/// Re-announce this device with the current local addresses
+/// (Phase 1, #1/#2). When no session exists, restart discovery
+/// from scratch — but only when `restart_if_missing` is set: the
+/// network watcher runs every 5 s and must not race the startup
+/// thread that is still bringing discovery up; the wake handler
+/// runs minutes after startup, so it may restart safely.
+fn re_register_discovery(state: &Arc<AppState>, restart_if_missing: bool) {
+    let result = {
+        let guard = lock_or_recover(&state.discovery, "discovery", &state.file_logger);
+        guard.as_ref().map(|d| d.re_register())
+    };
+    match result {
+        Some(Ok(addrs)) => {
+            *lock_or_recover(
+                &state.advertised_addrs,
+                "advertised_addrs",
+                &state.file_logger,
+            ) = addrs.clone();
+            state.push_log(
+                "info",
+                format!(
+                    "mDNS re-registered ({})",
+                    addrs
                         .iter()
                         .map(|a| a.to_string())
                         .collect::<Vec<_>>()
-                        .join(", ");
-                    state.push_log(
-                        "debug",
-                        format!(
-                            "discovered peer {} ({}) at {}",
-                            peer.id, peer.name, addr_list
-                        ),
-                    );
-                    lock_or_recover(&state.peers, "peers", &state.file_logger)
-                        .insert(peer.id, addrs);
-                }
-                DiscoveryEvent::Removed(peer_id) => {
-                    lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&peer_id);
-                }
+                        .join(", ")
+                ),
+            );
+        }
+        Some(Err(e)) => {
+            state.push_log("warn", format!("mDNS re-register failed: {e}"));
+        }
+        None => {
+            if restart_if_missing {
+                restart_discovery(state);
+            } else {
+                state.push_log(
+                    "debug",
+                    "network changed but discovery never started; skipping re-register".to_string(),
+                );
             }
+        }
+    }
+}
+
+/// Wake recovery (Phase 1, #1). Called when a polling loop's
+/// monotonic clock jumps — the machine slept and woke — and runs
+/// the four recovery steps immediately instead of waiting out the
+/// passive timeouts:
+///
+/// 1. Drop all connections (no 60 s read timeout) and clear
+///    `peer_last_activity`, so the status stops claiming a stale
+///    "Online".
+/// 2. Re-enumerate local addresses and re-register mDNS (the
+///    DHCP lease may have changed while asleep).
+/// 3. Probe all peers immediately and reset the sender's retry
+///    backoff, so the redial happens now, not at the next 30 s
+///    probe tick / 5 s backoff.
+/// 4. Run a file scan immediately + send the manifest, and
+///    re-baseline the clipboard watcher (via the `scan_now` /
+///    `rebaseline_clipboard` flags the scanner and watcher poll).
+///
+/// The status window shows "Waking up… reconnecting" for
+/// `RECONNECTING_WINDOW_MS` from now. The probe runs on its own
+/// thread: a probe pass can take seconds per peer and must not
+/// stall the loop that detected the wake.
+fn handle_wake(state: &Arc<AppState>, slept: std::time::Duration) {
+    state.push_log(
+        "info",
+        format!("woke after ~{}s asleep; reconnecting", slept.as_secs()),
+    );
+    state.reconnecting_until_ms.store(
+        macwinsync_core::now_ms() + RECONNECTING_WINDOW_MS,
+        Ordering::SeqCst,
+    );
+    state.drop_all_conns();
+    lock_or_recover(
+        &state.peer_last_activity,
+        "peer_last_activity",
+        &state.file_logger,
+    )
+    .clear();
+    re_register_discovery(state, true);
+    state.reset_backoff.store(true, Ordering::SeqCst);
+    state.scan_now.store(true, Ordering::SeqCst);
+    state.rebaseline_clipboard.store(true, Ordering::SeqCst);
+    let probe_state = state.clone();
+    std::thread::spawn(move || probe_all(&probe_state));
+}
+
+/// Network-change recovery (Phase 1, #2). The advertised address
+/// set changed (new Wi-Fi, DHCP renewal, VPN up/down): re-register
+/// mDNS so peers learn the new addresses, reset the sender's
+/// retry backoff, and probe immediately.
+///
+/// Deliberately lighter than `handle_wake`: no connection drop —
+/// our own address change does not break outbound connections
+/// (the peer's address is unchanged), and a dead inbound socket
+/// fails its next write within 1.5 s and redials on its own. No
+/// clipboard re-baseline or file scan either: nothing slept, so
+/// neither baseline moved.
+fn handle_network_change(state: &Arc<AppState>) {
+    re_register_discovery(state, false);
+    state.reset_backoff.store(true, Ordering::SeqCst);
+    let probe_state = state.clone();
+    std::thread::spawn(move || probe_all(&probe_state));
+}
+
+/// Network watcher (Phase 1, #1/#2): every 5 s, re-enumerate the
+/// addresses mDNS would advertise and compare them with the
+/// advertised set. A mismatch means the Wi-Fi / DHCP address
+/// changed — re-register without waiting for a restart. The same
+/// loop doubles as a wake detector: a sleep freezes this thread,
+/// so a gap far past the 5 s interval is a wake, and the wake
+/// recovery runs (the clipboard watcher is the primary detector
+/// at 300 ms; this one covers it when the clipboard is
+/// unavailable).
+///
+/// Throttled: a failed re-register is retried at most every 30 s,
+/// so a persistently broken mDNS does not spam the log every 5 s.
+fn spawn_network_watcher(state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        let mut detector = WakeDetector::new(WAKE_JUMP_THRESHOLD);
+        let mut last_action_ms = 0u64;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            if let Some(slept) = detector.tick() {
+                handle_wake(&state, slept);
+                continue;
+            }
+            let current = advertise_addresses();
+            let advertised = lock_or_recover(
+                &state.advertised_addrs,
+                "advertised_addrs",
+                &state.file_logger,
+            )
+            .clone();
+            if !addresses_changed(&advertised, &current) {
+                continue;
+            }
+            let now = macwinsync_core::now_ms();
+            if now.saturating_sub(last_action_ms) < 30_000 {
+                continue;
+            }
+            last_action_ms = now;
+            state.push_log(
+                "info",
+                format!(
+                    "local addresses changed ({} -> {}); re-registering discovery",
+                    advertised
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    current
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            );
+            handle_network_change(&state);
         }
     });
 }

@@ -13,6 +13,7 @@ pub mod store;
 pub mod sync;
 pub mod syncfolder;
 pub mod transport;
+pub mod wake;
 
 use std::fmt;
 

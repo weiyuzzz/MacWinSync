@@ -13,6 +13,88 @@ pub struct DeviceRecord {
     pub name: String,
 }
 
+/// One remembered address for a peer (Phase 1, #2): the socket
+/// address plus the wall-clock ms it last answered at. The list is
+/// kept most-recent-success first, so after a DHCP change the new
+/// address is tried before the stale one — the old code remembered
+/// only the last dial's full address list, in dial order, with no
+/// recency at all.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RememberedAddr {
+    pub addr: String,
+    /// ms the peer last answered at this address, 0 when unknown
+    /// (legacy entries written before timestamps existed).
+    #[serde(default)]
+    pub last_ok_ms: u64,
+}
+
+/// Cap on remembered addresses per peer: bounds `paired.json`
+/// growth when a peer roams across many networks.
+pub const MAX_REMEMBERED_ADDRS: usize = 8;
+
+/// Quiet window for re-recording the same address (ms): a probe
+/// success every 30 s must not rewrite `paired.json` every 30 s —
+/// the file is rewritten atomically (temp + rename + fsync), so a
+/// write per probe would be silly.
+const REMEMBER_QUIET_MS: u64 = 60_000;
+
+/// Merge a newly proven address into the remembered list (pure,
+/// Phase 1 #2): the proven address moves to the front with the
+/// current timestamp, every other entry keeps its own timestamp,
+/// the list stays most-recent-first and is capped. When the same
+/// address is already front and was proven within the quiet
+/// window, the list is returned unchanged — the caller then skips
+/// the disk write.
+pub fn merge_remembered(
+    existing: &[RememberedAddr],
+    addr: &str,
+    now_ms: u64,
+) -> Vec<RememberedAddr> {
+    if let Some(front) = existing.first() {
+        if front.addr == addr && now_ms.saturating_sub(front.last_ok_ms) < REMEMBER_QUIET_MS {
+            return existing.to_vec();
+        }
+    }
+    let mut merged = vec![RememberedAddr {
+        addr: addr.to_string(),
+        last_ok_ms: now_ms,
+    }];
+    for e in existing {
+        if e.addr != addr {
+            merged.push(e.clone());
+        }
+    }
+    merged.truncate(MAX_REMEMBERED_ADDRS);
+    merged
+}
+
+/// Accept a legacy `last_addrs` written as plain `"ip:port"`
+/// strings (pre-Phase-1 builds) as well as the new stamped
+/// objects. Legacy entries load with `last_ok_ms = 0`, so they
+/// sort last until the peer answers at them again.
+fn de_last_addrs<'de, D>(deserializer: D) -> std::result::Result<Vec<RememberedAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Entry {
+        Legacy(String),
+        Stamped(RememberedAddr),
+    }
+    let entries = Vec::<Entry>::deserialize(deserializer)?;
+    Ok(entries
+        .into_iter()
+        .map(|e| match e {
+            Entry::Legacy(addr) => RememberedAddr {
+                addr,
+                last_ok_ms: 0,
+            },
+            Entry::Stamped(r) => r,
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PairedDevice {
     pub id: String,
@@ -20,16 +102,17 @@ pub struct PairedDevice {
     /// SHA-256 fingerprint of the peer's certificate (hex).
     pub fingerprint: String,
     pub last_seen_ms: u64,
-    /// Socket addresses this peer was last reached at (v0.4.2), as
-    /// `"ip:port"` strings. mDNS is the primary way to find a peer,
+    /// Socket addresses this peer was last reached at (v0.4.2,
+    /// timestamped + recency-sorted in Phase 1, #2), as
+    /// `RememberedAddr` values. mDNS is the primary way to find a peer,
     /// but it is not always available: Windows machines with a
     /// restrictive/absent inbound firewall rule set drop mDNS replies
     /// entirely, and then a paired device becomes permanently
     /// unreachable even though it is up and its ports are open.
     /// Remembering the last known address gives the dialer a fallback
     /// that does not depend on discovery.
-    #[serde(default)]
-    pub last_addrs: Vec<String>,
+    #[serde(default, deserialize_with = "de_last_addrs")]
+    pub last_addrs: Vec<RememberedAddr>,
 }
 
 /// User settings: sync folder override + auto-start preference.
@@ -223,27 +306,33 @@ impl Store {
         Ok(list)
     }
 
-    /// Remember the addresses a peer was last reached at (v0.4.2).
+    /// Record that a peer just answered at `addr` (Phase 1, #2).
     ///
-    /// Called on every successful dial, so it must not write when
-    /// nothing changed — the file is rewritten atomically and a
-    /// write per 200 ms loop iteration would be silly.
-    /// Unknown ids are ignored: an unpaired peer has no record to
-    /// carry addresses, and inventing one would be a phantom device.
-    pub fn set_peer_addrs(&self, id: &str, addrs: &[String]) -> Result<bool> {
+    /// The proven address moves to the front of the remembered
+    /// list with a fresh timestamp; the rest keep theirs, so the
+    /// list is most-recent-success first instead of "the last
+    /// dial's full address list in dial order". Returns false (and
+    /// writes nothing) when the list is unchanged — e.g. a probe
+    /// re-proving the same front address inside the quiet window —
+    /// or when the id is unknown: an unpaired peer has no record
+    /// to carry addresses, and inventing one would be a phantom
+    /// device.
+    pub fn note_peer_addr_ok(&self, id: &str, addr: &std::net::SocketAddr) -> Result<bool> {
         let mut list = self.load_paired()?;
         let Some(peer) = list.iter_mut().find(|d| d.id == id) else {
             return Ok(false);
         };
-        if peer.last_addrs == addrs {
+        let merged = merge_remembered(&peer.last_addrs, &addr.to_string(), crate::now_ms());
+        if merged == peer.last_addrs {
             return Ok(false);
         }
-        peer.last_addrs = addrs.to_vec();
+        peer.last_addrs = merged;
         self.save_paired(&list)?;
         Ok(true)
     }
 
-    /// Addresses remembered for a peer, as socket addresses. Used when
+    /// Addresses remembered for a peer, as socket addresses, in
+    /// stored order — most recently proven first. Used when
     /// discovery has nothing (firewall blocking mDNS, peer on another
     /// subnet, mDNS cache expired).
     pub fn peer_addrs(&self, id: &str) -> Vec<std::net::SocketAddr> {
@@ -254,7 +343,7 @@ impl Store {
             .map(|d| {
                 d.last_addrs
                     .iter()
-                    .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+                    .filter_map(|r| r.addr.parse::<std::net::SocketAddr>().ok())
                     .collect()
             })
             .unwrap_or_default()
@@ -461,22 +550,85 @@ mod tests {
         })
         .unwrap();
 
-        let addrs = vec![
-            "192.168.31.166:53318".to_string(),
-            "not-an-address".to_string(),
-        ];
-        assert!(s.set_peer_addrs("peer-1", &addrs).unwrap());
-        // Unchanged list: no rewrite, no error.
-        assert!(!s.set_peer_addrs("peer-1", &addrs).unwrap());
+        let addr: std::net::SocketAddr = "192.168.31.166:53318".parse().unwrap();
+        assert!(s.note_peer_addr_ok("peer-1", &addr).unwrap());
+        // Re-proving the same front address inside the quiet window:
+        // no rewrite, no error.
+        assert!(!s.note_peer_addr_ok("peer-1", &addr).unwrap());
 
         let parsed = s.peer_addrs("peer-1");
-        assert_eq!(parsed.len(), 1, "unparseable entries are dropped");
+        assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].port(), 53318);
 
         // Unknown id: no phantom record is invented.
-        assert!(!s.set_peer_addrs("nope", &addrs).unwrap());
+        assert!(!s.note_peer_addr_ok("nope", &addr).unwrap());
         assert_eq!(s.load_paired().unwrap().len(), 1);
         assert!(s.peer_addrs("nope").is_empty());
+    }
+
+    #[test]
+    fn legacy_last_addrs_strings_load_with_zero_timestamp() {
+        // Pre-Phase-1 builds wrote `last_addrs` as plain strings.
+        // They must load (timestamp unknown -> 0, sorts last) and
+        // `peer_addrs` must still return them.
+        let (dir, s) = tmp_store();
+        std::fs::write(
+            dir.path().join("paired.json"),
+            r#"[{"id":"p1","name":"Mac","fingerprint":"aa","last_seen_ms":5,"last_addrs":["192.168.1.9:53318","bad-addr"]}]"#,
+        )
+        .unwrap();
+        let list = s.load_paired().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].last_addrs.len(), 2);
+        assert_eq!(list[0].last_addrs[0].addr, "192.168.1.9:53318");
+        assert_eq!(list[0].last_addrs[0].last_ok_ms, 0);
+        // Unparseable entries are dropped by peer_addrs.
+        assert_eq!(s.peer_addrs("p1").len(), 1);
+        // A new success at the legacy address stamps it and keeps it.
+        let addr: std::net::SocketAddr = "192.168.1.9:53318".parse().unwrap();
+        assert!(s.note_peer_addr_ok("p1", &addr).unwrap());
+        assert!(s.load_paired().unwrap()[0].last_addrs[0].last_ok_ms > 0);
+    }
+
+    #[test]
+    fn merge_remembered_puts_new_success_first_and_caps() {
+        let old = vec![
+            RememberedAddr {
+                addr: "192.168.1.2:53318".into(),
+                last_ok_ms: 100,
+            },
+            RememberedAddr {
+                addr: "192.168.1.3:53318".into(),
+                last_ok_ms: 50,
+            },
+        ];
+        // A success at a new address jumps to the front; the rest
+        // keep their timestamps and order.
+        let merged = merge_remembered(&old, "192.168.1.9:53318", 1000);
+        assert_eq!(merged[0].addr, "192.168.1.9:53318");
+        assert_eq!(merged[0].last_ok_ms, 1000);
+        assert_eq!(merged[1].addr, "192.168.1.2:53318");
+        assert_eq!(merged[1].last_ok_ms, 100);
+        // Re-proving an old address moves it to the front with a
+        // fresh timestamp instead of duplicating it.
+        let merged = merge_remembered(&merged, "192.168.1.3:53318", 2000);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].addr, "192.168.1.3:53318");
+        assert_eq!(merged[0].last_ok_ms, 2000);
+        // Same front address inside the quiet window: unchanged.
+        let same = merge_remembered(&merged, "192.168.1.3:53318", 2050);
+        assert_eq!(same, merged);
+        // Cap: a long roaming history is truncated, freshest kept.
+        let mut many: Vec<RememberedAddr> = (0..12)
+            .map(|i| RememberedAddr {
+                addr: format!("192.168.1.{i}:53318"),
+                last_ok_ms: i as u64,
+            })
+            .collect();
+        many.reverse(); // front is freshest
+        let capped = merge_remembered(&many, "10.0.0.1:53318", 9999);
+        assert_eq!(capped.len(), MAX_REMEMBERED_ADDRS);
+        assert_eq!(capped[0].addr, "10.0.0.1:53318");
     }
 
     #[test]
