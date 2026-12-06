@@ -722,9 +722,11 @@ losing intermediate copies (22 s end to end). Three changes:
   write drops the connection and the envelope stays at the queue head,
   sent again after the reconnect — safe because a partial frame dies
   with the connection and a duplicate full frame is harmless for
-  these envelope types. Trade-off: a link under ~43 KB/s can never
-  deliver one 64 KiB chunk inside 1500 ms, so file sync to such a
-  peer loops; fine on LAN.
+  these envelope types. Trade-off (fixed in Phase 2, #9/#10, see
+  below): a link under ~43 KB/s could never deliver one 64 KiB chunk
+  inside 1500 ms, so file sync to such a peer looped; the timeout is
+  now adaptive per frame and interrupted transfers resume from
+  their breakpoint instead of restarting from 0.
 
 ### Clipboard write retries
 
@@ -1110,3 +1112,94 @@ bytes and keep pairing working (the property is already locked by
 the `identity_generated_once_and_reused` test, which asserts
 `key_pem` equality across loads), and the `.pem` must only be
 removed once the keychain copy is proven readable — never before.
+
+## Phase 2 — file transfer resume + adaptive write timeout (Issues #9/#10, 2026-12-07)
+
+### Resume (Issue #10)
+
+An interrupted transfer no longer restarts from 0. The receiver
+keeps its temp file (`.macwinsync-tmp/<peer>-<hash>.part`) and its
+received byte count in `FileEngine.incoming`, and reports the offset
+in its `FileRequest` envelope (`offset` field, previously
+FileChunk-only). The sender starts its chunks there
+(`send_file_to_peer(..., resume_from)`, clamped to the file size);
+the 60 s manifest re-send re-drives the transfer from the retained
+offset, so a disconnect mid-file is a pause, not a restart.
+
+Validation, in order:
+
+- The receiver only offers an offset for the version the peer's
+  manifest actually lists (`resume_offset` checks the stored remote
+  manifest entry's hash + size against the in-progress transfer).
+- The offset is clamped to the temp file's actual length on disk
+  and to the file size, at `FileMeta` time and at `FileRequest`
+  time — the receiver never trusts its own counter over what is
+  provably on disk. A temp file longer than the counter (a failed
+  append wrote part of a chunk) is truncated back to the counter
+  first; a temp file that vanished restarts from 0.
+- The sender clamps the peer-supplied offset to the file size, and
+  the receiver re-validates every chunk's offset against its own
+  counter — a peer-supplied offset can never corrupt a file.
+- A `FileMeta` for a different version (different hash/size)
+  restarts from 0: a resume never mixes bytes from two versions.
+- A chunk at offset 0 while bytes were already received means the
+  sender restarted from 0 anyway (an old peer that ignored the
+  offset): the temp file is truncated and the new stream is taken
+  from the start.
+- A chunk with the wrong offset aborts only that chunk — the temp
+  file and the transfer state are RETAINED now (previously
+  `abort_incoming` deleted the temp file). Only a `FileDone`
+  hash/size mismatch discards the temp file, because then the
+  received bytes are proven wrong.
+- Completion still requires the full SHA-256 check in
+  `on_remote_done` before the atomic rename: a corrupt or partial
+  temp file is never renamed into place.
+
+Resume composes with the Phase 2 conflict logic (#4): a resumed
+transfer of a diverged file still preserves the local version as a
+conflict file at commit time (the check runs against the current
+disk file in `on_remote_done`, unchanged).
+
+### Adaptive write timeout + smaller chunks (Issue #9)
+
+`WRITE_TIMEOUT` (1500 ms) is now the FLOOR of a per-envelope
+adaptive timeout (`protocol::write_timeout_for`), not a fixed
+value. The sender worker sets the socket timeout before each write
+(`send_envelope_timed`, via a new `ReadWrite::set_write_timeout`
+method on the connection trait object — the TLS stream types
+implement it through their inner `TcpStream`, `ClosedStream` is a
+no-op): twice the time the frame needs at the peer's measured
+bandwidth plus 500 ms of slack, clamped to [1500 ms, 30 s]. Small
+frames (Ping, Pong, clipboard) keep the floor, so a dead peer still
+cannot hold the connection lock longer than before; a 64 KiB chunk
+frame on a slow link gets up to 30 s. The bandwidth is a per-peer
+EWMA in `AppState.send_bps`, updated after each successful send
+(`protocol::update_send_ewma`, 0.7 old / 0.3 new, sub-millisecond
+samples skipped as noise); it survives reconnects and is cleared
+when a peer is unpaired.
+
+When even the 30 s ceiling cannot deliver a 64 KiB frame, the
+sender shrinks the chunk (`protocol::chunk_bytes_for`, ~1 s of
+transfer per frame at the measured rate, floor 8 KiB): the receiver
+accepts any chunk length, so this needs no negotiation. A count
+guard keeps the whole file under ~8000 envelopes so the sender's
+per-peer bulk queue (BULK_CAP 8192) never drops the oldest chunk
+mid-stream. Unmeasured or fast peers get the full 64 KiB, exactly
+as before — LAN throughput is unchanged.
+
+The ceiling is deliberate: below ~1 KB/s sustained, even an 8 KiB
+frame cannot complete inside 30 s, and the answer is resume (one
+chunk per reconnect, banking progress each time), not a boundless
+wait. The missed-heartbeat drop (3 unanswered Pings, ~15 s) still
+catches a wedged peer before the ceiling does in practice.
+
+### Compatibility
+
+No wire version bump (`v` stays 1) and no new capability bit:
+the `offset` field on `FileRequest` is `#[serde(default)]`, so an
+old peer ignores it and sends from 0, and the receiver's offset-0
+restart rule accepts that stream — a v0.4.2 peer still completes
+transfers, from 0, as before. A fresh `FileRequest` (offset 0) is
+byte-identical to the pre-resume form. An old receiver never asks
+for an offset, so a new sender never sends one a nonzero offset to
+it.

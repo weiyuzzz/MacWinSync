@@ -79,11 +79,15 @@ fn send_file(
     seq: &mut u64,
     engine: &Arc<Mutex<FileEngine>>,
     entry: &FileEntry,
+    resume_from: u64,
 ) {
     let now = now_ms();
     send_env(stream, &Envelope::file_meta(id, next_seq(seq), now, entry));
     let root = engine.lock().unwrap().root().to_path_buf();
-    let mut offset = 0u64;
+    // Resume (Phase 2, #10): the receiver asked for this offset in
+    // its FileRequest — start there, clamped to the file size, so an
+    // interrupted transfer continues instead of restarting.
+    let mut offset = resume_from.min(entry.size);
     while offset < entry.size {
         let chunk = match macwinsync_core::filesync::read_chunk(&root, &entry.path, offset) {
             Ok(c) if !c.is_empty() => c,
@@ -122,9 +126,13 @@ fn handle_env(
             for action in actions {
                 match action {
                     RemoteAction::Download(path) => {
+                        // Resume (Phase 2, #10): ask from the
+                        // retained offset when a transfer of this
+                        // version was interrupted, else from 0.
+                        let resume_from = engine.lock().unwrap().resume_offset(&peer, &path);
                         send_env(
                             stream,
-                            &Envelope::file_request(id, next_seq(seq), now, &path),
+                            &Envelope::file_request(id, next_seq(seq), now, &path, resume_from),
                         );
                     }
                     RemoteAction::DeleteRemote { path, deleted_ms } => {
@@ -137,10 +145,13 @@ fn handle_env(
             }
         }
         MessageType::FileRequest => {
+            // Resume (Phase 2, #10): the requester carries its
+            // already-received offset; an old peer sends None (0).
+            let resume_from = env.offset.unwrap_or(0);
             if let Some(path) = env.path {
                 let entry = engine.lock().unwrap().on_file_request(&path);
                 if let Some(entry) = entry {
-                    send_file(stream, id, seq, engine, &entry);
+                    send_file(stream, id, seq, engine, &entry, resume_from);
                 }
             }
         }
@@ -209,7 +220,7 @@ fn run_side(
         for change in changes {
             match change {
                 LocalChange::Upsert(entry) => {
-                    send_file(&mut stream, &id, &mut seq, &engine, &entry)
+                    send_file(&mut stream, &id, &mut seq, &engine, &entry, 0)
                 }
                 LocalChange::Delete { path, deleted_ms } => send_env(
                     &mut stream,

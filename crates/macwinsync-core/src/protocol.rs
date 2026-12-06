@@ -6,6 +6,7 @@
 
 use crate::{err, Error, Result};
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 
 pub const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Max clipboard text we will send (v0.1). Larger copies stay local.
@@ -13,6 +14,12 @@ pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 1024 * 1024;
 /// One file chunk on the wire (v0.2). Base64 inflates it ~33%, so a
 /// 64 KiB chunk is ~87 KiB of JSON — far under the 4 MiB frame cap.
 pub const FILE_CHUNK_BYTES: usize = 64 * 1024;
+/// Smallest chunk the sender will use on a slow link (Phase 2,
+/// #9): a chunk frame must fit inside the adaptive write timeout,
+/// so a link that cannot deliver 64 KiB in `WRITE_TIMEOUT_MAX`
+/// gets smaller frames instead of looping forever. See
+/// `chunk_bytes_for`.
+pub const FILE_CHUNK_MIN_BYTES: usize = 8 * 1024;
 /// Largest single file v0.2 will sync (256 MiB). Larger files are
 /// skipped and logged, not silently truncated.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
@@ -78,6 +85,102 @@ pub const MAX_MISSED_HEARTBEATS: u32 = 3;
 /// giving up; bounds how long a peer spamming garbage can spin the
 /// reader.
 pub const MAX_SKIPPED_FRAMES: usize = 5;
+
+/// Adaptive write timeout (Phase 2, Issue #9): the floor is the old
+/// fixed 1500 ms `WRITE_TIMEOUT` — a small frame on a healthy link
+/// still gets at most that long, so a dead peer cannot hold the
+/// connection lock for longer than before. The timeout scales with
+/// the frame size and the peer's measured send bandwidth (see
+/// `write_timeout_for`): a link sustaining under ~43 KB/s can now
+/// deliver one 64 KiB chunk instead of looping on timeout → drop →
+/// resend. The ceiling bounds the worst case: a peer that is truly
+/// wedged is dropped after 30 s per frame at most, and the
+/// missed-heartbeat drop (3 unanswered Pings, ~15 s) still catches
+/// it first in practice. Never raised to infinity: below ~1 KB/s
+/// sustained even an 8 KiB chunk frame cannot complete inside the
+/// ceiling — that link is left to resume, one chunk per reconnect,
+/// rather than to a boundless wait.
+pub const WRITE_TIMEOUT_MIN: Duration = Duration::from_millis(1_500);
+pub const WRITE_TIMEOUT_MAX: Duration = Duration::from_secs(30);
+/// Assumed minimum sustained bandwidth when nothing has been
+/// measured yet for a peer (bytes/s). 16 KiB/s: a 64 KiB chunk frame
+/// (~87 KiB of JSON) gets ~11 s, which covers the 30 KB/s link in
+/// the #9 acceptance test with margin, without assuming the LAN
+/// speeds this app was designed for.
+pub const ASSUMED_MIN_BANDWIDTH_BPS: u64 = 16 * 1024;
+
+/// Per-frame write timeout for one envelope: twice the time the
+/// frame needs at the measured (or assumed) bandwidth, plus
+/// 500 ms of slack, clamped to [`WRITE_TIMEOUT_MIN`] /
+/// [`WRITE_TIMEOUT_MAX`]. The 2x margin absorbs jitter and the
+/// TCP/TLS overhead the estimate does not model; the clamp keeps
+/// the wait bounded (see the constants above). A `measured_bps`
+/// of 0 or `None` means "not measured yet" and falls back to
+/// [`ASSUMED_MIN_BANDWIDTH_BPS`].
+pub fn write_timeout_for(frame_bytes: usize, measured_bps: Option<u64>) -> Duration {
+    let bps = measured_bps
+        .filter(|b| *b > 0)
+        .unwrap_or(ASSUMED_MIN_BANDWIDTH_BPS);
+    let needed = Duration::from_secs_f64(frame_bytes as f64 * 2.0 / bps as f64);
+    (needed + Duration::from_millis(500)).clamp(WRITE_TIMEOUT_MIN, WRITE_TIMEOUT_MAX)
+}
+
+/// Estimated encoded frame size of an envelope, for the adaptive
+/// write timeout: the timeout scales with the frame, so it needs
+/// the size without serializing twice (`send_envelope` encodes
+/// again). The base overhead covers the JSON envelope fields;
+/// payloads add their own size (base64 chunk data, clipboard text,
+/// manifest entries at ~200 bytes each). An estimate, not exact —
+/// the timeout carries a 2x margin, so a small error is harmless.
+pub fn envelope_frame_bytes(env: &Envelope) -> usize {
+    const OVERHEAD: usize = 256;
+    let payload = match env.msg_type {
+        MessageType::FileChunk | MessageType::ClipboardImage => {
+            env.data.as_ref().map(|d| d.len()).unwrap_or(0)
+        }
+        MessageType::ClipboardText => env.text.as_ref().map(|t| t.len()).unwrap_or(0),
+        MessageType::FileManifest => env.files.as_ref().map(|f| f.len() * 200).unwrap_or(0),
+        _ => 0,
+    };
+    OVERHEAD + payload
+}
+
+/// Blend one successful send into a peer's measured send bandwidth
+/// (exponentially weighted moving average, 0.7 old / 0.3 new).
+/// Samples under 1 ms are skipped — too noisy to measure — and the
+/// current value is returned unchanged; the first real sample seeds
+/// the average. Pure, so the desktop's sender worker can unit-test
+/// the policy here and keep only the map in `AppState`.
+pub fn update_send_ewma(current_bps: Option<u64>, bytes: usize, elapsed: Duration) -> Option<u64> {
+    if bytes == 0 || elapsed < Duration::from_millis(1) {
+        return current_bps;
+    }
+    let sample = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+    Some(match current_bps {
+        None => sample,
+        Some(current) => ((current as f64 * 0.7) + (sample as f64 * 0.3)) as u64,
+    })
+}
+
+/// Chunk size the sender should use for one file to this peer
+/// (Phase 2, #9): aim for ~1 s of transfer per frame at the
+/// measured bandwidth, so a slow link gets smaller frames instead
+/// of one 64 KiB frame it cannot deliver inside the write-timeout
+/// ceiling. Unmeasured (or fast) peers get the full
+/// [`FILE_CHUNK_BYTES`], exactly as before. The floor is
+/// [`FILE_CHUNK_MIN_BYTES`]; the count guard keeps the whole file
+/// under ~8000 envelopes, so the sender's per-peer bulk queue
+/// (BULK_CAP 8192) never drops the oldest chunk mid-stream — a
+/// dropped chunk aborts the transfer at the receiver.
+pub fn chunk_bytes_for(measured_bps: Option<u64>, file_size: u64) -> usize {
+    let by_bandwidth = match measured_bps.filter(|b| *b > 0) {
+        Some(bps) => (bps as usize).clamp(FILE_CHUNK_MIN_BYTES, FILE_CHUNK_BYTES),
+        None => FILE_CHUNK_BYTES,
+    };
+    // Whole-file envelope count guard: ceil(file_size / 8000).
+    let by_count = file_size.div_ceil(8000) as usize;
+    by_bandwidth.max(by_count).min(FILE_CHUNK_BYTES)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -175,7 +278,13 @@ pub struct Envelope {
     /// FileDelete — the delete's mtime is when it was deleted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mtime_ms: Option<u64>,
-    /// Byte offset of this chunk within the file (FileChunk).
+    /// Byte offset of this chunk within the file (FileChunk). Also
+    /// the resume offset requested in FileRequest (Phase 2, #10):
+    /// the receiver's already-received byte count for this path, so
+    /// the sender can resume from there instead of from 0. Absent
+    /// (None) means 0. An old peer ignores the field on FileRequest
+    /// and sends from 0, as before — the receiver then restarts the
+    /// transfer from 0 on the first chunk (see filesync.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<u64>,
     /// Base64 chunk bytes (FileChunk).
@@ -332,7 +441,13 @@ impl Envelope {
         }
     }
 
-    pub fn file_request(origin: &str, seq: u64, ts_ms: u64, path: &str) -> Self {
+    /// Ask the peer to send one file (v0.2). `resume_from` is the
+    /// receiver's already-received byte count for this path
+    /// (Phase 2, #10): a peer that supports resume starts its
+    /// chunks there; a peer that does not ignores the field and
+    /// sends from 0, as before. 0 is encoded as absent, so a fresh
+    /// request is byte-identical to the pre-resume form.
+    pub fn file_request(origin: &str, seq: u64, ts_ms: u64, path: &str, resume_from: u64) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             msg_type: MessageType::FileRequest,
@@ -344,7 +459,11 @@ impl Envelope {
             path: Some(path.to_string()),
             size: None,
             mtime_ms: None,
-            offset: None,
+            offset: if resume_from > 0 {
+                Some(resume_from)
+            } else {
+                None
+            },
             data: None,
             files: None,
             caps: None,
@@ -959,5 +1078,147 @@ mod tests {
         // A healthy idle peer must always have a fresh heartbeat inside
         // the 10 s recency window.
         assert!(HEARTBEAT_INTERVAL_MS < CONNECTED_RECENCY_MS);
+    }
+
+    #[test]
+    fn file_request_resume_offset_round_trips_and_zero_is_absent() {
+        // A fresh request (offset 0) is byte-identical to the
+        // pre-resume form: no `offset` field on the wire, so an old
+        // peer sees exactly what it saw before.
+        let fresh = Envelope::file_request("dev", 1, 100, "a.txt", 0);
+        assert_eq!(fresh.offset, None);
+        let json = serde_json::to_string(&fresh).unwrap();
+        assert!(!json.contains("offset"));
+        // A resume request carries the receiver's offset, and an old
+        // peer parsing it just ignores the unknown-to-it field
+        // (serde default): the same JSON without the field parses
+        // back to offset None.
+        let resumed = Envelope::file_request("dev", 2, 100, "a.txt", 1_048_576);
+        assert_eq!(resumed.offset, Some(1_048_576));
+        let frame = encode(&resumed).unwrap();
+        let (decoded, _) = decode(&frame).unwrap().unwrap();
+        assert_eq!(decoded.offset, Some(1_048_576));
+        let old_style: Envelope = serde_json::from_str(
+            r#"{"v":1,"type":"file_request","origin":"dev","seq":2,"ts_ms":100,"path":"a.txt"}"#,
+        )
+        .unwrap();
+        assert_eq!(old_style.offset, None);
+    }
+
+    #[test]
+    fn write_timeout_floor_for_small_frames() {
+        // A tiny frame (Ping, Pong, clipboard) never gets more than
+        // the old 1500 ms, measured or not — a dead peer still
+        // cannot hold the connection lock longer than before.
+        assert_eq!(write_timeout_for(200, None), Duration::from_millis(1_500));
+        assert_eq!(
+            write_timeout_for(200, Some(10_000_000)),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    #[test]
+    fn write_timeout_scales_with_frame_and_bandwidth() {
+        // A 64 KiB chunk frame is ~87 KiB of JSON. Unmeasured it
+        // gets ~11 s (2x at the assumed 16 KiB/s floor + slack) —
+        // comfortably over the ~2.9 s a 30 KB/s link needs for it,
+        // which is the #9 acceptance case.
+        let chunk_frame = 87 * 1024;
+        let unmeasured = write_timeout_for(chunk_frame, None);
+        assert!(unmeasured > Duration::from_secs(3));
+        assert!(unmeasured < Duration::from_secs(12));
+        // Measured slow link: 30 KB/s -> ~6 s for the same frame.
+        let at_30k = write_timeout_for(chunk_frame, Some(30 * 1024));
+        assert!(at_30k > Duration::from_secs(3));
+        assert!(at_30k < unmeasured);
+        // Measured fast link: the floor still applies, never less.
+        assert_eq!(
+            write_timeout_for(chunk_frame, Some(100 * 1024 * 1024)),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    #[test]
+    fn write_timeout_is_capped_never_infinite() {
+        // A huge frame on a near-dead link caps at 30 s, never more:
+        // the wait stays bounded, and resume (not a longer wait)
+        // is what makes progress below ~1 KB/s.
+        assert_eq!(
+            write_timeout_for(4 * 1024 * 1024, Some(100)),
+            WRITE_TIMEOUT_MAX
+        );
+        assert_eq!(write_timeout_for(87 * 1024, Some(1)), WRITE_TIMEOUT_MAX);
+        assert!(WRITE_TIMEOUT_MAX <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn envelope_frame_bytes_estimates_payloads() {
+        let ping = Envelope::ping("dev", 1, 100);
+        assert_eq!(envelope_frame_bytes(&ping), 256);
+        let chunk = Envelope::file_chunk("dev", 1, 100, "a.bin", 0, &"x".repeat(1000));
+        assert_eq!(envelope_frame_bytes(&chunk), 1256);
+        let manifest = Envelope::file_manifest(
+            "dev",
+            1,
+            100,
+            vec![FileEntry {
+                path: "a.txt".to_string(),
+                size: 3,
+                hash: "abc".to_string(),
+                mtime_ms: 1,
+            }],
+        );
+        assert_eq!(envelope_frame_bytes(&manifest), 456);
+    }
+
+    #[test]
+    fn send_ewma_seeds_then_blends_and_skips_noise() {
+        // First real sample seeds the average.
+        let seeded = update_send_ewma(None, 65_536, Duration::from_millis(1000));
+        assert_eq!(seeded, Some(65_536));
+        // A sub-millisecond sample is noise: the value is unchanged.
+        assert_eq!(
+            update_send_ewma(seeded, 65_536, Duration::from_micros(100)),
+            seeded
+        );
+        // A second sample at half the speed blends 0.7 / 0.3.
+        let blended = update_send_ewma(seeded, 32_768, Duration::from_millis(1000)).unwrap();
+        assert_eq!(blended, (65_536f64 * 0.7 + 32_768f64 * 0.3) as u64);
+        // An empty send leaves the value alone.
+        assert_eq!(
+            update_send_ewma(seeded, 0, Duration::from_millis(1000)),
+            seeded
+        );
+        assert_eq!(update_send_ewma(None, 0, Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn chunk_bytes_for_prefers_full_chunks_when_fast_or_unmeasured() {
+        assert_eq!(chunk_bytes_for(None, 1_000_000), FILE_CHUNK_BYTES);
+        assert_eq!(
+            chunk_bytes_for(Some(10 * 1024 * 1024), 1_000_000),
+            FILE_CHUNK_BYTES
+        );
+        // ~1 s per frame at the measured rate: 30 KB/s -> 30 KiB.
+        assert_eq!(chunk_bytes_for(Some(30 * 1024), 1_000_000), 30 * 1024);
+        // The floor is 8 KiB, even on a near-dead link.
+        assert_eq!(chunk_bytes_for(Some(100), 1_000_000), FILE_CHUNK_MIN_BYTES);
+        assert_eq!(chunk_bytes_for(Some(0), 1_000_000), FILE_CHUNK_BYTES);
+    }
+
+    #[test]
+    fn chunk_bytes_for_keeps_big_files_under_the_bulk_cap() {
+        // A 256 MiB file at 5 KB/s would want 8 KiB chunks (32,768
+        // envelopes, over the 8192 bulk cap — the oldest would be
+        // dropped mid-stream). The count guard lifts the chunk to
+        // ~33 KiB so the whole file stays under ~8000 envelopes.
+        let chunk = chunk_bytes_for(Some(5 * 1024), MAX_FILE_BYTES);
+        assert!(chunk >= 32 * 1024 && chunk <= FILE_CHUNK_BYTES as usize);
+        assert!(MAX_FILE_BYTES.div_ceil(chunk as u64) <= 8000);
+        // A small file is unaffected by the guard.
+        assert_eq!(
+            chunk_bytes_for(Some(5 * 1024), 1_000_000),
+            FILE_CHUNK_MIN_BYTES
+        );
     }
 }
