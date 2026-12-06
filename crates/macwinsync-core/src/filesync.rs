@@ -35,6 +35,15 @@
 //!   tombstone, the file was recreated and we download it.
 //! - Incoming files land in `.macwinsync-tmp/` and are only renamed
 //!   into place after the full hash verifies (FileDone).
+//! - Transfers resume (Phase 2, #10): an interrupted transfer keeps
+//!   its temp file and its received offset, and the next FileMeta for
+//!   the same content (same hash + size) picks up where it stopped —
+//!   the receiver reports the offset in FileRequest and the sender
+//!   resumes from it. A sender that restarts from 0 anyway (an old
+//!   peer ignoring the offset) is handled by truncating the temp
+//!   file and taking the new stream from the start. Completion still
+//!   requires the full hash check: a corrupt or partial temp file is
+//!   never renamed into place.
 //! - Paths are validated on receipt: no `..`, no absolute paths, no
 //!   backslashes — a malicious or buggy peer cannot write outside
 //!   the sync folder.
@@ -71,8 +80,12 @@ pub enum RemoteAction {
 /// Outcome of a FileMeta arriving from a peer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaDecision {
-    /// Start (or restart) receiving this file.
-    Start,
+    /// Start receiving this file. `resume_from` is the byte offset
+    /// the transfer continues at (Phase 2, #10): 0 for a fresh
+    /// transfer, or the retained received count when the same
+    /// content (same hash + size) was already partly received and
+    /// its temp file is still intact.
+    Start { resume_from: u64 },
     /// Our copy is newer or identical: ignore the transfer.
     Ignore,
 }
@@ -83,8 +96,12 @@ pub enum ChunkDecision {
     /// Appended; more chunks expected.
     Appended,
     /// Offset did not match the bytes received so far, or the transfer
-    /// is unknown: discard the temp file; the sender re-sends on the
-    /// next manifest exchange.
+    /// is unknown: the chunk is dropped, but the temp file and the
+    /// transfer state are RETAINED (Phase 2, #10) — the sender
+    /// re-sends on the next manifest exchange and resumes from the
+    /// retained offset instead of restarting from 0. Only a
+    /// FileDone hash/size mismatch discards the temp file, because
+    /// then the received bytes are proven wrong.
     Aborted,
 }
 
@@ -350,6 +367,21 @@ fn rel_path_of(root: &Path, path: &Path) -> String {
 
 /// Read one chunk of a local file for sending.
 pub fn read_chunk(root: &Path, rel_path: &str, offset: u64) -> Result<Vec<u8>> {
+    read_chunk_sized(root, rel_path, offset, FILE_CHUNK_BYTES)
+}
+
+/// Read at most `max_bytes` of a local file for sending, starting at
+/// `offset`. The size is clamped to `[1, FILE_CHUNK_BYTES]`: the
+/// sender uses a smaller chunk on a slow link (Phase 2, #9 — see
+/// `protocol::chunk_bytes_for`), but never more than one protocol
+/// chunk. The receiver accepts any chunk length, so a smaller chunk
+/// needs no negotiation.
+pub fn read_chunk_sized(
+    root: &Path,
+    rel_path: &str,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
     if !validate_rel_path(rel_path) {
         return Err(err(format!("unsafe file path: {rel_path}")));
     }
@@ -357,9 +389,10 @@ pub fn read_chunk(root: &Path, rel_path: &str, offset: u64) -> Result<Vec<u8>> {
     let mut f = std::fs::File::open(&full)?;
     use std::io::Seek;
     f.seek(std::io::SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; FILE_CHUNK_BYTES];
-    let n = f.read(&mut buf)?;
-    buf.truncate(n);
+    let n = max_bytes.clamp(1, FILE_CHUNK_BYTES);
+    let mut buf = vec![0u8; n];
+    let read = f.read(&mut buf)?;
+    buf.truncate(read);
     Ok(buf)
 }
 
@@ -808,6 +841,16 @@ impl FileEngine {
     /// when the transfer is a stale ancestor — mtime no longer
     /// decides, so a skewed clock cannot silently drop the peer's
     /// edit.
+    ///
+    /// Resume (Phase 2, #10): when a transfer for the same content
+    /// (same hash + size) is already in progress, its temp file and
+    /// received offset are kept and the transfer continues from
+    /// there. The offset is clamped to the temp file's actual length
+    /// on disk — the receiver never trusts its own counter over
+    /// what is provably on disk — and a temp file that is longer
+    /// than the counter (a failed append wrote part of a chunk) is
+    /// truncated back to the counter first. A different version, or
+    /// a temp file that vanished, restarts from 0 as before.
     pub fn on_remote_meta(&mut self, peer_id: &str, entry: &FileEntry) -> MetaDecision {
         if !validate_rel_path(&entry.path) {
             return MetaDecision::Ignore;
@@ -825,6 +868,35 @@ impl FileEngine {
                 VersionRelation::RemoteChanged | VersionRelation::Diverged => {}
             }
         }
+        let key = (peer_id.to_string(), entry.path.clone());
+        if let Some(inc) = self.incoming.get(&key) {
+            if inc.entry.hash == entry.hash && inc.entry.size == entry.size {
+                match std::fs::metadata(&inc.tmp_path).map(|m| m.len()) {
+                    Ok(actual) => {
+                        let resume_from = inc.received.min(actual).min(entry.size);
+                        if actual > resume_from {
+                            // Temp file longer than the received
+                            // count: truncate it back so the next
+                            // chunk lands at the right offset
+                            // instead of after garbage bytes.
+                            if let Ok(f) =
+                                std::fs::OpenOptions::new().write(true).open(&inc.tmp_path)
+                            {
+                                let _ = f.set_len(resume_from);
+                            }
+                        }
+                        if let Some(inc) = self.incoming.get_mut(&key) {
+                            inc.received = resume_from;
+                        }
+                        return MetaDecision::Start { resume_from };
+                    }
+                    Err(_) => {
+                        // Temp file vanished: fall through to a
+                        // fresh start below (it recreates the file).
+                    }
+                }
+            }
+        }
         // (Re)start the transfer: fresh temp file, offset 0.
         let tmp_path = self.tmp_path(peer_id, &entry.path);
         let _ = std::fs::create_dir_all(self.root.join(FILE_TMP_DIR));
@@ -832,19 +904,59 @@ impl FileEngine {
             return MetaDecision::Ignore;
         }
         self.incoming.insert(
-            (peer_id.to_string(), entry.path.clone()),
+            key,
             IncomingFile {
                 entry: entry.clone(),
                 received: 0,
                 tmp_path,
             },
         );
-        MetaDecision::Start
+        MetaDecision::Start { resume_from: 0 }
+    }
+
+    /// The byte offset a re-send of `path` from `peer_id` should
+    /// resume from (Phase 2, #10): the retained received count of
+    /// the in-progress transfer for the version the peer's manifest
+    /// actually lists, clamped to the temp file's actual length on
+    /// disk and to the file size. 0 when there is nothing resumable
+    /// — no transfer in progress, a different version, or a temp
+    /// file that is gone. The desktop puts this in the FileRequest
+    /// envelope; the sender clamps it again on its side, and the
+    /// receiver re-validates every chunk's offset against its own
+    /// counter, so a peer-supplied offset can never corrupt a file.
+    pub fn resume_offset(&self, peer_id: &str, path: &str) -> u64 {
+        let key = (peer_id.to_string(), path.to_string());
+        let Some(inc) = self.incoming.get(&key) else {
+            return 0;
+        };
+        let remote_matches = self
+            .remote
+            .get(peer_id)
+            .and_then(|m| m.get(path))
+            .is_some_and(|e| e.hash == inc.entry.hash && e.size == inc.entry.size);
+        if !remote_matches {
+            return 0;
+        }
+        let actual = std::fs::metadata(&inc.tmp_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        inc.received.min(actual).min(inc.entry.size)
     }
 
     /// A FileChunk arrived: append it when the offset matches, else
-    /// abort the transfer (the sender re-sends on the next manifest
-    /// exchange).
+    /// abort the chunk (the transfer state and its temp file are
+    /// RETAINED — Phase 2, #10 — so the next FileMeta resumes from
+    /// the retained offset instead of restarting from 0).
+    ///
+    /// Two special cases: a chunk at offset 0 while bytes were
+    /// already received means the sender restarted from 0 anyway
+    /// (an old peer that ignored the resume offset in FileRequest,
+    /// or a fresh re-send) — the temp file is truncated and the new
+    /// stream is taken from the start. And a failed append truncates
+    /// the temp file back to the received count first, so a partial
+    /// chunk write cannot leave garbage bytes after the valid prefix.
+    /// Completion still requires the full hash check in
+    /// on_remote_done, so none of this can commit a corrupt file.
     pub fn on_remote_chunk(
         &mut self,
         peer_id: &str,
@@ -853,14 +965,32 @@ impl FileEngine {
         data: &[u8],
     ) -> ChunkDecision {
         let key = (peer_id.to_string(), path.to_string());
-        let (tmp_path, received, size) = {
+        let (tmp_path, mut received, size) = {
             let Some(inc) = self.incoming.get(&key) else {
                 return ChunkDecision::Aborted;
             };
             (inc.tmp_path.clone(), inc.received, inc.entry.size)
         };
-        if offset != received || offset + data.len() as u64 > size {
-            self.abort_incoming(&key);
+        // An oversize chunk is invalid whatever the offset says
+        // (checked_add: a peer-supplied offset near u64::MAX must
+        // not wrap around the check).
+        if offset
+            .checked_add(data.len() as u64)
+            .is_none_or(|end| end > size)
+        {
+            return ChunkDecision::Aborted;
+        }
+        if offset == 0 && received > 0 {
+            // Sender restarted from 0: truncate and take the new
+            // stream from the start.
+            if std::fs::File::create(&tmp_path).is_err() {
+                return ChunkDecision::Aborted;
+            }
+            if let Some(inc) = self.incoming.get_mut(&key) {
+                inc.received = 0;
+            }
+            received = 0;
+        } else if offset != received {
             return ChunkDecision::Aborted;
         }
         let ok = (|| -> std::io::Result<()> {
@@ -869,20 +999,18 @@ impl FileEngine {
             Ok(())
         })();
         if ok.is_err() {
-            self.abort_incoming(&key);
+            // A failed write_all may have written part of the chunk:
+            // truncate the temp file back to the received count so
+            // the prefix stays valid for the next resume.
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp_path) {
+                let _ = f.set_len(received);
+            }
             return ChunkDecision::Aborted;
         }
         if let Some(inc) = self.incoming.get_mut(&key) {
             inc.received += data.len() as u64;
         }
         ChunkDecision::Appended
-    }
-
-    /// Drop an in-progress transfer and its temp file.
-    fn abort_incoming(&mut self, key: &(String, String)) {
-        if let Some(inc) = self.incoming.remove(key) {
-            let _ = std::fs::remove_file(&inc.tmp_path);
-        }
     }
 
     /// A FileDone arrived: verify size + hash, then atomically rename
@@ -1140,7 +1268,10 @@ mod tests {
         entry: &FileEntry,
         content: &[u8],
     ) -> DoneDecision {
-        assert_eq!(eng.on_remote_meta(peer, entry), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_meta(peer, entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
         assert_eq!(
             eng.on_remote_chunk(peer, &entry.path, 0, content),
             ChunkDecision::Appended
@@ -1244,14 +1375,20 @@ mod tests {
             hash: crate::device::hex_encode(&h.finalize()),
             mtime_ms: 5000,
         };
-        assert_eq!(eng.on_remote_meta("peer", &entry), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
         // Wrong offset aborts.
         assert_eq!(
             eng.on_remote_chunk("peer", "sub/f.txt", 5, b"xxxxx"),
             ChunkDecision::Aborted
         );
         // Restart and deliver correctly, in two chunks.
-        assert_eq!(eng.on_remote_meta("peer", &entry), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
         assert_eq!(
             eng.on_remote_chunk("peer", "sub/f.txt", 0, &content[..10]),
             ChunkDecision::Appended
@@ -1561,7 +1698,10 @@ mod tests {
         let (m, _) = scan_dir(&root, Some(&prev)).unwrap();
         eng.on_local_scan(m, 2000);
         let remote = entry_for("f.txt", b"peer edit", v0.mtime_ms - 300_000);
-        assert_eq!(eng.on_remote_meta("peer", &remote), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_meta("peer", &remote),
+            MetaDecision::Start { resume_from: 0 }
+        );
     }
 
     #[test]
@@ -1575,7 +1715,10 @@ mod tests {
         // Peer sends v1; the transfer starts while local is still v0...
         let v1_content = b"v1 from peer";
         let v1 = entry_for("f.txt", v1_content, v0.mtime_ms + 1000);
-        assert_eq!(eng.on_remote_meta("peer", &v1), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_meta("peer", &v1),
+            MetaDecision::Start { resume_from: 0 }
+        );
         assert_eq!(
             eng.on_remote_chunk("peer", "f.txt", 0, v1_content),
             ChunkDecision::Appended
@@ -1726,5 +1869,379 @@ mod tests {
             other => panic!("expected CommittedWithConflict, got {other:?}"),
         }
         assert_eq!(hash_file(&root.join("big.bin")).unwrap(), remote.hash);
+    }
+
+    /// Drive an incoming transfer in `chunk` pieces, stopping after
+    /// `stop_after` bytes to simulate an interruption (disconnect /
+    /// timeout), then re-drive the FileMeta and the rest.
+    fn receive_partial(
+        eng: &mut FileEngine,
+        peer: &str,
+        entry: &FileEntry,
+        content: &[u8],
+        chunk: usize,
+        stop_after: usize,
+    ) -> MetaDecision {
+        assert_eq!(
+            eng.on_remote_meta(peer, entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        let mut offset = 0usize;
+        while offset < stop_after {
+            let end = (offset + chunk).min(stop_after);
+            assert_eq!(
+                eng.on_remote_chunk(peer, &entry.path, offset as u64, &content[offset..end]),
+                ChunkDecision::Appended
+            );
+            offset = end;
+        }
+        eng.on_remote_meta(peer, entry)
+    }
+
+    #[test]
+    fn interrupted_transfer_resumes_from_half() {
+        // 1 MiB in 100 KiB chunks, interrupted at 50%: the second
+        // FileMeta resumes from 512 KiB, not 0, and the committed
+        // file is byte-identical.
+        let root = tmp_root();
+        let content: Vec<u8> = (0..1024 * 1024).map(|i| (i % 253) as u8).collect();
+        let entry = entry_for("f.bin", &content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &entry, &content, 100 * 1024, 512 * 1024),
+            MetaDecision::Start {
+                resume_from: 512 * 1024
+            }
+        );
+        let mut offset = 512 * 1024;
+        while offset < content.len() {
+            let end = (offset + 100 * 1024).min(content.len());
+            assert_eq!(
+                eng.on_remote_chunk("peer", "f.bin", offset as u64, &content[offset..end]),
+                ChunkDecision::Appended
+            );
+            offset = end;
+        }
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), content);
+    }
+
+    #[test]
+    fn ninety_percent_interrupted_transfer_resumes() {
+        // The headline #10 case: a transfer interrupted at 90%
+        // resumes from ~90%, not 0 — only the last 10% crosses the
+        // wire again.
+        let root = tmp_root();
+        let content: Vec<u8> = (0..1_000_000).map(|i| (i % 251) as u8).collect();
+        let entry = entry_for("big.bin", &content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &entry, &content, 100_000, 900_000),
+            MetaDecision::Start {
+                resume_from: 900_000
+            }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "big.bin", 900_000, &content[900_000..]),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("big.bin")).unwrap(), content);
+    }
+
+    #[test]
+    fn aborted_chunk_retains_temp_file_and_resumes() {
+        // A chunk with the wrong offset aborts the chunk but keeps
+        // the temp file and the transfer: the next FileMeta resumes
+        // from the retained offset instead of restarting.
+        let root = tmp_root();
+        let content = b"0123456789abcdefghij";
+        let entry = entry_for("f.bin", content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![entry.clone()]),
+            vec![RemoteAction::Download("f.bin".to_string())]
+        );
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 0, &content[..10]),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 10);
+        // Wrong offset (5 != 10): aborted, but nothing is lost.
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 5, b"xxxxx"),
+            ChunkDecision::Aborted
+        );
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 10);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 10 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 10, &content[10..]),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), content);
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 0);
+    }
+
+    #[test]
+    fn old_sender_restart_from_zero_is_accepted() {
+        // An old peer ignores the resume offset and re-sends from
+        // 0: the first chunk at offset 0 truncates the temp file
+        // and the new stream is taken from the start — the transfer
+        // still completes, from 0, as before.
+        let root = tmp_root();
+        let content: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let entry = entry_for("f.bin", &content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &entry, &content, 50_000, 100_000),
+            MetaDecision::Start {
+                resume_from: 100_000
+            }
+        );
+        // Old sender: same bytes, from 0.
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 0, &content[..50_000]),
+            ChunkDecision::Appended
+        );
+        let mut offset = 50_000;
+        while offset < content.len() {
+            let end = (offset + 50_000).min(content.len());
+            assert_eq!(
+                eng.on_remote_chunk("peer", "f.bin", offset as u64, &content[offset..end]),
+                ChunkDecision::Appended
+            );
+            offset = end;
+        }
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        // Truncation happened: the file is exactly the content, not
+        // the old 100 KiB prefix plus a full copy.
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), content);
+    }
+
+    #[test]
+    fn resume_with_new_version_restarts_from_zero() {
+        // The peer edited the file mid-transfer: the new FileMeta
+        // carries a different hash, so the partial temp file is
+        // discarded and the new version starts from 0 — a resume
+        // must never mix bytes from two versions.
+        let root = tmp_root();
+        let v1: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+        let v2: Vec<u8> = (0..120_000).map(|i| (255 - i % 251) as u8).collect();
+        let e1 = entry_for("f.bin", &v1, 5000);
+        let e2 = entry_for("f.bin", &v2, 6000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &e1, &v1, 50_000, 50_000),
+            MetaDecision::Start {
+                resume_from: 50_000
+            }
+        );
+        assert_eq!(
+            eng.on_remote_meta("peer", &e2),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        let mut offset = 0usize;
+        while offset < v2.len() {
+            let end = (offset + 50_000).min(v2.len());
+            assert_eq!(
+                eng.on_remote_chunk("peer", "f.bin", offset as u64, &v2[offset..end]),
+                ChunkDecision::Appended
+            );
+            offset = end;
+        }
+        assert_eq!(eng.on_remote_done("peer", &e2), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), v2);
+    }
+
+    #[test]
+    fn resume_offset_needs_a_matching_manifest_entry() {
+        // The offset is only offered for the version the peer's
+        // manifest actually lists: without a manifest, or with a
+        // manifest listing a different version, the answer is 0.
+        let root = tmp_root();
+        let content = b"0123456789abcdefghij";
+        let entry = entry_for("f.bin", content, 5000);
+        let other = entry_for("f.bin", b"different content here", 6000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 0, &content[..10]),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 0);
+        eng.on_remote_manifest("peer", vec![other]);
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 0);
+        eng.on_remote_manifest("peer", vec![entry.clone()]);
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 10);
+    }
+
+    #[test]
+    fn resume_clamps_to_temp_file_length() {
+        // The temp file was truncated externally to 25% while the
+        // counter said 50%: the resume offset follows what is
+        // provably on disk, and the re-sent bytes fill the rest.
+        let root = tmp_root();
+        let content: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        let entry = entry_for("f.bin", &content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &entry, &content, 50_000, 100_000),
+            MetaDecision::Start {
+                resume_from: 100_000
+            }
+        );
+        // Externally truncate the single .part file to 50 KiB.
+        let tmp = root.join(FILE_TMP_DIR);
+        let part = std::fs::read_dir(&tmp)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let f = std::fs::OpenOptions::new().write(true).open(&part).unwrap();
+        f.set_len(50_000).unwrap();
+        drop(f);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start {
+                resume_from: 50_000
+            }
+        );
+        let mut offset = 50_000;
+        while offset < content.len() {
+            let end = (offset + 50_000).min(content.len());
+            assert_eq!(
+                eng.on_remote_chunk("peer", "f.bin", offset as u64, &content[offset..end]),
+                ChunkDecision::Appended
+            );
+            offset = end;
+        }
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), content);
+    }
+
+    #[test]
+    fn resume_composes_with_conflict() {
+        // Resume and conflict preservation compose: an interrupted
+        // transfer of a diverged file still preserves the local
+        // version as a conflict file at commit time.
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        // Local edit after agreement, then the peer's version
+        // arrives — interrupted halfway, then resumed.
+        write_file(&root, "f.txt", "local edit, longer");
+        let mut prev = BTreeMap::new();
+        prev.insert(v0.path.clone(), v0.clone());
+        let (m, _) = scan_dir(&root, Some(&prev)).unwrap();
+        eng.on_local_scan(m, 2000);
+        let remote_content = b"peer edit, longer still";
+        let remote = entry_for("f.txt", remote_content, v0.mtime_ms + 1000);
+        assert_eq!(
+            receive_partial(&mut eng, "peer", &remote, remote_content, 10, 10),
+            MetaDecision::Start { resume_from: 10 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.txt", 10, &remote_content[10..]),
+            ChunkDecision::Appended
+        );
+        match eng.on_remote_done("peer", &remote) {
+            DoneDecision::CommittedWithConflict { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"local edit, longer"
+                );
+            }
+            other => panic!("expected CommittedWithConflict, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), remote_content);
+        assert_eq!(eng.conflicts, 1);
+    }
+
+    #[test]
+    fn manifest_resend_after_interruption_resumes() {
+        // The 60 s manifest cadence is the retry mechanism: after an
+        // interruption it must re-drive the transfer from the
+        // retained offset, not from 0. Drives the whole loop the way
+        // the desktop does: manifest -> Download -> resume_offset
+        // -> FileMeta -> chunks -> FileDone.
+        let root = tmp_root();
+        let content: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        let entry = entry_for("f.bin", &content, 5000);
+        let mut eng = FileEngine::new(root.clone());
+        // First manifest: fresh download.
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![entry.clone()]),
+            vec![RemoteAction::Download("f.bin".to_string())]
+        );
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 0);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 0, &content[..150_000]),
+            ChunkDecision::Appended
+        );
+        // Connection drops here: no engine call at all, the state
+        // just sits. The next manifest re-drives the download...
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![entry.clone()]),
+            vec![RemoteAction::Download("f.bin".to_string())]
+        );
+        // ...and the FileRequest it triggers carries the retained
+        // offset, so the re-sent FileMeta resumes from 150 KiB.
+        assert_eq!(eng.resume_offset("peer", "f.bin"), 150_000);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start {
+                resume_from: 150_000
+            }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.bin", 150_000, &content[150_000..]),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Committed);
+        assert_eq!(std::fs::read(root.join("f.bin")).unwrap(), content);
+    }
+
+    #[test]
+    fn read_chunk_sized_respects_bounds() {
+        let root = tmp_root();
+        let content: Vec<u8> = (0..200_000).map(|i| (i % 251) as u8).collect();
+        write_bytes(&root, "f.bin", &content);
+        // A small cap reads at most that many bytes.
+        let small = read_chunk_sized(&root, "f.bin", 0, 8192).unwrap();
+        assert_eq!(small.len(), 8192);
+        assert_eq!(small, content[..8192]);
+        // Offset + small cap reads the tail.
+        let tail = read_chunk_sized(&root, "f.bin", 190_000, 8192).unwrap();
+        assert_eq!(tail, content[190_000..198_192]);
+        // Over the protocol max is capped, never more than a chunk.
+        let big = read_chunk_sized(&root, "f.bin", 0, 1_000_000).unwrap();
+        assert_eq!(big.len(), FILE_CHUNK_BYTES);
+        // Zero is clamped to 1 byte, never an empty read that would
+        // look like end-of-file to the sender.
+        let one = read_chunk_sized(&root, "f.bin", 0, 0).unwrap();
+        assert_eq!(one.len(), 1);
+        // Past EOF reads empty (the sender stops there).
+        assert!(read_chunk_sized(&root, "f.bin", 200_000, 8192)
+            .unwrap()
+            .is_empty());
     }
 }

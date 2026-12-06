@@ -22,17 +22,18 @@ use macwinsync_core::discovery::{
     addresses_changed, advertise_addresses, Discovery, DiscoveryEvent,
 };
 use macwinsync_core::filesync::{
-    cleanup_stale_parts, scan_dir, ChunkDecision, ConflictRecord, DeleteOutcome, DoneDecision,
-    FileEngine, LocalChange, MetaDecision, RemoteAction,
+    cleanup_stale_parts, read_chunk_sized, scan_dir, ChunkDecision, ConflictRecord, DeleteOutcome,
+    DoneDecision, FileEngine, LocalChange, MetaDecision, RemoteAction,
 };
 use macwinsync_core::history::{
     looks_like_secret, prune_expired, record as record_history_entry, HistoryEntry, HistoryKind,
     HistorySource,
 };
 use macwinsync_core::protocol::{
-    is_recently_active, Envelope, FileEntry, HeartbeatState, MessageType, PeerFileCaps,
-    PeerHeartbeatCaps, PeerImageCaps, CAP_CLIPBOARD_IMAGE, CAP_FILE_SYNC, CAP_HEARTBEAT_ACK,
-    HEARTBEAT_INTERVAL_MS, MAX_CLIPBOARD_IMAGE_BYTES, MAX_MISSED_HEARTBEATS,
+    chunk_bytes_for, envelope_frame_bytes, is_recently_active, update_send_ewma, write_timeout_for,
+    Envelope, FileEntry, HeartbeatState, MessageType, PeerFileCaps, PeerHeartbeatCaps,
+    PeerImageCaps, CAP_CLIPBOARD_IMAGE, CAP_FILE_SYNC, CAP_HEARTBEAT_ACK, HEARTBEAT_INTERVAL_MS,
+    MAX_CLIPBOARD_IMAGE_BYTES, MAX_MISSED_HEARTBEATS, WRITE_TIMEOUT_MIN,
 };
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::{hash_bytes, hash_text, AppliedClipboard, SyncEngine};
@@ -40,7 +41,8 @@ use macwinsync_core::syncfolder::ensure_sync_folder_for;
 use macwinsync_core::transport::{
     accept_tls, build_client_config, build_server_config, build_tofu_server_config,
     connect_tls_timeout, handle_pair_request, peer_fingerprint, pin_peer_from_response,
-    recv_envelope, send_envelope, send_pair_request_tls, PairingRequest, PAIRING_PORT, SYNC_PORT,
+    recv_envelope, send_envelope, send_pair_request_tls, PairingRequest, TlsClientStream,
+    TlsServerStream, PAIRING_PORT, SYNC_PORT,
 };
 use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use serde::Serialize;
@@ -217,7 +219,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(200);
 /// (one 64 KiB chunk per 200 ms). Looping back immediately lets the
 /// budget run back to back.
 const BULK_BUSY_WAIT: Duration = Duration::from_millis(5);
-/// Write timeout on a sync connection. The reader thread blocks in a
+/// Write timeout floor on a sync connection (Phase 2, #9: this is
+/// now the FLOOR of the adaptive write timeout, not a fixed value —
+/// see `protocol::write_timeout_for`). The reader thread blocks in a
 /// read while holding the connection mutex, and the sender worker takes
 /// the same mutex to write; with no write timeout a full TCP window
 /// deadlocks the pair (writer holds the lock, peer's reader starves,
@@ -229,11 +233,14 @@ const BULK_BUSY_WAIT: Duration = Duration::from_millis(5);
 /// and a full frame that was already delivered and processed is
 /// re-sent once, which is harmless for these envelope types
 /// (clipboard set and file chunks are idempotent; a manifest is
-/// re-applied). Trade-off (review, v0.3.4): a link sustaining under
-/// ~43 KB/s can never deliver one 64 KiB chunk inside 1500 ms, so
-/// file sync to such a peer loops (timeout → drop → resend); fine on
-/// LAN, where this is designed to run.
-const WRITE_TIMEOUT: Duration = Duration::from_millis(1500);
+/// re-applied). The sender worker sets the per-envelope timeout
+/// before each write (`send_envelope_timed`): small frames keep this
+/// 1500 ms floor, a 64 KiB chunk frame on a slow link gets up to
+/// `WRITE_TIMEOUT_MAX` (30 s), and a link sustaining under ~43 KB/s
+/// can now complete a chunk instead of looping (timeout → drop →
+/// resend); an interrupted transfer resumes from its breakpoint
+/// instead of restarting from 0 (Phase 2, #10).
+const WRITE_TIMEOUT: Duration = WRITE_TIMEOUT_MIN;
 /// Failed pairing attempts before the window is force-closed (finding 4).
 const MAX_PAIRING_FAILURES: u32 = 5;
 /// How long the status window shows "Waking up… reconnecting" after
@@ -340,8 +347,34 @@ struct Status {
 /// Read + Write as a single trait: a trait object allows only one
 /// non-auto trait, so `dyn Read + Write` does not compile. This erases
 /// the client/server stream types into one shared connection type.
-trait ReadWrite: Read + Write {}
-impl<T: Read + Write> ReadWrite for T {}
+///
+/// `set_write_timeout` sets the socket's SO_SNDTIMEO when the
+/// underlying transport is a socket (Phase 2, #9): the sender worker
+/// sets a per-envelope adaptive timeout before each write, so a slow
+/// link can deliver a 64 KiB chunk frame. The default is a no-op for
+/// streams without a socket (ClosedStream). The blanket impl is
+/// deliberately NOT used here: each stream type gets an explicit impl
+/// so the TLS streams can reach their inner TcpStream.
+trait ReadWrite: Read + Write {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        let _ = timeout;
+        Ok(())
+    }
+}
+
+impl ReadWrite for TlsClientStream {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.get_ref().set_write_timeout(timeout)
+    }
+}
+
+impl ReadWrite for TlsServerStream {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> std::io::Result<()> {
+        self.get_ref().set_write_timeout(timeout)
+    }
+}
+
+impl ReadWrite for ClosedStream {}
 
 /// One live sync connection, shared between the sender worker (writes)
 /// and its reader thread (reads). Both directions run on the same TLS
@@ -581,6 +614,17 @@ struct AppState {
     /// unanswered. A Pong-capable peer is dropped after
     /// MAX_MISSED_HEARTBEATS unanswered Pings.
     peer_heartbeat: Mutex<HashMap<String, HeartbeatState>>,
+    /// Per-peer measured send bandwidth, bytes/s (Phase 2, #9):
+    /// the sender worker updates it after each successful envelope
+    /// write (EWMA, see `protocol::update_send_ewma`), and the file
+    /// sender reads it to size chunks for slow peers
+    /// (`protocol::chunk_bytes_for`) and to scale the per-envelope
+    /// write timeout. Survives reconnects (it describes the link,
+    /// not the connection); cleared when a peer is unpaired.
+    /// Lock order: taken on its own, never while holding another
+    /// AppState lock — the worker updates it after releasing the
+    /// connection lock, and the sender reads it before queueing.
+    send_bps: Mutex<HashMap<String, u64>>,
     /// Peers that send heartbeats (Phase 1, #6): a peer proves it
     /// by advertising any caps field in its Hello (v0.3+) or by
     /// sending us a Ping. Send-side activity only counts toward
@@ -868,6 +912,28 @@ impl AppState {
             .get(peer_id)
             .map(|c| c.capable())
             .unwrap_or(false)
+    }
+
+    /// Measured send bandwidth to this peer, bytes/s (Phase 2,
+    /// #9): None when nothing has been measured yet, in which case
+    /// the sender assumes the minimum (see
+    /// `protocol::ASSUMED_MIN_BANDWIDTH_BPS`).
+    fn peer_send_bps(&self, peer_id: &str) -> Option<u64> {
+        lock_or_recover(&self.send_bps, "send_bps", &self.file_logger)
+            .get(peer_id)
+            .copied()
+    }
+
+    /// Blend one successful send into this peer's measured send
+    /// bandwidth (Phase 2, #9). Called by the sender worker after
+    /// a send that actually went out; a failed send records nothing
+    /// (the connection is dropped instead).
+    fn note_send_sample(&self, peer_id: &str, bytes: usize, elapsed: Duration) {
+        let mut map = lock_or_recover(&self.send_bps, "send_bps", &self.file_logger);
+        let current = map.get(peer_id).copied();
+        if let Some(next) = update_send_ewma(current, bytes, elapsed) {
+            map.insert(peer_id.to_string(), next);
+        }
     }
 
     /// Whether this peer sends heartbeats (Phase 1, #6): proven by
@@ -2435,6 +2501,7 @@ fn main() {
         peer_image_caps: Mutex::new(HashMap::new()),
         peer_pong_caps: Mutex::new(HashMap::new()),
         peer_heartbeat: Mutex::new(HashMap::new()),
+        send_bps: Mutex::new(HashMap::new()),
         peer_sends_heartbeat: Mutex::new(std::collections::HashSet::new()),
         image_drop_warned: Mutex::new(std::collections::HashSet::new()),
         peer_last_activity: Mutex::new(HashMap::new()),
@@ -2914,6 +2981,31 @@ fn spawn_sync_loop(
     spawn_tls_server(state, sync_listener);
 }
 
+/// Write one envelope to a locked connection with a per-envelope
+/// adaptive write timeout (Phase 2, #9), and report the frame size
+/// and write duration so the caller can feed its per-peer bandwidth
+/// measurement. The timeout scales with the frame size and the
+/// peer's measured bandwidth (`protocol::write_timeout_for`): a
+/// small frame keeps the 1500 ms floor, a 64 KiB chunk on a slow
+/// link gets up to 30 s, and a dead peer still cannot hold the
+/// connection lock longer than that. The timeout is set on the
+/// socket under the same connection lock that guards the write, so
+/// no other writer can interleave a different timeout in between.
+/// Returns the send result, the frame's estimated byte size, and
+/// how long the write took.
+fn send_envelope_timed(
+    stream: &mut Box<dyn ReadWrite + Send>,
+    env: &Envelope,
+    measured_bps: Option<u64>,
+) -> (macwinsync_core::Result<()>, usize, Duration) {
+    let frame_bytes = envelope_frame_bytes(env);
+    let timeout = write_timeout_for(frame_bytes, measured_bps);
+    let _ = stream.set_write_timeout(Some(timeout));
+    let started = std::time::Instant::now();
+    let result = send_envelope(stream, env);
+    (result, frame_bytes, started.elapsed())
+}
+
 /// Sender worker (finding 3 / NEW-3): one shared TLS connection per
 /// paired peer, `hello` on a fresh connect, and **per-peer** outbox
 /// queues retried independently. A stuck or offline peer stalls only
@@ -3026,6 +3118,12 @@ fn spawn_sender_worker(
                     state.outbox_depth.fetch_sub(dropped, Ordering::SeqCst);
                 }
                 backoffs.retain(|id, _| ids.contains(id.as_str()));
+                // Per-peer bandwidth measurements go with the peer
+                // (Phase 2, #9): an unpaired peer must not keep a
+                // stale measurement that would size a future
+                // peer's chunks or timeouts.
+                lock_or_recover(&state.send_bps, "send_bps", &state.file_logger)
+                    .retain(|id, _| ids.contains(id.as_str()));
                 // Heartbeat state is per-connection and cleared by
                 // drop_conn, but an unpaired peer with no live
                 // connection could still hold an entry — prune it
@@ -3255,8 +3353,9 @@ fn spawn_sender_worker(
                     // macOS before this change. Leaving the envelope at
                     // the queue head and retrying in `BULK_BUSY_WAIT`
                     // keeps the worker responsive.
-                    let sent = match conn.try_lock() {
-                        Ok(mut guard) => send_envelope(&mut *guard, &env),
+                    let measured_bps = state.peer_send_bps(&peer_id);
+                    let (sent, frame_bytes, elapsed) = match conn.try_lock() {
+                        Ok(mut guard) => send_envelope_timed(&mut *guard, &env, measured_bps),
                         Err(_) => {
                             conn_busy = true;
                             break;
@@ -3268,6 +3367,11 @@ fn spawn_sender_worker(
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                             backoffs.remove(&peer_id);
                             sent_any = true;
+                            // Bandwidth measurement (Phase 2, #9):
+                            // a successful send feeds the per-peer
+                            // EWMA the adaptive timeout and chunk
+                            // sizing read.
+                            state.note_send_sample(&peer_id, frame_bytes, elapsed);
                             // Heartbeat bookkeeping (Phase 1, #6): a
                             // Ping that actually went out starts the
                             // wait for its Pong.
@@ -3324,8 +3428,9 @@ fn spawn_sender_worker(
                     if cost > budget && sent_any {
                         break;
                     }
-                    let sent = match conn.try_lock() {
-                        Ok(mut guard) => send_envelope(&mut *guard, &env),
+                    let measured_bps = state.peer_send_bps(&peer_id);
+                    let (sent, frame_bytes, elapsed) = match conn.try_lock() {
+                        Ok(mut guard) => send_envelope_timed(&mut *guard, &env, measured_bps),
                         Err(_) => {
                             // Reader holds the connection; keep the file
                             // chunk queued and come back in `BULK_BUSY_WAIT`.
@@ -3345,6 +3450,11 @@ fn spawn_sender_worker(
                             backoffs.remove(&peer_id);
                             sent_any = true;
                             bulk_pending = true;
+                            // Bandwidth measurement (Phase 2, #9):
+                            // every delivered chunk refines the
+                            // per-peer EWMA, so the next chunk's
+                            // timeout and size track the real link.
+                            state.note_send_sample(&peer_id, frame_bytes, elapsed);
                             state.record_send_activity(&peer_id);
                             budget = budget.saturating_sub(cost);
                             if let Some(path) = done_path {
@@ -3545,19 +3655,31 @@ fn handle_sync_connection(
             CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
         );
         if let Ok(mut guard) = shared.lock() {
-            let _ = send_envelope(&mut *guard, &hello);
+            // Timed write (Phase 2, #9): a Hello is a tiny frame, so
+            // the adaptive timeout is the 1500 ms floor — the same
+            // as the socket timeout set at accept.
+            let _ = send_envelope_timed(&mut *guard, &hello, None).0;
         }
     }
     spawn_conn_reader(state.clone(), peer.id, shared);
     true
 }
 
-/// Send one local file to one peer: FileMeta, then 64 KiB chunks,
-/// then FileDone. The envelopes go through the file channel to the
+/// Send one local file to one peer: FileMeta, then chunks, then
+/// FileDone. The envelopes go through the file channel to the
 /// sender worker's bulk queue (never the priority clipboard queue).
 /// A file that vanished or became unreadable mid-send is skipped;
 /// the next scan retries it.
-fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry) {
+///
+/// Resume (Phase 2, #10): `resume_from` is the byte offset the
+/// receiver already holds (from its FileRequest, clamped to the file
+/// size here) — chunks start there instead of at 0, so an
+/// interrupted transfer continues instead of restarting. 0 is a
+/// fresh send. Chunks are sized to the peer's measured bandwidth
+/// (Phase 2, #9): full 64 KiB on a fast or unmeasured link, smaller
+/// on a slow one, so one frame fits inside the adaptive write
+/// timeout.
+fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry, resume_from: u64) {
     // Capability gating (A1): never send file envelopes to a peer
     // that has not advertised file-sync capability.
     if !state.peer_file_capable(peer_id) {
@@ -3578,9 +3700,21 @@ fn send_file_to_peer(state: &Arc<AppState>, peer_id: &str, entry: &FileEntry) {
     {
         return;
     }
-    let mut offset = 0u64;
+    let chunk_bytes = chunk_bytes_for(state.peer_send_bps(peer_id), entry.size);
+    let mut offset = resume_from.min(entry.size);
+    if offset > 0 {
+        state.push_log(
+            "info",
+            format!(
+                "resuming file {} to peer {} from {} bytes",
+                entry.path,
+                short_id(peer_id),
+                offset
+            ),
+        );
+    }
     while offset < entry.size {
-        let chunk = match macwinsync_core::filesync::read_chunk(&root, &entry.path, offset) {
+        let chunk = match read_chunk_sized(&root, &entry.path, offset, chunk_bytes) {
             Ok(c) if !c.is_empty() => c,
             _ => return,
         };
@@ -3682,7 +3816,7 @@ fn spawn_file_scanner(state: Arc<AppState>) {
                 match change {
                     LocalChange::Upsert(entry) => {
                         for peer in &paired {
-                            send_file_to_peer(&state, &peer.id, &entry);
+                            send_file_to_peer(&state, &peer.id, &entry, 0);
                         }
                     }
                     LocalChange::Delete { path, deleted_ms } => {
@@ -3879,6 +4013,17 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                             for action in actions {
                                 match action {
                                     RemoteAction::Download(path) => {
+                                        // Resume (Phase 2, #10): ask
+                                        // from the retained offset
+                                        // when a transfer of this
+                                        // version was interrupted,
+                                        // else from 0.
+                                        let resume_from = lock_or_recover(
+                                            &state.file_engine,
+                                            "file_engine",
+                                            &state.file_logger,
+                                        )
+                                        .resume_offset(&peer_id, &path);
                                         state.send_file_envelope(
                                             &peer_id,
                                             Envelope::file_request(
@@ -3886,6 +4031,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                                 state.next_file_seq(),
                                                 now,
                                                 &path,
+                                                resume_from,
                                             ),
                                         );
                                     }
@@ -3905,6 +4051,12 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                             }
                         }
                         MessageType::FileRequest if !state.is_paused() => {
+                            // Resume (Phase 2, #10): the requester
+                            // carries its already-received offset;
+                            // an old peer sends None (0), and
+                            // send_file_to_peer clamps it to the
+                            // file size on its side.
+                            let resume_from = env.offset.unwrap_or(0);
                             if let Some(path) = &env.path {
                                 let entry = lock_or_recover(
                                     &state.file_engine,
@@ -3913,7 +4065,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                 )
                                 .on_file_request(path);
                                 if let Some(entry) = entry {
-                                    send_file_to_peer(&state, &peer_id, &entry);
+                                    send_file_to_peer(&state, &peer_id, &entry, resume_from);
                                 }
                             }
                         }
@@ -3927,15 +4079,29 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                     hash,
                                     mtime_ms: mtime,
                                 };
-                                if state
-                                    .file_engine
-                                    .lock()
-                                    .unwrap()
-                                    .on_remote_meta(&peer_id, &entry)
-                                    == MetaDecision::Start
+                                match lock_or_recover(
+                                    &state.file_engine,
+                                    "file_engine",
+                                    &state.file_logger,
+                                )
+                                .on_remote_meta(&peer_id, &entry)
                                 {
-                                    state
-                                        .push_log("info", format!("receiving file {}", entry.path));
+                                    MetaDecision::Start { resume_from } if resume_from > 0 => {
+                                        state.push_log(
+                                            "info",
+                                            format!(
+                                                "resuming file {} from {} bytes",
+                                                entry.path, resume_from
+                                            ),
+                                        );
+                                    }
+                                    MetaDecision::Start { .. } => {
+                                        state.push_log(
+                                            "info",
+                                            format!("receiving file {}", entry.path),
+                                        );
+                                    }
+                                    MetaDecision::Ignore => {}
                                 }
                             }
                         }
@@ -4081,7 +4247,12 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                 );
                                 let mut guard =
                                     lock_or_recover(&conn, "connection", &state.file_logger);
-                                if let Err(e) = send_envelope(&mut *guard, &pong) {
+                                // Timed write (Phase 2, #9): a Pong is
+                                // a tiny frame, so the adaptive
+                                // timeout is the 1500 ms floor — the
+                                // same as before, with no measurement
+                                // to feed (the reader has no EWMA).
+                                if let Err(e) = send_envelope_timed(&mut *guard, &pong, None).0 {
                                     state.push_log(
                                         "warn",
                                         format!(
