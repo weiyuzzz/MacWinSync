@@ -38,6 +38,21 @@ socket2 = { version = "0.6", features = ["all"] }
 # transitive dep (0.25.10), so this adds no new crate versions.
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# Windows only: restrict identity_key.pem / history.json to the
+# current user via the platform ACL API (Phase 2, Issue #5).
+# windows-sys 0.61.2 is already in Cargo.lock (arboard/tauri dep),
+# so this adds no new crate versions — only the feature flags.
+[target.'cfg(windows)'.dependencies]
+windows-sys = {
+  version = "0.61",
+  features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Threading",
+  ],
+}
+
 [dev-dependencies]
 tempfile = "3"
 base64 = "0.22"

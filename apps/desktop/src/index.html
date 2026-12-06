@@ -78,6 +78,8 @@
     background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
   }
   input:focus { outline: 2px solid var(--accent); outline-offset: 1px; border-color: var(--accent); }
+  input[type="checkbox"] { width: auto; margin-right: 6px; }
+  input[type="number"] { width: 90px; }
   label { display: block; font-size: 13px; color: var(--muted); margin-top: 8px; }
   .code-wrap { display: flex; align-items: center; gap: 20px; margin: 12px 0; }
   .code-box {
@@ -204,6 +206,13 @@
   <p>Recent clips on this device only — history is never synced and
   never leaves this machine. Click Copy to put one back on the
   clipboard; it syncs to the peer as a normal copy.</p>
+  <p>On Windows, history.json and the identity key are restricted to
+  the current user; on macOS/Linux they are written 0600.</p>
+  <label><input type="checkbox" id="history_paused"> Pause history recording</label>
+  <label><input type="checkbox" id="history_filter_secrets"> Don&rsquo;t record suspected secrets (passwords, tokens)</label>
+  <label>Auto-expire history after <input type="number" id="history_retention_hours" min="0" step="1"> hours (0 = never)</label>
+  <p id="history_privacy_state" class="muted"></p>
+  <p id="history_privacy_result" class="muted"></p>
   <div id="history_list"><p class="muted">No history yet.</p></div>
   <p id="history_result" class="muted"></p>
   <p><button id="clear_history" class="secondary">Clear history</button></p>
