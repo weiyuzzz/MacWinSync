@@ -18,6 +18,29 @@ pub trait Clipboard: Send {
     /// `ContentNotAvailable` (no image) maps to `Ok(None)`, like text.
     fn get_image(&mut self) -> Result<Option<arboard::ImageData<'static>>>;
     fn set_image(&mut self, image: arboard::ImageData<'static>) -> Result<()>;
+    /// Cheap generation counter for the OS clipboard, when the
+    /// platform has one (Phase 3, #15): macOS `NSPasteboard
+    /// changeCount`, Windows `GetClipboardSequenceNumber`. The
+    /// counter advances once per clipboard change and costs no
+    /// clipboard open, so the watcher can tell "changed" from
+    /// "unchanged" without the two reads + image memcmp per tick.
+    /// `Ok(None)` where the platform has no such counter (Linux):
+    /// the caller falls back to reading the clipboard every tick.
+    /// An `Err` is transient (read the clipboard this tick).
+    fn change_count(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+}
+
+/// How many clipboard changes happened between two reads of the
+/// platform generation counter that the watcher never saw (Phase 3,
+/// #15): the counter moved by `current - previous`, and only the
+/// latest of those changes is still on the clipboard to read, so
+/// all but one were missed. 0 when nothing changed or exactly one
+/// change happened. A backwards jump (the 32-bit Windows counter
+/// wrapping) counts as a single change, not a huge miss count.
+pub fn missed_clipboard_changes(previous: u64, current: u64) -> u64 {
+    current.saturating_sub(previous).saturating_sub(1)
 }
 
 /// Encode raw RGBA clipboard pixels to PNG bytes (deterministic for
@@ -114,11 +137,32 @@ impl Clipboard for SystemClipboard {
         }
     }
 
+    /// macOS: `NSPasteboard.changeCount` (Phase 3, #15). No
+    /// clipboard open, no contents read — just the generation
+    /// counter. Safe calls in objc2 0.6 (same pattern as the
+    /// `NSProcessInfo` calls in the desktop's `prevent_app_nap`).
+    #[cfg(target_os = "macos")]
+    fn change_count(&mut self) -> Result<Option<u64>> {
+        use objc2_app_kit::NSPasteboard;
+        let count = NSPasteboard::generalPasteboard().changeCount();
+        Ok(Some(u64::try_from(count).unwrap_or(0)))
+    }
+
+    /// Windows: `GetClipboardSequenceNumber` (Phase 3, #15). A
+    /// 32-bit counter in user32, advanced once per clipboard
+    /// change; zero-extended here — a wrap reads as a single
+    /// change in `missed_clipboard_changes`, not a huge jump.
+    #[cfg(target_os = "windows")]
+    fn change_count(&mut self) -> Result<Option<u64>> {
+        let n = unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+        Ok(Some(n as u64))
+    }
+
     fn set_text(&mut self, text: &str) -> Result<()> {
         // The Windows clipboard is a single process-wide lock:
         // `OpenClipboard` fails ("Could not place the specified text to
         // the clipboard") whenever any other process — including our own
-        // 300 ms poll in the watcher thread — holds it open. Once open
+        // watcher thread's clipboard read — holds it open. Once open
         // succeeds, arboard empties the clipboard before writing, so a
         // failure at that stage both loses the synced text and wipes
         // what the user had copied. Retry a few times before giving up.
@@ -305,5 +349,27 @@ mod tests {
         let back = c.get_image().unwrap().unwrap();
         assert_eq!(back.width, 2);
         assert_eq!(back.bytes.as_ref(), test_image().bytes.as_ref());
+    }
+
+    #[test]
+    fn missed_changes_counts_only_unseen_copies() {
+        // No movement, or exactly one change: nothing was missed —
+        // the latest is still on the clipboard to read.
+        assert_eq!(missed_clipboard_changes(7, 7), 0);
+        assert_eq!(missed_clipboard_changes(7, 8), 0);
+        // Two changes between ticks: the first is gone.
+        assert_eq!(missed_clipboard_changes(7, 9), 1);
+        assert_eq!(missed_clipboard_changes(0, 5), 4);
+        // A backwards jump (32-bit counter wrap) is one change,
+        // not a huge miss count.
+        assert_eq!(missed_clipboard_changes(u64::MAX - 1, 3), 0);
+    }
+
+    #[test]
+    fn change_count_defaults_to_none() {
+        // Platforms without a generation counter (and the mock):
+        // the watcher falls back to reading every tick.
+        let mut c = MockClipboard::new();
+        assert_eq!(c.change_count().unwrap(), None);
     }
 }

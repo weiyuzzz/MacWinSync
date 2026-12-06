@@ -200,6 +200,18 @@ async function refresh() {
         ? s.conflict_count +
           (s.latest_conflict ? ' · latest: ' + s.latest_conflict.conflict_path : '')
         : 'None';
+    // Clipboard outbox drops (Phase 3, #11): copies lost while the
+    // peer was offline and the per-peer outbox (10) was full. The
+    // count is shown so a lost copy is visible without reading the
+    // log; the latest unsent copy is kept and resent after restart.
+    const dropped = s.clipboard_dropped ?? 0;
+    el('clipboard_dropped').textContent = String(dropped);
+    el('clipboard_outbox_state').textContent =
+      dropped > 0
+        ? dropped +
+          (dropped === 1 ? ' clipboard copy was' : ' clipboard copies were') +
+          ' dropped because the outbox was full while the peer was offline. See the log for details; the latest unsent copy is kept and resent after restart.'
+        : '';
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
     // Auto-start (v0.4): state comes from the backend (settings.json,
     // synced with the OS entry on startup and by the toggle).
