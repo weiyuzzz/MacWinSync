@@ -189,6 +189,14 @@ async function refresh() {
     el('auto_start_state').textContent = autoStart.value ? 'On' : 'Off';
     el('toggle_autostart').textContent =
       autoStart.value ? 'Disable auto-start' : 'Enable auto-start';
+    // File logging (Phase 0, Issue #3): when the log file could not
+    // be opened, say so — otherwise the empty log path looks like
+    // "no logs yet" and a user has no way to know diagnostics are
+    // memory-only.
+    if (s.log_file_enabled === false) {
+      el('log_path').textContent =
+        'File logging disabled — diagnostics are kept in memory only (could not open log file).';
+    }
     renderPaired(s.paired || []);
     const code = await invoke('show_pairing_code');
     showCode(code);
