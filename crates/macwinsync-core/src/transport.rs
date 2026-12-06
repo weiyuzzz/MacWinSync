@@ -33,6 +33,44 @@ use std::time::Duration;
 pub const SYNC_PORT: u16 = 53318;
 pub const PAIRING_PORT: u16 = 53319;
 
+/// TCP keepalive for sync sockets (Phase 1, Issue #7): start probing
+/// after 10 s idle, one probe every 5 s, drop the socket after 3
+/// unanswered probes. Together that bounds half-open detection to
+/// ~25 s (10 + 3×5), well under the 60 s app-layer read timeout that
+/// used to be the only defence. This is the kernel layer under the
+/// app-layer heartbeat ACK: keepalive notices a peer whose machine
+/// died or whose NAT mapping expired even when our Ping writes
+/// would still land in the local TCP send buffer. std's
+/// `TcpStream::set_keepalive` only takes a bool, so the values come
+/// from socket2 (`with_retries` needs the `all` feature, which is
+/// an empty flag — it adds no dependencies and works on Linux,
+/// macOS and Windows alike).
+pub const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+pub const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+pub const TCP_KEEPALIVE_RETRIES: u32 = 3;
+
+/// Enable TCP keepalive on a connected stream with the values
+/// above. Returns the OS error so tests can assert on it; the
+/// connect/accept paths use `enable_keepalive` instead, which logs
+/// and continues — a socket that refuses keepalive is still usable.
+pub fn set_tcp_keepalive(stream: &TcpStream) -> std::io::Result<()> {
+    use socket2::{SockRef, TcpKeepalive};
+    let params = TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE_IDLE)
+        .with_interval(TCP_KEEPALIVE_INTERVAL)
+        .with_retries(TCP_KEEPALIVE_RETRIES);
+    SockRef::from(stream).set_tcp_keepalive(&params)
+}
+
+/// Enable keepalive on a just-connected socket; a failure is logged
+/// (via `diag`, never panicking) and the connection proceeds — the
+/// app-layer heartbeat still watches the peer.
+fn enable_keepalive(stream: &TcpStream) {
+    if let Err(e) = set_tcp_keepalive(stream) {
+        crate::diag(format!("MacWinSync: TCP keepalive failed: {e}"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // TOFU verifiers (pairing only): accept any parseable certificate, but
 // still verify its handshake signature with webpki, so the peer must hold
@@ -272,6 +310,9 @@ pub fn accept_tls(
     config: Arc<rustls::ServerConfig>,
 ) -> Result<TlsServerStream> {
     let (stream, _addr) = listener.accept()?;
+    // Keepalive on the inbound side too (Phase 1, Issue #7): a peer
+    // that dies without FIN must not hold this socket open silently.
+    enable_keepalive(&stream);
     let conn = rustls::ServerConnection::new(config)
         .map_err(|e| err(format!("TLS server connection failed: {e}")))?;
     Ok(rustls::StreamOwned::new(conn, stream))
@@ -292,6 +333,10 @@ pub fn connect_tls_timeout(
     timeout: Duration,
 ) -> Result<TlsClientStream> {
     let stream = TcpStream::connect_timeout(addr, timeout)?;
+    // Keepalive right after connect (Phase 1, Issue #7), before the
+    // TLS handshake: a half-open peer is the kernel's problem to
+    // notice, not the 60 s read timeout's.
+    enable_keepalive(&stream);
     let server_name = ServerName::try_from(CERT_DNS_NAME)
         .map_err(|e| err(format!("invalid server name: {e}")))?;
     let conn = rustls::ClientConnection::new(config, server_name)
@@ -567,6 +612,78 @@ mod tests {
             DeviceIdentity::generate("MacA").unwrap(),
             DeviceIdentity::generate("WinB").unwrap(),
         )
+    }
+
+    #[test]
+    fn tcp_keepalive_values() {
+        // Issue #7: idle 10 s, probe every 5 s, 3 probes — a dead
+        // peer is noticed in ~25 s, well under the 60 s read timeout.
+        assert_eq!(TCP_KEEPALIVE_IDLE, Duration::from_secs(10));
+        assert_eq!(TCP_KEEPALIVE_INTERVAL, Duration::from_secs(5));
+        assert_eq!(TCP_KEEPALIVE_RETRIES, 3);
+    }
+
+    #[test]
+    fn tcp_keepalive_applies_to_a_connected_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || listener.accept().unwrap());
+        let stream = TcpStream::connect(addr).unwrap();
+        assert!(set_tcp_keepalive(&stream).is_ok());
+        server.join().unwrap();
+    }
+
+    /// Read the values back from the kernel: setting keepalive must
+    /// actually land the configured idle/interval/retries, not just
+    /// return Ok. Linux-only: the socket2 getters are OS-gated
+    /// (notably `tcp_keepalive_time` does not exist on Windows).
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn tcp_keepalive_values_read_back_from_kernel() {
+        use socket2::SockRef;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || listener.accept().unwrap());
+        let stream = TcpStream::connect(addr).unwrap();
+        set_tcp_keepalive(&stream).unwrap();
+        let sock = SockRef::from(&stream);
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), TCP_KEEPALIVE_IDLE);
+        assert_eq!(
+            sock.tcp_keepalive_interval().unwrap(),
+            TCP_KEEPALIVE_INTERVAL
+        );
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), TCP_KEEPALIVE_RETRIES);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn ping_pong_round_trip_over_tls() {
+        // Phase 1, Issue #6: a Ping with a real seq gets a Pong
+        // echoing that seq, over the same TLS path the app uses.
+        // Keepalive is applied by connect_tls/accept_tls on the way
+        // (no assertion on it here — it only must not break the
+        // handshake).
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let client_cfg = Arc::new(build_client_config(&a, &[&b.cert_pem]).expect("client config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b_id = b.id.clone();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, server_cfg).unwrap();
+            let env = recv_envelope(&mut stream).unwrap().unwrap();
+            assert_eq!(env.msg_type, MessageType::Ping);
+            assert_eq!(env.seq, 7);
+            let pong = Envelope::pong(&b_id, env.seq, crate::now_ms());
+            send_envelope(&mut stream, &pong).unwrap();
+        });
+        let mut client = connect_tls(&addr, client_cfg).unwrap();
+        let ping = Envelope::ping(&a.id, 7, crate::now_ms());
+        send_envelope(&mut client, &ping).unwrap();
+        let pong = recv_envelope(&mut client).unwrap().unwrap();
+        assert_eq!(pong.msg_type, MessageType::Pong);
+        assert_eq!(pong.seq, 7);
+        server.join().unwrap();
     }
 
     #[test]

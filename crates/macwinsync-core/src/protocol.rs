@@ -38,6 +38,16 @@ pub const CAP_FILE_SYNC: u32 = 0x01;
 /// image envelopes must only be sent to peers that advertise this bit.
 pub const CAP_CLIPBOARD_IMAGE: u32 = 0x02;
 
+/// Capability bit: the peer answers a heartbeat Ping with a Pong
+/// carrying the same `seq` (Phase 1, Issue #6). Advertised in the
+/// Hello envelope's `caps` field. The wire version stays 1 — caps
+/// negotiate without upgrading `v`, as with file sync and images.
+/// A peer without this bit (v0.4.2 and earlier) never sends Pong;
+/// it must never be dropped for missing Pongs — its liveness is
+/// still its own Ping every 5 s (see `HeartbeatState` and the
+/// desktop's `peer_sends_heartbeat` set).
+pub const CAP_HEARTBEAT_ACK: u32 = 0x04;
+
 /// Largest clipboard image we will send, in raw PNG bytes (v0.4).
 /// The wire frame cap is 4 MiB and base64 inflates by 4/3, so a 2 MiB
 /// PNG is ~2.8 MiB of JSON — inside the frame with room to spare. A
@@ -56,6 +66,14 @@ pub const HEARTBEAT_INTERVAL_MS: u64 = 5_000;
 /// a heartbeat) is this recent.
 pub const CONNECTED_RECENCY_MS: u64 = 10_000;
 
+/// Consecutive heartbeat Pings left unanswered (no Pong echoing one
+/// of them) before a Pong-capable peer is presumed wedged and its
+/// connection dropped (Phase 1, Issue #6). At the 5 s heartbeat
+/// interval this detects a zombie peer ~15 s after its last Pong.
+/// Only applies to peers that advertised `CAP_HEARTBEAT_ACK` —
+/// legacy peers never send Pong and are never counted here.
+pub const MAX_MISSED_HEARTBEATS: u32 = 3;
+
 /// Max consecutive undecodable frames `recv_envelope` will skip before
 /// giving up; bounds how long a peer spamming garbage can spin the
 /// reader.
@@ -66,6 +84,11 @@ pub const MAX_SKIPPED_FRAMES: usize = 5;
 pub enum MessageType {
     Hello,
     Ping,
+    /// Heartbeat reply (Phase 1, Issue #6): echoes the Ping's `seq`.
+    /// A peer without `CAP_HEARTBEAT_ACK` parses this as
+    /// `MessageType::Unknown` and ignores it, so Pongs must only be
+    /// sent to peers that advertised the capability.
+    Pong,
     ClipboardText,
     /// One clipboard image, PNG bytes base64'd in `data` (v0.4).
     /// `size` is the PNG byte length, `hash` its SHA-256 hex.
@@ -250,6 +273,28 @@ impl Envelope {
         Self {
             v: PROTOCOL_VERSION,
             msg_type: MessageType::Ping,
+            origin: origin.to_string(),
+            seq,
+            ts_ms,
+            text: None,
+            hash: None,
+            path: None,
+            size: None,
+            mtime_ms: None,
+            offset: None,
+            data: None,
+            files: None,
+            caps: None,
+        }
+    }
+
+    /// Heartbeat reply (Phase 1, Issue #6): `seq` echoes the Ping
+    /// being answered, so the sender can tell which Pings are still
+    /// unanswered. All other fields are empty, as for Ping.
+    pub fn pong(origin: &str, seq: u64, ts_ms: u64) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            msg_type: MessageType::Pong,
             origin: origin.to_string(),
             seq,
             ts_ms,
@@ -502,6 +547,102 @@ impl PeerImageCaps {
     }
 }
 
+/// Capability state machine for one peer: tracks whether the peer
+/// answers heartbeat Pings with Pongs, from its Hello caps and from
+/// any Pong it sends. Mirrors PeerFileCaps; capability is sticky —
+/// once observed, it is never revoked for the lifetime of the
+/// connection. A peer without this capability is a legacy peer
+/// (v0.4.2 and earlier): it must never be dropped for missing
+/// Pongs, because it never sends one.
+#[derive(Debug, Clone, Default)]
+pub struct PeerHeartbeatCaps {
+    capable: bool,
+}
+
+impl PeerHeartbeatCaps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Learn from a Hello envelope's advertised capability bits.
+    pub fn on_hello(&mut self, caps: u32) {
+        self.capable |= caps & CAP_HEARTBEAT_ACK != 0;
+    }
+
+    /// Learn from any envelope: a peer sending a Pong speaks
+    /// heartbeat ACK even if its Hello advertised no caps.
+    pub fn on_envelope(&mut self, env: &Envelope) {
+        if env.msg_type == MessageType::Pong {
+            self.capable = true;
+        }
+    }
+
+    pub fn capable(&self) -> bool {
+        self.capable
+    }
+}
+
+/// Per-connection heartbeat bookkeeping for one peer (Phase 1,
+/// Issue #6): which Pings were sent, which Pong answered them, and
+/// how many Pings are still unanswered.
+///
+/// Counting is by unanswered Pings, not by wall-clock time, and it
+/// is immune to sequence-number restarts: `on_ping_sent` only
+/// counts a Ping whose `seq` is newer than every Ping seen before,
+/// so a Ping re-sent after a reconnect (same `seq`, still at the
+/// queue head) is not double-counted, and a fresh tracker after a
+/// reconnect starts at 0 even when the sender's per-peer `seq`
+/// counter kept incrementing across the drop. A Pong only counts
+/// when it echoes a Ping that was actually sent (`seq` at most the
+/// last sent one) and newer than the last Pong seen — stale,
+/// duplicate, or future Pongs are ignored.
+#[derive(Debug, Clone, Default)]
+pub struct HeartbeatState {
+    last_ping_seq: u64,
+    last_pong_seq: u64,
+    unanswered: u32,
+}
+
+impl HeartbeatState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a Ping that was actually written to the socket.
+    pub fn on_ping_sent(&mut self, seq: u64) {
+        if seq > self.last_ping_seq {
+            self.last_ping_seq = seq;
+            self.unanswered = self.unanswered.saturating_add(1);
+        }
+    }
+
+    /// Record a Pong received from the peer. A Pong for the newest
+    /// Ping clears the count; a Pong for an older Ping leaves the
+    /// newer Pings still unanswered (`last_ping_seq - seq` of them).
+    pub fn on_pong(&mut self, seq: u64) {
+        if seq > self.last_pong_seq && seq <= self.last_ping_seq {
+            self.last_pong_seq = seq;
+            self.unanswered = self.last_ping_seq.saturating_sub(seq).min(u32::MAX as u64) as u32;
+        }
+    }
+
+    /// Pings sent since the last Pong that answered one of them.
+    pub fn missed(&self) -> u32 {
+        self.unanswered
+    }
+
+    /// True once `MAX_MISSED_HEARTBEATS` consecutive Pings went
+    /// unanswered: the peer is presumed wedged.
+    pub fn is_dead(&self) -> bool {
+        self.unanswered >= MAX_MISSED_HEARTBEATS
+    }
+
+    /// Forget all heartbeat state (disconnect / reconnect).
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// True when `last_activity_ms` is within CONNECTED_RECENCY_MS of
 /// `now_ms` — the peer counts as recently active / connected.
 pub fn is_recently_active(last_activity_ms: u64, now_ms: u64) -> bool {
@@ -665,9 +806,120 @@ mod tests {
     }
 
     #[test]
+    fn pong_round_trip_echoes_ping_seq() {
+        let env = Envelope::pong("dev-a", 7, 1_700_000_000_000);
+        assert_eq!(env.msg_type, MessageType::Pong);
+        assert!(!env.is_file_type());
+        assert!(!env.is_image_type());
+        let frame = encode(&env).unwrap();
+        let (decoded, consumed) = decode(&frame).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded.msg_type, MessageType::Pong);
+        assert_eq!(decoded.seq, 7);
+        // A legacy peer parses "pong" as Unknown and ignores it.
+        let json = br#"{"v":1,"type":"pong","origin":"new-dev","seq":7,"ts_ms":100}"#;
+        let env: Envelope = serde_json::from_slice(json).unwrap();
+        assert_eq!(env.msg_type, MessageType::Pong);
+    }
+
+    #[test]
+    fn peer_heartbeat_caps_state_machine() {
+        let mut caps = PeerHeartbeatCaps::new();
+        assert!(!caps.capable());
+        caps.on_hello(0);
+        assert!(!caps.capable());
+        // File/image bits alone do not imply heartbeat ACK.
+        caps.on_hello(CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE);
+        assert!(!caps.capable());
+        caps.on_hello(CAP_HEARTBEAT_ACK);
+        assert!(caps.capable());
+
+        let mut caps = PeerHeartbeatCaps::new();
+        let ping = Envelope::ping("dev", 1, 100);
+        caps.on_envelope(&ping);
+        assert!(!caps.capable());
+        let pong = Envelope::pong("dev", 1, 100);
+        caps.on_envelope(&pong);
+        assert!(caps.capable());
+    }
+
+    #[test]
+    fn heartbeat_state_counts_unanswered_pings() {
+        let mut st = HeartbeatState::new();
+        assert_eq!(st.missed(), 0);
+        assert!(!st.is_dead());
+        st.on_ping_sent(1);
+        st.on_ping_sent(2);
+        assert_eq!(st.missed(), 2);
+        assert!(!st.is_dead());
+        st.on_ping_sent(3);
+        assert_eq!(st.missed(), 3);
+        assert!(st.is_dead());
+        // A Pong for the newest Ping clears the count.
+        st.on_pong(3);
+        assert_eq!(st.missed(), 0);
+        assert!(!st.is_dead());
+    }
+
+    #[test]
+    fn heartbeat_state_pong_for_older_ping_leaves_newer_unanswered() {
+        let mut st = HeartbeatState::new();
+        st.on_ping_sent(1);
+        st.on_ping_sent(2);
+        st.on_ping_sent(3);
+        st.on_pong(1);
+        assert_eq!(st.missed(), 2);
+        st.on_pong(3);
+        assert_eq!(st.missed(), 0);
+    }
+
+    #[test]
+    fn heartbeat_state_ignores_stale_and_future_pongs() {
+        let mut st = HeartbeatState::new();
+        st.on_ping_sent(1);
+        st.on_ping_sent(2);
+        // A Pong for a Ping never sent (future seq) is ignored.
+        st.on_pong(99);
+        assert_eq!(st.missed(), 2);
+        st.on_pong(2);
+        assert_eq!(st.missed(), 0);
+        // A duplicate / older Pong is ignored.
+        st.on_pong(1);
+        assert_eq!(st.missed(), 0);
+    }
+
+    #[test]
+    fn heartbeat_state_resent_ping_is_not_double_counted() {
+        let mut st = HeartbeatState::new();
+        st.on_ping_sent(1);
+        // The same Ping re-sent after a failed write keeps its seq.
+        st.on_ping_sent(1);
+        assert_eq!(st.missed(), 1);
+    }
+
+    #[test]
+    fn heartbeat_state_survives_seq_restart_after_reconnect() {
+        // The sender's per-peer seq counter keeps incrementing
+        // across a reconnect while the tracker is reset: the first
+        // Ping on the new connection must count as 1 missed, not
+        // as (seq - 0).
+        let mut st = HeartbeatState::new();
+        st.on_ping_sent(12);
+        assert_eq!(st.missed(), 1);
+        assert!(!st.is_dead());
+        st.on_pong(12);
+        assert_eq!(st.missed(), 0);
+        st.reset();
+        assert_eq!(st.missed(), 0);
+        st.on_ping_sent(13);
+        assert_eq!(st.missed(), 1);
+    }
+
+    #[test]
     fn is_file_type_covers_every_variant() {
         assert!(!MessageType::Hello.is_file_type());
         assert!(!MessageType::Ping.is_file_type());
+        assert!(!MessageType::Pong.is_file_type());
         assert!(!MessageType::ClipboardText.is_file_type());
         assert!(!MessageType::ClipboardImage.is_file_type());
         assert!(!MessageType::Bye.is_file_type());
@@ -685,6 +937,7 @@ mod tests {
         assert!(MessageType::ClipboardImage.is_image_type());
         assert!(!MessageType::ClipboardText.is_image_type());
         assert!(!MessageType::Hello.is_image_type());
+        assert!(!MessageType::Pong.is_image_type());
         assert!(!MessageType::FileChunk.is_image_type());
         assert!(!MessageType::Unknown.is_image_type());
     }

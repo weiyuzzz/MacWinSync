@@ -841,7 +841,7 @@ one, the `ClosedStream` pattern from `remove_peer`, so reader
 threads see EOF instead of waiting out the 60 s read timeout),
 clear `peer_last_activity`, re-register mDNS with fresh
 addresses, probe all peers immediately, reset the sender's
-per-peer retry backoff (`next_attempt` cleared via a flag — the
+per-peer retry backoff (`backoffs` map cleared via a flag — the
 map itself stays local to the sender worker), run a file scan
 immediately + force a manifest send, and re-baseline the
 clipboard watcher so pre-sleep content is not re-sent. Status
@@ -891,3 +891,108 @@ still fall back to addr-auto, and the dial side still relies on
 `sort_addresses` to try LAN first. Re-registration makes a Wi-Fi
 switch / DHCP renewal recover without a restart, but the
 8.8.8.8 dependency itself is untouched.
+
+## Phase 1b — heartbeat ACK + TCP keepalive + exponential backoff (Issues #6/#7/#8, 2026-12-07)
+
+### Heartbeat ACK (Issue #6)
+
+Ping now carries a real per-peer sequence number (1-based,
+monotonic across reconnects; the old code always sent seq 0),
+and a peer that advertises `CAP_HEARTBEAT_ACK` (0x04) answers
+each Ping with a Pong echoing the seq. The wire version stays 1
+— the bit negotiates in the Hello `caps` field, exactly like
+file sync and clipboard images. `HeartbeatState` (core) counts
+unanswered Pings: a Pong for the newest Ping clears the count,
+a Pong for an older Ping leaves the newer ones unanswered, and
+stale/duplicate/future Pongs are ignored. At 3 consecutive
+unanswered Pings (`MAX_MISSED_HEARTBEATS`) the sender worker
+drops the connection, clears that peer's last-activity so the
+status flips to Offline at once, and redials with backoff —
+a zombie peer is detected ~15 s after its last Pong.
+
+The reader answers Pongs directly (not via the sender worker's
+queue): the reply must prove the *reader* is alive, and a Pong
+queued behind bulk file chunks could arrive late enough to
+trip the peer's own missed count. The write takes the
+connection lock blocking, like the reader's own read path — the
+sender holds it for at most one `WRITE_TIMEOUT` envelope, and a
+skipped Pong during a long transfer would count against us on
+the peer. A failed Pong write breaks the read loop: the socket
+is dead anyway.
+
+`connected` is now receive-only for every peer that sends
+heartbeats — a successful send no longer counts as activity,
+because a zombie peer's TCP still accepts our writes. This
+partly reverses the v0.3.0 decision ("driving 'connected' from
+last-received only was rejected"): the exception is now narrow
+and explicit instead of global. A peer proves it sends
+heartbeats by carrying any caps field in its Hello (v0.3+) or
+by sending us a Ping; only a peer that never proves it —
+pre-0.3, no caps field and no Ping ever seen — still counts
+successful sends toward `connected`, because it has no other
+liveness signal. Healthy current-version peers all send a Ping
+every 5 s, so their status is unchanged; the only behaviour
+change for them is that a wedged peer now shows Offline
+instead of a false Online.
+
+### Backward compatibility rule for Pong (Issue #6)
+
+Older peers (v0.4.2 and earlier) never send Pong and are never
+dropped for missing one. The missed-Pong drop only runs for
+peers that advertised `CAP_HEARTBEAT_ACK` in their Hello (or
+proved it by sending a Pong), and Pongs are only *sent* to such
+peers — a legacy peer would parse a Pong as `Unknown` and warn
+once per connection. Capability is per-connection and cleared
+in `drop_conn` with the file/image caps, so a peer that
+reconnects as an older build re-proves from its Hello. The
+missed count also resets on disconnect, so a fresh connection
+never inherits a stale count.
+
+### TCP keepalive (Issue #7)
+
+Every sync socket gets TCP keepalive right after connect
+(`connect_tls_timeout`, outbound) and right after accept
+(`accept_tls`, inbound): idle 10 s, probe every 5 s, 3 probes
+before the kernel drops the socket — half-open detection in
+~25 s, well under the 60 s app-layer read timeout that used to
+be the only defence. std's `TcpStream::set_keepalive` only
+takes a bool, so the values come from socket2 (new direct dep
+of core, 0.6.5, already in Cargo.lock as a transitive dep — no
+new crate versions). `with_retries` needs socket2's `all`
+feature, which is an empty flag: it adds no dependencies and
+exposes `TCP_KEEPCNT` on Linux, macOS and Windows alike, so
+there is no per-platform retries gap to document. A keepalive
+failure is best-effort — logged via `diag`, connection
+proceeds, the app-layer heartbeat still watches the peer.
+Keepalive is the kernel layer under the heartbeat ACK: it
+notices a peer whose machine died or whose NAT mapping expired,
+which Pong counting alone cannot, because Ping writes still
+land in the local TCP send buffer.
+
+### Exponential backoff with jitter (Issue #8)
+
+The sender worker's fixed 5 s retry is now per-peer
+`ReconnectBackoff` (core): 5 s → 10 s → 20 s → 40 s, capped
+at 60 s, each step jittered ±25% (uniform sample), so two
+machines that drop together desynchronise instead of
+re-dialling in lockstep. The failure count lives in the worker
+(`backoffs: HashMap<String, ReconnectBackoff>`); a successful
+send clears it, so a flapping peer does not climb the ladder
+on stale failures. Wake / network recovery resets the whole
+map through the same `reset_backoff` flag Phase 1a introduced
+— one mechanism, not two: the flag already existed, the state
+it clears is now the backoff map. Deliberately unchanged: the
+TLS server's 5 s sleep on config failure (a local config
+rebuild loop, not a peer reconnect) and the 30 s `probe_all`
+cadence (a poll, not a retry).
+
+### What this does NOT cover
+
+A Pong reply can still be delayed while the peer's sender
+worker holds the connection lock for a file chunk write
+(bounded by `WRITE_TIMEOUT` per envelope); sustained bulk
+transfer with a wedged reader on either side is what the
+3-missed threshold tolerates before dropping. Non-Pong peers
+(v0.4.2 and earlier) rely on keepalive plus the 10 s recency
+window for zombie detection — no drop, just an honest Offline
+once their Pings stop arriving.
