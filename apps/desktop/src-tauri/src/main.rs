@@ -14,6 +14,7 @@
 // console cannot abort the app.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+use macwinsync_core::backoff::ReconnectBackoff;
 use macwinsync_core::clipboard::{decode_png, encode_png, Clipboard, SystemClipboard};
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
@@ -28,8 +29,9 @@ use macwinsync_core::history::{
     record as record_history_entry, HistoryEntry, HistoryKind, HistorySource,
 };
 use macwinsync_core::protocol::{
-    is_recently_active, Envelope, FileEntry, MessageType, PeerFileCaps, PeerImageCaps,
-    CAP_CLIPBOARD_IMAGE, CAP_FILE_SYNC, HEARTBEAT_INTERVAL_MS, MAX_CLIPBOARD_IMAGE_BYTES,
+    is_recently_active, Envelope, FileEntry, HeartbeatState, MessageType, PeerFileCaps,
+    PeerHeartbeatCaps, PeerImageCaps, CAP_CLIPBOARD_IMAGE, CAP_FILE_SYNC, CAP_HEARTBEAT_ACK,
+    HEARTBEAT_INTERVAL_MS, MAX_CLIPBOARD_IMAGE_BYTES, MAX_MISSED_HEARTBEATS,
 };
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::{hash_bytes, hash_text, AppliedClipboard, SyncEngine};
@@ -551,6 +553,25 @@ struct AppState {
     /// Clipboard-image capability per peer id (v0.4), same pattern as
     /// file caps. Image traffic is gated on this.
     peer_image_caps: Mutex<HashMap<String, PeerImageCaps>>,
+    /// Pong capability per peer id, learned from Hello caps and from
+    /// a received Pong (Phase 1, #6). Only a peer that advertised
+    /// it is expected to answer Pings; a legacy peer (v0.4.2 and
+    /// earlier) never sends Pong and must never be dropped for
+    /// missing one.
+    peer_pong_caps: Mutex<HashMap<String, PeerHeartbeatCaps>>,
+    /// Per-connection heartbeat seq tracking per peer id (Phase 1,
+    /// #6): last Ping seq sent, last Pong seq received, Pings still
+    /// unanswered. A Pong-capable peer is dropped after
+    /// MAX_MISSED_HEARTBEATS unanswered Pings.
+    peer_heartbeat: Mutex<HashMap<String, HeartbeatState>>,
+    /// Peers that send heartbeats (Phase 1, #6): a peer proves it
+    /// by advertising any caps field in its Hello (v0.3+) or by
+    /// sending us a Ping. Send-side activity only counts toward
+    /// `connected` for peers NOT in this set — a pre-0.3 peer never
+    /// sends a heartbeat, so a successful send is the only
+    /// liveness signal it has; for every newer peer, liveness is
+    /// receive-only (a zombie peer's TCP still accepts our writes).
+    peer_sends_heartbeat: Mutex<std::collections::HashSet<String>>,
     /// Peers already warned about a dropped clipboard image (v0.4).
     /// Lives in AppState, not the sender worker, so it clears with
     /// the caps on disconnect and on a fresh Hello — a peer that
@@ -580,10 +601,11 @@ struct AppState {
     /// has to remember to clear it.
     reconnecting_until_ms: AtomicU64,
     /// Set by the wake / network-change handlers; the sender worker
-    /// clears its per-peer retry backoff (`next_attempt`) on its
-    /// next iteration (Phase 1, #1/#2). The backoff itself stays
-    /// local to the worker — this flag is the only cross-thread
-    /// signal, so no lock ordering changes.
+    /// clears its per-peer exponential backoff (`backoffs:
+    /// HashMap<String, ReconnectBackoff>`) on its next iteration
+    /// (Phase 1, #1/#2, #8). The backoff itself stays local to the
+    /// worker — this flag is the only cross-thread signal, so no
+    /// lock ordering changes.
     reset_backoff: AtomicBool,
     /// Set by the wake handler; the file scanner runs a scan
     /// immediately instead of waiting out its 2 s tick, and forces
@@ -746,6 +768,21 @@ impl AppState {
                 &self.file_logger,
             )
             .remove(peer_id);
+            // Heartbeat state is per-connection too (Phase 1, #6):
+            // a peer that reconnects (possibly as an older build)
+            // must re-prove Pong support from its Hello, and the
+            // missed-Ping count restarts at zero — a stale count
+            // would drop the fresh connection on its first Ping.
+            lock_or_recover(&self.peer_pong_caps, "peer_pong_caps", &self.file_logger)
+                .remove(peer_id);
+            lock_or_recover(&self.peer_heartbeat, "peer_heartbeat", &self.file_logger)
+                .remove(peer_id);
+            lock_or_recover(
+                &self.peer_sends_heartbeat,
+                "peer_sends_heartbeat",
+                &self.file_logger,
+            )
+            .remove(peer_id);
         }
     }
 
@@ -803,10 +840,94 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Record a peer's file-sync and image capability from its Hello.
-    /// No manifest is sent here — the caller sends it once the
-    /// connection is registered.
-    fn note_peer_hello(&self, peer_id: &str, caps: u32) {
+    /// Whether this peer advertised heartbeat-ACK capability
+    /// (Phase 1, #6): it answers our Pings with Pongs.
+    fn peer_pong_capable(&self, peer_id: &str) -> bool {
+        lock_or_recover(&self.peer_pong_caps, "peer_pong_caps", &self.file_logger)
+            .get(peer_id)
+            .map(|c| c.capable())
+            .unwrap_or(false)
+    }
+
+    /// Whether this peer sends heartbeats (Phase 1, #6): proven by
+    /// a caps field in its Hello (v0.3+) or by a Ping received
+    /// from it. Send-side activity only counts toward `connected`
+    /// while this is false (see `record_send_activity`).
+    fn peer_sends_heartbeat(&self, peer_id: &str) -> bool {
+        lock_or_recover(
+            &self.peer_sends_heartbeat,
+            "peer_sends_heartbeat",
+            &self.file_logger,
+        )
+        .contains(peer_id)
+    }
+
+    /// Record a Ping we just wrote to the socket (sender worker):
+    /// advances this peer's unanswered-Ping count. Only called for
+    /// Pings that actually went out — a Ping still queued does not
+    /// count, and a re-sent Ping (same seq) is not double-counted.
+    fn note_ping_sent(&self, peer_id: &str, seq: u64) {
+        lock_or_recover(&self.peer_heartbeat, "peer_heartbeat", &self.file_logger)
+            .entry(peer_id.to_string())
+            .or_default()
+            .on_ping_sent(seq);
+    }
+
+    /// Record a Pong received from a peer (reader thread): learns
+    /// Pong capability (a Pong proves it even if the Hello said
+    /// nothing) and advances the heartbeat tracker. A Pong also
+    /// proves the peer sends heartbeats.
+    fn note_pong(&self, peer_id: &str, env: &Envelope) {
+        lock_or_recover(&self.peer_pong_caps, "peer_pong_caps", &self.file_logger)
+            .entry(peer_id.to_string())
+            .or_default()
+            .on_envelope(env);
+        lock_or_recover(&self.peer_heartbeat, "peer_heartbeat", &self.file_logger)
+            .entry(peer_id.to_string())
+            .or_default()
+            .on_pong(env.seq);
+        lock_or_recover(
+            &self.peer_sends_heartbeat,
+            "peer_sends_heartbeat",
+            &self.file_logger,
+        )
+        .insert(peer_id.to_string());
+    }
+
+    /// Pings sent to this peer since its last Pong (0 when nothing
+    /// sent yet, or after a disconnect cleared the tracker).
+    fn missed_heartbeats(&self, peer_id: &str) -> u32 {
+        lock_or_recover(&self.peer_heartbeat, "peer_heartbeat", &self.file_logger)
+            .get(peer_id)
+            .map(|s| s.missed())
+            .unwrap_or(0)
+    }
+
+    /// Forget a peer's last-activity timestamp (Phase 1, #6): used
+    /// when a peer is dropped for missed heartbeats, so the status
+    /// window stops claiming Online the moment the drop happens
+    /// instead of for the rest of the 10 s recency window.
+    fn clear_peer_activity(&self, peer_id: &str) {
+        lock_or_recover(
+            &self.peer_last_activity,
+            "peer_last_activity",
+            &self.file_logger,
+        )
+        .remove(peer_id);
+    }
+
+    /// Record a peer's file-sync, image, and heartbeat-ACK
+    /// capability from its Hello. No manifest is sent here — the
+    /// caller sends it once the connection is registered.
+    /// A Hello that carries a caps field at all (even 0) is a v0.3+
+    /// peer, and v0.3+ peers send a heartbeat Ping every 5 s — so
+    /// from here on, send-side activity stops counting toward
+    /// `connected` for this peer (see `record_send_activity`).
+    /// A pre-0.3 Hello has no caps field and is left unmarked: it
+    /// never sends heartbeats, so successful sends stay its only
+    /// liveness signal.
+    fn note_peer_hello(&self, peer_id: &str, env: &Envelope) {
+        let caps = env.caps();
         self.peer_file_caps
             .lock()
             .unwrap()
@@ -819,6 +940,18 @@ impl AppState {
             .entry(peer_id.to_string())
             .or_default()
             .on_hello(caps);
+        lock_or_recover(&self.peer_pong_caps, "peer_pong_caps", &self.file_logger)
+            .entry(peer_id.to_string())
+            .or_default()
+            .on_hello(caps);
+        if env.caps.is_some() {
+            lock_or_recover(
+                &self.peer_sends_heartbeat,
+                "peer_sends_heartbeat",
+                &self.file_logger,
+            )
+            .insert(peer_id.to_string());
+        }
         // A fresh Hello means a fresh connection: the warn-once flag
         // resets so a peer that still cannot receive images warns
         // again (review S7).
@@ -855,11 +988,29 @@ impl AppState {
 
     /// Record recent activity from a peer (B4/B5): drives the
     /// recency-based `connected` flag in the status window.
+    /// RECEIVE side only (Phase 1, #6): call this when an envelope
+    /// arrives from the peer. A successful send is NOT activity —
+    /// a zombie peer's TCP still accepts our writes, so counting
+    /// sends kept it "Online" for minutes. Use
+    /// `record_send_activity` for the send side.
     fn record_activity(&self, peer_id: &str) {
         self.peer_last_activity
             .lock()
             .unwrap()
             .insert(peer_id.to_string(), macwinsync_core::now_ms());
+    }
+
+    /// Send-side counterpart of `record_activity` (Phase 1, #6):
+    /// counts a successful send toward `connected` ONLY for peers
+    /// that never send heartbeats (pre-0.3: no caps field in Hello
+    /// and no Ping ever received). Every newer peer proves it is
+    /// alive by sending a Ping at least every 5 s, so its liveness
+    /// is receive-only; counting our own writes for it would
+    /// resurrect the zombie-peer false Online.
+    fn record_send_activity(&self, peer_id: &str) {
+        if !self.peer_sends_heartbeat(peer_id) {
+            self.record_activity(peer_id);
+        }
     }
 
     /// Send our manifest plus a FileDelete for every tombstone to one
@@ -2122,6 +2273,9 @@ fn main() {
         file_logger,
         peer_file_caps: Mutex::new(HashMap::new()),
         peer_image_caps: Mutex::new(HashMap::new()),
+        peer_pong_caps: Mutex::new(HashMap::new()),
+        peer_heartbeat: Mutex::new(HashMap::new()),
+        peer_sends_heartbeat: Mutex::new(std::collections::HashSet::new()),
         image_drop_warned: Mutex::new(std::collections::HashSet::new()),
         peer_last_activity: Mutex::new(HashMap::new()),
         discovery: Mutex::new(None),
@@ -2594,14 +2748,22 @@ fn spawn_sender_worker(
     std::thread::spawn(move || {
         let mut prio: HashMap<String, VecDeque<Envelope>> = HashMap::new();
         let mut bulk: HashMap<String, VecDeque<Envelope>> = HashMap::new();
-        // Earliest ms at which the next attempt to a peer may run.
-        // NEW-3: recorded at attempt END with a 5 s backoff on failure.
-        // Recording it at attempt start let a black-hole peer (10 s
+        // Per-peer exponential backoff (Phase 1, #8): consecutive
+        // failures and the earliest ms at which the next attempt to
+        // that peer may run. Recorded at attempt END (NEW-3):
+        // recording it at attempt start let a black-hole peer (10 s
         // stall per attempt) retry immediately and monopolise the
-        // single worker thread, starving healthy peers.
-        let mut next_attempt: HashMap<String, u64> = HashMap::new();
+        // single worker thread, starving healthy peers. One state
+        // per peer — a global backoff would let one dead peer delay
+        // redials to every other peer. A wake / network change
+        // clears the whole map (see `reset_backoff` below).
+        let mut backoffs: HashMap<String, ReconnectBackoff> = HashMap::new();
         // ms of the last heartbeat Ping sent per peer (B4).
         let mut last_ping_ms: HashMap<String, u64> = HashMap::new();
+        // Next heartbeat Ping seq per peer (Phase 1, #6): 1-based,
+        // monotonic across reconnects. The peer echoes it in its
+        // Pong, so the sender can tell which Pings are unanswered.
+        let mut ping_seq: HashMap<String, u64> = HashMap::new();
         // Peers already warned about for dropped file envelopes (A1):
         // log once per peer, not once per envelope.
         let mut bulk_drop_warned: std::collections::HashSet<String> =
@@ -2675,7 +2837,21 @@ fn spawn_sender_worker(
                 if dropped > 0 {
                     state.outbox_depth.fetch_sub(dropped, Ordering::SeqCst);
                 }
-                next_attempt.retain(|id, _| ids.contains(id.as_str()));
+                backoffs.retain(|id, _| ids.contains(id.as_str()));
+                // Heartbeat state is per-connection and cleared by
+                // drop_conn, but an unpaired peer with no live
+                // connection could still hold an entry — prune it
+                // with the rest (Phase 1, #6).
+                lock_or_recover(&state.peer_pong_caps, "peer_pong_caps", &state.file_logger)
+                    .retain(|id, _| ids.contains(id.as_str()));
+                lock_or_recover(&state.peer_heartbeat, "peer_heartbeat", &state.file_logger)
+                    .retain(|id, _| ids.contains(id.as_str()));
+                lock_or_recover(
+                    &state.peer_sends_heartbeat,
+                    "peer_sends_heartbeat",
+                    &state.file_logger,
+                )
+                .retain(|id| ids.contains(id.as_str()));
                 bulk_drop_warned.retain(|id| ids.contains(id.as_str()));
                 // The image warn-once flag lives in AppState and is
                 // pruned here alongside the local one (review S7).
@@ -2716,11 +2892,13 @@ fn spawn_sender_worker(
                 }
             }
             let now = macwinsync_core::now_ms();
-            // Phase 1, #1/#2: a wake or network change resets the
-            // per-peer retry backoff — the next attempt runs now,
-            // not after the 5 s backoff.
+            // Phase 1, #1/#2/#8: a wake or network change resets the
+            // per-peer exponential backoff — the next attempt runs
+            // now, not after the backed-off delay. This is the same
+            // flag the Phase 1a wake handler sets; the backoff state
+            // it clears is now the `backoffs` map, not a fixed 5 s.
             if state.reset_backoff.swap(false, Ordering::SeqCst) {
-                next_attempt.clear();
+                backoffs.clear();
             }
             let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
             // Heartbeat (B4): keep idle connections alive and prove
@@ -2733,6 +2911,38 @@ fn spawn_sender_worker(
                     .cloned()
                     .collect();
             for peer_id in live_peers {
+                // Missed-Pong drop (Phase 1, #6): a Pong-capable peer
+                // that left MAX_MISSED_HEARTBEATS Pings unanswered
+                // is presumed wedged — drop it so the sender redials
+                // (with backoff, below), and clear its activity so
+                // the status stops claiming Online at once instead
+                // of for the rest of the 10 s recency window.
+                // Legacy peers never reach this branch: they never
+                // advertise the capability, so they are never
+                // counted, never dropped, and keep working exactly
+                // as before.
+                if state.peer_pong_capable(&peer_id)
+                    && state.missed_heartbeats(&peer_id) >= MAX_MISSED_HEARTBEATS
+                {
+                    state.push_log(
+                        "warn",
+                        format!(
+                            "peer {} missed {} heartbeats; dropping connection",
+                            short_id(&peer_id),
+                            MAX_MISSED_HEARTBEATS
+                        ),
+                    );
+                    if let Some(c) = state.get_conn(&peer_id) {
+                        state.drop_conn(&peer_id, &c);
+                    }
+                    state.clear_peer_activity(&peer_id);
+                    backoffs
+                        .entry(peer_id.clone())
+                        .or_default()
+                        .record_failure(now);
+                    last_ping_ms.remove(&peer_id);
+                    continue;
+                }
                 let last_ping = last_ping_ms.get(&peer_id).copied().unwrap_or(0);
                 if now.saturating_sub(last_ping) < HEARTBEAT_INTERVAL_MS {
                     continue;
@@ -2744,9 +2954,15 @@ fn spawn_sender_worker(
                 if has_ping {
                     continue;
                 }
+                // Real seq (Phase 1, #6): the peer echoes it in its
+                // Pong. 1-based and monotonic per peer; the
+                // heartbeat tracker copes with reconnects and
+                // re-sends, so the counter is never reset here.
+                let seq = ping_seq.entry(peer_id.clone()).or_insert(0);
+                *seq += 1;
                 prio.entry(peer_id.clone())
                     .or_default()
-                    .push_back(Envelope::ping(&state.identity.id, 0, now));
+                    .push_back(Envelope::ping(&state.identity.id, *seq, now));
                 state.outbox_depth.fetch_add(1, Ordering::SeqCst);
                 last_ping_ms.insert(peer_id, now);
             }
@@ -2766,7 +2982,12 @@ fn spawn_sender_worker(
                 if !has_prio && !has_bulk {
                     continue;
                 }
-                if now < next_attempt.get(&peer_id).copied().unwrap_or(0) {
+                if now
+                    < backoffs
+                        .get(&peer_id)
+                        .map(|b| b.next_attempt_ms())
+                        .unwrap_or(0)
+                {
                     continue;
                 }
                 let addrs = match peers.get(&peer_id) {
@@ -2795,8 +3016,10 @@ fn spawn_sender_worker(
                                 // retries after re-discovery (finding 12).
                                 lock_or_recover(&state.peers, "peers", &state.file_logger)
                                     .remove(&peer_id);
-                                next_attempt
-                                    .insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                                backoffs
+                                    .entry(peer_id.clone())
+                                    .or_default()
+                                    .record_failure(macwinsync_core::now_ms());
                                 continue;
                             }
                         },
@@ -2855,16 +3078,25 @@ fn spawn_sender_worker(
                         Ok(()) => {
                             prio.get_mut(&peer_id).unwrap().pop_front();
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
-                            next_attempt.insert(peer_id.clone(), 0);
+                            backoffs.remove(&peer_id);
                             sent_any = true;
-                            state.record_activity(&peer_id);
+                            // Heartbeat bookkeeping (Phase 1, #6): a
+                            // Ping that actually went out starts the
+                            // wait for its Pong.
+                            if env.msg_type == MessageType::Ping {
+                                state.note_ping_sent(&peer_id, env.seq);
+                            }
+                            state.record_send_activity(&peer_id);
                             if is_clipboard {
                                 state.record_sync_sent(&peer_id);
                             }
                         }
                         Err(_) => {
                             state.drop_conn(&peer_id, &conn);
-                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                            backoffs
+                                .entry(peer_id.clone())
+                                .or_default()
+                                .record_failure(macwinsync_core::now_ms());
                             break;
                         }
                     }
@@ -2922,10 +3154,10 @@ fn spawn_sender_worker(
                             };
                             bulk.get_mut(&peer_id).unwrap().pop_front();
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
-                            next_attempt.insert(peer_id.clone(), 0);
+                            backoffs.remove(&peer_id);
                             sent_any = true;
                             bulk_pending = true;
-                            state.record_activity(&peer_id);
+                            state.record_send_activity(&peer_id);
                             budget = budget.saturating_sub(cost);
                             if let Some(path) = done_path {
                                 state.push_log(
@@ -2936,7 +3168,10 @@ fn spawn_sender_worker(
                         }
                         Err(_) => {
                             state.drop_conn(&peer_id, &conn);
-                            next_attempt.insert(peer_id.clone(), macwinsync_core::now_ms() + 5000);
+                            backoffs
+                                .entry(peer_id.clone())
+                                .or_default()
+                                .record_failure(macwinsync_core::now_ms());
                             break;
                         }
                     }
@@ -3086,7 +3321,7 @@ fn handle_sync_connection(
     // Capability gating (A1) + activity (B4): learn the peer's
     // file-sync capability from its Hello BEFORE register_conn sends
     // our manifest, and record that the peer is alive right now.
-    state.note_peer_hello(&peer.id, first.caps());
+    state.note_peer_hello(&peer.id, &first);
     state.record_activity(&peer.id);
     // Short read timeout before handing the stream to the reader
     // thread (same poll interval as outbound connections, so the
@@ -3119,7 +3354,7 @@ fn handle_sync_connection(
             &state.identity.id,
             0,
             macwinsync_core::now_ms(),
-            CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE,
+            CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
         );
         if let Ok(mut guard) = shared.lock() {
             let _ = send_envelope(&mut *guard, &hello);
@@ -3379,7 +3614,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                             // answers our Hello with its own caps right
                             // after registering the connection. A probe
                             // Hello carries caps=0, which is a no-op.
-                            state.note_peer_hello(&peer_id, env.caps());
+                            state.note_peer_hello(&peer_id, &env);
                         }
                         MessageType::ClipboardText | MessageType::ClipboardImage => {
                             let applied =
@@ -3590,6 +3825,55 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                 }
                             }
                         }
+                        MessageType::Ping => {
+                            // The peer sends heartbeats (Phase 1,
+                            // #6): from here on, send-side activity
+                            // stops counting toward `connected` for
+                            // it — its own Pings are the liveness
+                            // signal now.
+                            lock_or_recover(
+                                &state.peer_sends_heartbeat,
+                                "peer_sends_heartbeat",
+                                &state.file_logger,
+                            )
+                            .insert(peer_id.clone());
+                            // Answer with a Pong echoing the Ping's
+                            // seq — but only when the peer negotiated
+                            // heartbeat ACK. A legacy peer parses a
+                            // Pong as Unknown and warns once per
+                            // connection, and it never expects one.
+                            // The write takes the connection lock
+                            // (blocking, like the reader's own read
+                            // path): the sender worker holds it for
+                            // at most WRITE_TIMEOUT per envelope, and
+                            // a skipped Pong would count against us
+                            // on the peer's missed-heartbeat count.
+                            if state.peer_pong_capable(&peer_id) {
+                                let pong = Envelope::pong(
+                                    &state.identity.id,
+                                    env.seq,
+                                    macwinsync_core::now_ms(),
+                                );
+                                let mut guard =
+                                    lock_or_recover(&conn, "connection", &state.file_logger);
+                                if let Err(e) = send_envelope(&mut *guard, &pong) {
+                                    state.push_log(
+                                        "warn",
+                                        format!(
+                                            "failed to send Pong to peer {}: {e}",
+                                            short_id(&peer_id)
+                                        ),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        MessageType::Pong => {
+                            // Heartbeat ACK (Phase 1, #6): learn the
+                            // capability and clear the Pings this
+                            // Pong answers.
+                            state.note_pong(&peer_id, &env);
+                        }
                         MessageType::Unknown => {
                             // A newer peer may send types we do not
                             // know yet (A2): ignore, and warn once per
@@ -3670,19 +3954,23 @@ fn connect_and_register(
     // lock, and the sender worker must never wait long to write.
     let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
     let _ = stream.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
-    // Hello with our file-sync and clipboard-image capability (A1,
-    // v0.4), so the peer can gate its manifest and its images to us.
+    // Hello with our file-sync, clipboard-image, and heartbeat-ACK
+    // capability (A1, v0.4, Phase 1 #6), so the peer can gate its
+    // manifest, its images, and its Pong expectations to us.
     let hello = Envelope::hello_caps(
         &state.identity.id,
         0,
         macwinsync_core::now_ms(),
-        CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE,
+        CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
     );
     if send_envelope(&mut stream, &hello).is_err() {
         return None;
     }
     // Activity (B4): the Hello went out, the peer is alive.
-    state.record_activity(peer_id);
+    // Send-side, so it only counts until the peer proves it sends
+    // heartbeats (Phase 1, #6: its Hello reply carries a caps
+    // field, which marks it in `peer_sends_heartbeat`).
+    state.record_send_activity(peer_id);
     let shared: SharedConn = Arc::new(Mutex::new(Box::new(stream)));
     if !state.register_conn(peer_id, shared.clone()) {
         return None; // another connection won the race; drop ours

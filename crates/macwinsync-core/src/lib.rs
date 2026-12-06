@@ -2,6 +2,7 @@
 //! seamless clipboard-text sync. No GUI dependencies; the Tauri desktop app
 //! is a thin shell over this crate.
 
+pub mod backoff;
 pub mod clipboard;
 pub mod crypto;
 pub mod device;

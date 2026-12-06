@@ -25,6 +25,13 @@ hostname = "0.4"
 mdns-sd = "0.15"
 arboard = "3.6"
 if-addrs = "0.14"
+# TCP keepalive tuning (Phase 1, Issue #7): std's TcpStream only
+# exposes a boolean keepalive, so the idle/interval/retries values
+# come from socket2. The `all` feature is an empty flag that only
+# unlocks the `with_retries` setter (TCP_KEEPCNT) on all three
+# desktop OSes; it adds no dependencies. Already in Cargo.lock
+# (0.6.5) as a transitive dep, so this adds no new crate versions.
+socket2 = { version = "0.6", features = ["all"] }
 # PNG encode/decode for clipboard images (v0.4). Default features off:
 # only the PNG codec is needed. Already in Cargo.lock as an arboard
 # transitive dep (0.25.10), so this adds no new crate versions.
