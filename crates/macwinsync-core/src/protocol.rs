@@ -135,7 +135,10 @@ impl MessageType {
 
 /// One file in a manifest: path relative to the sync folder (forward
 /// slashes), size, SHA-256 hex, and sender mtime (ms since epoch).
-/// The mtime decides last-write-wins; the hash verifies the transfer.
+/// The mtime is the sender's wall clock, kept for tombstone
+/// comparison and stamped onto received files; it no longer decides
+/// which version wins — the hash verifies the transfer and the
+/// agreement history in filesync.rs decides conflicts (Phase 2, #4).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileEntry {
     pub path: String,

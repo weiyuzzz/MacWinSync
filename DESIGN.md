@@ -234,13 +234,39 @@ frame, far under the 4 MiB cap); max file 256 MiB.
 
 - **Engine** (`crates/macwinsync-core/src/filesync.rs`, pure logic):
   manifest scan (hashes reused when size+mtime are unchanged),
-  last-write-wins by mtime, tombstones (path -> deletion ms,
+  tombstones (path -> deletion ms,
   persisted in `tombstones.json`) so a delete survives the peer
   being offline, incoming transfers land in `.macwinsync-tmp/` and
   are only renamed into place after the full SHA-256 verifies.
   Paths are validated on receipt (no `..`, no absolute paths, no
   backslashes); symlinks, `.DS_Store`/`Thumbs.db`/`desktop.ini`,
   `~$*`, `*.tmp` and the temp dir are skipped.
+- **Conflicts (Phase 2, #4, 2026-12-07):** mtime last-write-wins
+  is gone — a remote version is taken when only the remote side
+  changed since both sides last agreed on the file's content
+  (agreement history: last 8 agreed versions per path), so a
+  skewed clock cannot silently lose an edit. When both sides
+  changed the same file since agreement (or both created it
+  independently), the remote version is applied but the local
+  version is first preserved next to the original as
+  `name (conflict, <device>, <time>).ext` (local time, device name
+  sanitized, ` (2)`/` (3)`… when a conflict file from the same
+  second already exists); a remote delete of a locally-edited file
+  preserves the local version the same way, then applies the
+  delete. A delayed manifest listing an ancestor is ignored, never
+  resurrected; a deliberate revert (rewritten file, new mtime)
+  still propagates. Conflict files are ordinary synced files, so
+  the loser's version reaches the other end and the exchange
+  converges (same hash on both sides stops it) instead of looping.
+  Each conflict is counted and the latest is kept for the status
+  window (`conflict_count`, `latest_conflict`) plus a `warn` log
+  line; a preserve copy that fails (disk full, permissions) fails
+  closed — the remote version is not applied over an unpreserved
+  local edit. No protocol change: no new envelope types, no caps,
+  no version bump. Known limitation: a local delete that lands
+  between FileMeta and FileDone, before the next 2 s scan
+  tombstones it, is still resurrected by the incoming transfer
+  (pre-existing race, same as before this change).
 - **Scanner** (desktop, every 2 s): diffs the folder against the
   last manifest; a file whose mtime is under 1 s old is still being
   written, so its change is hidden from the engine until it settles.
@@ -263,8 +289,12 @@ frame, far under the 4 MiB cap); max file 256 MiB.
   v0.2/v0.3.0 pair works; both machines should still run v0.3.0 to
   get the heartbeat, honest status, single-instance guard and file
   log.
-- **Tests**: 6 unit tests (path validation, ignore list, scan diff,
-  manifest actions, transfer commit/abort, delete-keeps-newer) +
+- **Tests**: 18 filesync unit tests (path validation, ignore list,
+  scan diff, manifest actions, transfer commit/abort, delete
+  (plain + conflict-preserving), conflict naming, simultaneous
+  edit + convergence, skewed-clock one-sided edit, stale ancestor,
+  diverged meta with older remote mtime, mid-transfer local edit,
+  repeated conflicts, 5 MiB conflict) +
   `sync_two_file_engines` integration test over loopback TLS with
   real temp dirs: create -> edit -> simultaneous create -> delete
   -> offline delete + reconnect (tombstone path).

@@ -26,8 +26,9 @@ use std::time::Duration;
 
 /// Wall-clock ms. File mtimes are real filesystem times, so the
 /// driver's clock must be real too — a synthetic clock would stamp
-/// deletes older than every file and last-write-wins would keep
-/// them all (a delete stamped before a file's mtime loses).
+/// deletes older than every file and the tombstone comparison
+/// (deleted_ms > entry mtime) would never fire, so a deleted file
+/// would be re-downloaded instead of deleted on the peer.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

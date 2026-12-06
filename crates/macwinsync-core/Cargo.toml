@@ -13,6 +13,7 @@ path = "src/lib.rs"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+chrono.workspace = true
 base64 = "0.22"
 rand.workspace = true
 uuid.workspace = true

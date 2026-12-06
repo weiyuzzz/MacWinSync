@@ -193,6 +193,13 @@ async function refresh() {
     el('linked_peers').textContent = online + ' / ' + (s.paired || []).length + ' · ' + (s.connections ?? 0) + ' live';
     el('file_count').textContent = String(s.file_count ?? 0);
     el('files_synced').textContent = String(s.files_synced ?? 0);
+    // File conflicts (Phase 2, #4): count + latest conflict file,
+    // so a simultaneous edit is visible without reading the log.
+    el('file_conflicts').textContent =
+      (s.conflict_count ?? 0) > 0
+        ? s.conflict_count +
+          (s.latest_conflict ? ' · latest: ' + s.latest_conflict.conflict_path : '')
+        : 'None';
     el('pause').textContent = s.paused ? 'Resume sync' : 'Pause sync';
     // Auto-start (v0.4): state comes from the backend (settings.json,
     // synced with the OS entry on startup and by the toggle).

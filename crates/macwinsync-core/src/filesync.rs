@@ -7,8 +7,27 @@
 //!
 //! Rules, in short:
 //! - A file is identified by its path relative to the sync folder.
-//! - Last-write-wins by mtime: a newer copy replaces an older one;
-//!   an older copy arriving late is dropped, never resurrected.
+//! - A remote version is taken when only the remote side changed
+//!   since both sides last agreed on the file's content; mtime no
+//!   longer decides on its own, so a skewed clock cannot silently
+//!   lose an edit (Phase 2, Issue #4).
+//! - When both sides changed the same file since agreement (or both
+//!   created it independently), the remote version is applied but
+//!   the local version is first preserved as a conflict file
+//!   `name (conflict, <device>, <time>).ext` next to the original —
+//!   never silently overwritten, never silently deleted. The same
+//!   applies when the remote side deleted a file we edited: the
+//!   local version is preserved as a conflict file and the delete
+//!   is then applied. Each conflict is counted and recorded for
+//!   the status window (`conflicts`, `latest_conflict`).
+//! - A delayed manifest listing content both sides already agreed
+//!   on is ignored, never resurrected over newer content. A peer
+//!   deliberately reverting to an older version rewrites the file
+//!   (new mtime), so the revert still propagates.
+//! - Conflict files are ordinary synced files: that is how the
+//!   loser's version reaches the other end. They converge like any
+//!   file (same hash on both sides stops the exchange), so they do
+//!   not loop; repeated conflicts on one file get distinct names.
 //! - Deletes are tombstones (path -> deletion ms), persisted in the
 //!   store, so a delete survives the peer being offline: when the
 //!   peer's manifest still lists the file with an older mtime, we
@@ -22,6 +41,8 @@
 
 use crate::protocol::{FileEntry, FILE_CHUNK_BYTES, FILE_TMP_DIR, MAX_FILE_BYTES};
 use crate::{err, Result};
+use chrono::{Local, TimeZone};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
@@ -72,6 +93,10 @@ pub enum ChunkDecision {
 pub enum DoneDecision {
     /// Hash verified; file committed into place.
     Committed,
+    /// Hash verified; file committed, but our locally-modified
+    /// version diverged from the remote one, so it was first
+    /// preserved as the conflict file named here (Phase 2, #4).
+    CommittedWithConflict { conflict_path: String },
     /// Hash or size mismatch; temp file discarded.
     Mismatch,
     /// No transfer in progress for this file.
@@ -83,12 +108,76 @@ pub enum DoneDecision {
 pub enum DeleteOutcome {
     /// File deleted locally.
     Deleted,
-    /// Our copy is newer than the delete: kept; the peer will be
-    /// sent our version on the next manifest exchange.
-    KeptNewer,
+    /// Our copy had been modified since both sides agreed on it:
+    /// it was preserved as the conflict file named here, then the
+    /// remote delete was applied (Phase 2, #4).
+    ConflictDeleted { conflict_path: String },
+    /// Our copy was preserved as a conflict file but the copy
+    /// failed (disk full, permissions): the file was kept, not
+    /// deleted — the next manifest exchange re-drives the delete
+    /// once the disk problem is fixed. Never silently deletes a
+    /// local edit we could not preserve.
+    PreserveFailed,
     /// No such local file.
     NotFound,
 }
+
+/// How a file conflict arose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictKind {
+    /// Both sides edited the same file since agreement.
+    Edit,
+    /// The remote side deleted a file we had edited.
+    Delete,
+}
+
+/// One recorded file conflict: the local version was preserved as a
+/// conflict file instead of being silently overwritten or deleted.
+/// The desktop app surfaces the count + latest record in the status
+/// window; the in-app log carries one line per conflict.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConflictRecord {
+    /// The synced path whose versions diverged.
+    pub path: String,
+    /// The conflict file holding the preserved local version.
+    pub conflict_path: String,
+    pub kind: ConflictKind,
+    /// Local wall-clock ms when the conflict was recorded.
+    pub at_ms: u64,
+}
+
+/// How a remote version relates to our local copy and the last
+/// content both sides agreed on. mtime is deliberately not a
+/// deciding factor here: with skewed clocks the "later" write can
+/// be the older edit, so content-vs-agreement decides instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VersionRelation {
+    /// Both sides hold the same content.
+    Same,
+    /// The remote side still holds the last agreed content (it has
+    /// not changed the file since agreement, whatever its mtime
+    /// says): our local version, if any, stands.
+    RemoteUnchanged,
+    /// The remote content is an ancestor both sides already agreed
+    /// on (a delayed manifest): ignore it, never resurrect old
+    /// content over newer content.
+    StaleAncestor,
+    /// Only the remote side changed since agreement: take it.
+    RemoteChanged,
+    /// Both sides changed since agreement (or both created the file
+    /// independently): take the remote copy, but first preserve
+    /// ours as a conflict file.
+    Diverged,
+}
+
+/// Recent contents both sides agreed on, kept per path, newest
+/// last. Bounded: only the last few agreements are needed to
+/// recognise a delayed manifest.
+const AGREED_HISTORY: usize = 8;
+
+/// Marker that identifies a conflict file by name.
+const CONFLICT_MARKER: &str = " (conflict, ";
 
 /// Files the scanner refuses to sync, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -305,6 +394,129 @@ fn filetime_set(path: &Path, t: SystemTime) -> std::io::Result<()> {
     f.set_times(std::fs::FileTimes::new().set_modified(t))
 }
 
+/// Local wall-clock time as `YYYY-MM-DD HH-MM-SS`. Colons are illegal
+/// in Windows file names, so `-` separates the time fields. Local
+/// time, not UTC: the name is for a human reading the folder, and
+/// the device name next to it says whose clock it was.
+fn local_time_stamp(now_ms: u64) -> String {
+    match Local.timestamp_millis_opt(now_ms as i64).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H-%M-%S").to_string(),
+        None => format!("{now_ms}"),
+    }
+}
+
+/// Sanitize a device name for use in a file name: path separators,
+/// Windows-illegal characters and control characters become `-`.
+/// A name that sanitizes to nothing falls back to "device".
+fn sanitize_device_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '-'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return "device".to_string();
+    }
+    // Cap the length so the file name stays usable (char-boundary
+    // safe: truncate on a char boundary, not a byte index).
+    let mut end = trimmed.len().min(32);
+    while !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
+/// Build the conflict-file name for `rel_path`: the preserved local
+/// version sits next to the original as
+/// `name (conflict, <device>, <time>).ext` (no extension when the
+/// original has none; a multi-dot stem keeps everything but the
+/// last extension, e.g. `archive.tar (conflict, ...).gz`). Pure
+/// (no I/O) so tests can pin the naming. `counter` inserts
+/// ` (2)`, ` (3)`, … after the closing paren when a conflict file
+/// from the same second already exists.
+fn conflict_file_name(
+    rel_path: &str,
+    device_name: &str,
+    now_ms: u64,
+    counter: Option<u32>,
+) -> String {
+    let (dir, file) = match rel_path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, rel_path),
+    };
+    let (stem, ext) = match file.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (file, None),
+    };
+    let device = sanitize_device_name(device_name);
+    let stamp = local_time_stamp(now_ms);
+    let suffix = counter.map(|n| format!(" ({n})")).unwrap_or_default();
+    let name = match ext {
+        Some(e) => format!("{stem} (conflict, {device}, {stamp}){suffix}.{e}"),
+        None => format!("{stem} (conflict, {device}, {stamp}){suffix}"),
+    };
+    match dir {
+        Some(d) => format!("{d}/{name}"),
+        None => name,
+    }
+}
+
+/// True when the file name carries the conflict marker. A conflict
+/// file is an ordinary synced file (that is how the loser's version
+/// reaches the other end); this only identifies it for tests and
+/// diagnostics, it is not an exclusion from sync.
+pub fn is_conflict_file(rel_path: &str) -> bool {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    name.contains(CONFLICT_MARKER)
+}
+
+/// Classify a remote version against our local copy and the recent
+/// agreements for the path. `agreed` is newest-last; an empty or
+/// missing history means the two sides never agreed on this path,
+/// so any content difference is a divergence (both created the
+/// file independently, or the peer's copy predates any exchange).
+fn classify(
+    agreed: &HashMap<String, Vec<FileEntry>>,
+    local: &FileEntry,
+    remote: &FileEntry,
+) -> VersionRelation {
+    if local.hash == remote.hash {
+        return VersionRelation::Same;
+    }
+    let Some(history) = agreed.get(&local.path) else {
+        return VersionRelation::Diverged;
+    };
+    let Some(latest) = history.last() else {
+        return VersionRelation::Diverged;
+    };
+    if remote.hash == latest.hash {
+        // The peer holds the agreed content (possibly re-stamped):
+        // no content change on its side — our local version stands.
+        return VersionRelation::RemoteUnchanged;
+    }
+    // A remote copy we already agreed on, with an mtime no newer
+    // than the agreement's, is a delayed manifest, not a new
+    // version. A peer deliberately reverting to an ancestor
+    // rewrites the file (new mtime), so the revert still
+    // propagates instead of being mistaken for stale.
+    if history
+        .iter()
+        .any(|a| a.hash == remote.hash && remote.mtime_ms <= a.mtime_ms)
+    {
+        return VersionRelation::StaleAncestor;
+    }
+    if local.hash == latest.hash {
+        return VersionRelation::RemoteChanged;
+    }
+    VersionRelation::Diverged
+}
+
 pub struct FileEngine {
     root: PathBuf,
     /// Last scanned local manifest.
@@ -318,6 +530,20 @@ pub struct FileEngine {
     incoming: HashMap<(String, String), IncomingFile>,
     /// Files fully synced (either direction) since start.
     pub files_synced: u64,
+    /// Device name used in conflict file names
+    /// (`name (conflict, <device>, <time>).ext`). Set by the
+    /// desktop app from the device identity; "device" when unset.
+    device_name: String,
+    /// Recent contents both sides agreed on, per path, newest last
+    /// (capped at AGREED_HISTORY). The newest entry is the baseline
+    /// for conflict detection; older entries recognise a delayed
+    /// manifest listing an ancestor, so a stale copy is never
+    /// resurrected over newer content.
+    agreed: HashMap<String, Vec<FileEntry>>,
+    /// File conflicts recorded since start (both directions).
+    pub conflicts: u64,
+    /// The most recent conflict, for the status window.
+    pub latest_conflict: Option<ConflictRecord>,
 }
 
 impl FileEngine {
@@ -329,7 +555,18 @@ impl FileEngine {
             tombstones: HashMap::new(),
             incoming: HashMap::new(),
             files_synced: 0,
+            device_name: String::new(),
+            agreed: HashMap::new(),
+            conflicts: 0,
+            latest_conflict: None,
         }
+    }
+
+    /// Name used in conflict file names. The desktop app calls this
+    /// once at startup from the device identity; until then conflict
+    /// files fall back to "device".
+    pub fn set_device_name(&mut self, name: String) {
+        self.device_name = name;
     }
 
     pub fn root(&self) -> &Path {
@@ -340,12 +577,113 @@ impl FileEngine {
     /// setting). Local/remote manifests and in-progress transfers are
     /// dropped — the next scan rebuilds the manifest from scratch and
     /// the next manifest exchange re-syncs. Tombstones survive: a file
-    /// deleted in the old folder stays deleted.
+    /// deleted in the old folder stays deleted. Agreement history is
+    /// dropped with the manifests: it describes the old folder's
+    /// contents, and the next exchange re-establishes it (a path
+    /// both sides created independently in the new folder is then
+    /// correctly treated as a divergence).
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = root;
         self.local.clear();
         self.remote.clear();
         self.incoming.clear();
+        self.agreed.clear();
+    }
+
+    /// Record that both sides now hold `entry` for its path (same
+    /// hash seen in a peer manifest, or a remote version just
+    /// committed). Keeps the last AGREED_HISTORY entries, newest
+    /// last. Re-agreeing the newest content is a no-op.
+    fn record_agreed(&mut self, entry: &FileEntry) {
+        let history = self.agreed.entry(entry.path.clone()).or_default();
+        if history.last().is_some_and(|e| e.hash == entry.hash) {
+            return;
+        }
+        history.push(entry.clone());
+        if history.len() > AGREED_HISTORY {
+            history.remove(0);
+        }
+    }
+
+    /// The local file's current state: the scanned entry when the
+    /// disk file still matches it, else a fresh hash when (size,
+    /// mtime) moved (edited mid-transfer), else None when the file
+    /// is gone from disk or unreadable. The (size, mtime) fast path
+    /// keeps the common case free; only a file that actually moved
+    /// during a transfer pays for a re-hash.
+    fn current_local(&self, path: &str) -> Option<FileEntry> {
+        let scanned = self.local.get(path)?;
+        let full = join_under(&self.root, path).ok()?;
+        let meta = std::fs::metadata(&full).ok()?;
+        if meta.len() == scanned.size && mtime_ms(&meta) == scanned.mtime_ms {
+            return Some(scanned.clone());
+        }
+        let hash = hash_file(&full).ok()?;
+        Some(FileEntry {
+            path: path.to_string(),
+            size: meta.len(),
+            hash,
+            mtime_ms: mtime_ms(&meta),
+        })
+    }
+
+    /// First free conflict path for `rel_path`: the base name, then
+    /// ` (2)`, ` (3)`, … when a conflict file from the same second
+    /// already exists, so a repeated conflict never overwrites an
+    /// earlier one.
+    fn unique_conflict_path(&self, rel_path: &str, now_ms: u64) -> Result<String> {
+        let base = conflict_file_name(rel_path, &self.device_name, now_ms, None);
+        if !self.root.join(&base).exists() {
+            return Ok(base);
+        }
+        for n in 2..=1000u32 {
+            let candidate = conflict_file_name(rel_path, &self.device_name, now_ms, Some(n));
+            if !self.root.join(&candidate).exists() {
+                return Ok(candidate);
+            }
+        }
+        Err(err(format!(
+            "too many conflict files for {rel_path} at the same second"
+        )))
+    }
+
+    /// Preserve the current local file at `rel_path` as a conflict
+    /// file (copy, never move: the original stays until the caller
+    /// commits the remote version over it or deletes it). Returns
+    /// the conflict rel path, or None when the source is already
+    /// gone from disk — there is nothing to preserve. The copy is
+    /// streamed, so it works for large files; the caller decides
+    /// what to do when the copy fails (fail closed, never overwrite
+    /// a local file that could not be preserved).
+    fn preserve_conflict(&self, rel_path: &str, now_ms: u64) -> Result<Option<String>> {
+        let full = join_under(&self.root, rel_path)?;
+        if !full.is_file() {
+            return Ok(None);
+        }
+        let conflict_rel = self.unique_conflict_path(rel_path, now_ms)?;
+        let conflict_full = join_under(&self.root, &conflict_rel)?;
+        if let Some(parent) = conflict_full.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&full, &conflict_full)?;
+        Ok(Some(conflict_rel))
+    }
+
+    /// Count a conflict and remember it for the status window.
+    fn record_conflict(
+        &mut self,
+        path: &str,
+        conflict_path: String,
+        kind: ConflictKind,
+        now_ms: u64,
+    ) {
+        self.conflicts += 1;
+        self.latest_conflict = Some(ConflictRecord {
+            path: path.to_string(),
+            conflict_path,
+            kind,
+            at_ms: now_ms,
+        });
     }
 
     pub fn local_manifest(&self) -> Vec<FileEntry> {
@@ -411,7 +749,13 @@ impl FileEngine {
 
     /// A peer's manifest arrived. Returns what to do: download files
     /// we lack or hold older, and tell the peer to delete files we
-    /// tombstoned after its copy was written.
+    /// tombstoned after its copy was written. A remote version is
+    /// downloaded when only the remote side changed since agreement
+    /// or when both sides diverged (the conflict is preserved at
+    /// commit time, in on_remote_done) — mtime no longer gates the
+    /// download, so a skewed clock cannot silently drop the peer's
+    /// edit. A delayed manifest listing an ancestor we already
+    /// agreed on downloads nothing.
     pub fn on_remote_manifest(
         &mut self,
         peer_id: &str,
@@ -424,7 +768,7 @@ impl FileEngine {
             if !validate_rel_path(path) {
                 continue;
             }
-            match self.local.get(path) {
+            match self.local.get(path).cloned() {
                 None => {
                     // No local copy — but if we tombstoned it after
                     // the peer's copy was written, the peer is stale.
@@ -438,11 +782,15 @@ impl FileEngine {
                         _ => actions.push(RemoteAction::Download(path.clone())),
                     }
                 }
-                Some(local) => {
-                    if entry.mtime_ms > local.mtime_ms && entry.hash != local.hash {
+                Some(local) => match classify(&self.agreed, &local, entry) {
+                    VersionRelation::Same => {
+                        self.record_agreed(&local);
+                    }
+                    VersionRelation::RemoteUnchanged | VersionRelation::StaleAncestor => {}
+                    VersionRelation::RemoteChanged | VersionRelation::Diverged => {
                         actions.push(RemoteAction::Download(path.clone()));
                     }
-                }
+                },
             }
         }
         // A path in our tombstones that the peer still lists with an
@@ -453,7 +801,13 @@ impl FileEngine {
     }
 
     /// A FileMeta arrived: decide whether to receive this file.
-    /// Our copy wins when it is newer or identical.
+    /// Started when only the remote side changed since agreement or
+    /// when both sides diverged (the conflict is preserved at commit
+    /// time, in on_remote_done). Ignored when the content already
+    /// matches, when the peer still holds the agreed content, or
+    /// when the transfer is a stale ancestor — mtime no longer
+    /// decides, so a skewed clock cannot silently drop the peer's
+    /// edit.
     pub fn on_remote_meta(&mut self, peer_id: &str, entry: &FileEntry) -> MetaDecision {
         if !validate_rel_path(&entry.path) {
             return MetaDecision::Ignore;
@@ -461,12 +815,14 @@ impl FileEngine {
         if entry.size > MAX_FILE_BYTES {
             return MetaDecision::Ignore;
         }
-        if let Some(local) = self.local.get(&entry.path) {
-            if local.mtime_ms >= entry.mtime_ms && local.hash != entry.hash {
-                return MetaDecision::Ignore; // we are newer
-            }
-            if local.hash == entry.hash {
-                return MetaDecision::Ignore; // identical already
+        if let Some(local) = self.local.get(&entry.path).cloned() {
+            match classify(&self.agreed, &local, entry) {
+                VersionRelation::Same
+                | VersionRelation::RemoteUnchanged
+                | VersionRelation::StaleAncestor => {
+                    return MetaDecision::Ignore;
+                }
+                VersionRelation::RemoteChanged | VersionRelation::Diverged => {}
             }
         }
         // (Re)start the transfer: fresh temp file, offset 0.
@@ -530,7 +886,14 @@ impl FileEngine {
     }
 
     /// A FileDone arrived: verify size + hash, then atomically rename
-    /// the temp file into place and stamp the sender's mtime.
+    /// the temp file into place and stamp the sender's mtime. When
+    /// the local file diverged from the remote version since both
+    /// sides agreed (simultaneous edit, judged against the CURRENT
+    /// disk file — the user may have edited it while the transfer
+    /// was in flight), the local version is first preserved as a
+    /// conflict file and the commit reports CommittedWithConflict.
+    /// A transfer that turns out to be a stale ancestor is dropped
+    /// rather than resurrecting old content.
     pub fn on_remote_done(&mut self, peer_id: &str, entry: &FileEntry) -> DoneDecision {
         let key = (peer_id.to_string(), entry.path.clone());
         let Some(inc) = self.incoming.remove(&key) else {
@@ -558,6 +921,43 @@ impl FileEngine {
                 return DoneDecision::Mismatch;
             }
         };
+        // Conflict check, against the current disk file (see
+        // current_local): a divergence means the remote version
+        // still wins the main path, but the local version must be
+        // preserved first. Fail closed when the preserve copy
+        // fails — never overwrite a local edit we could not save.
+        let now_ms = crate::now_ms();
+        let mut conflict_path: Option<String> = None;
+        if let Some(current) = self.current_local(&entry.path) {
+            match classify(&self.agreed, &current, entry) {
+                VersionRelation::Same | VersionRelation::RemoteChanged => {}
+                VersionRelation::RemoteUnchanged | VersionRelation::StaleAncestor => {
+                    // The transfer started before we agreed on newer
+                    // content (or the peer still holds the agreed
+                    // content while we moved on): drop it. The next
+                    // manifest exchange re-drives the file from the
+                    // side that actually holds the newer version.
+                    crate::diag(format!(
+                        "dropping stale transfer for {}: local copy changed since agreement",
+                        entry.path
+                    ));
+                    let _ = std::fs::remove_file(&inc.tmp_path);
+                    return DoneDecision::Mismatch;
+                }
+                VersionRelation::Diverged => match self.preserve_conflict(&entry.path, now_ms) {
+                    Ok(Some(p)) => conflict_path = Some(p),
+                    Ok(None) => {
+                        // Local file vanished mid-transfer: nothing
+                        // to preserve, commit the remote version.
+                    }
+                    Err(e) => {
+                        crate::diag(format!("conflict preserve failed for {}: {e}", entry.path));
+                        let _ = std::fs::remove_file(&inc.tmp_path);
+                        return DoneDecision::Mismatch;
+                    }
+                },
+            }
+        }
         if let Some(parent) = dest.parent() {
             if std::fs::create_dir_all(parent).is_err() {
                 let _ = std::fs::remove_file(&inc.tmp_path);
@@ -570,28 +970,73 @@ impl FileEngine {
         }
         set_mtime(&dest, entry.mtime_ms);
         self.local.insert(entry.path.clone(), entry.clone());
+        self.record_agreed(entry);
         self.tombstones.remove(&entry.path);
         self.files_synced += 1;
-        DoneDecision::Committed
+        match conflict_path {
+            Some(cp) => {
+                self.record_conflict(&entry.path, cp.clone(), ConflictKind::Edit, now_ms);
+                DoneDecision::CommittedWithConflict { conflict_path: cp }
+            }
+            None => DoneDecision::Committed,
+        }
     }
 
-    /// A FileDelete arrived: delete our copy when it is not newer
-    /// than the delete.
-    pub fn on_remote_delete(&mut self, path: &str, deleted_ms: u64) -> DeleteOutcome {
+    /// A FileDelete arrived: delete our copy when it is unchanged
+    /// since both sides agreed on it. When our copy was modified
+    /// since agreement (or we created it independently — no
+    /// agreement exists for the path), the local version is first
+    /// preserved as a conflict file and the delete is then applied:
+    /// a remote delete never silently discards a local edit.
+    /// `deleted_ms` no longer decides the outcome — agreement does,
+    /// so a skewed clock cannot delete a just-edited file — but the
+    /// parameter stays: the peer's delete timestamp is still part
+    /// of the wire message.
+    pub fn on_remote_delete(&mut self, path: &str, _deleted_ms: u64) -> DeleteOutcome {
         if !validate_rel_path(path) {
             return DeleteOutcome::NotFound;
         }
-        match self.local.get(path) {
-            None => DeleteOutcome::NotFound,
-            Some(local) if local.mtime_ms > deleted_ms => DeleteOutcome::KeptNewer,
-            Some(_) => {
+        let Some(local) = self.local.get(path).cloned() else {
+            return DeleteOutcome::NotFound;
+        };
+        // Modified since agreement, or created independently with no
+        // agreement at all: divergence, preserve before deleting.
+        let diverged = match self.agreed.get(path).and_then(|h| h.last()) {
+            Some(latest) => local.hash != latest.hash,
+            None => true,
+        };
+        if !diverged {
+            let full = match join_under(&self.root, path) {
+                Ok(p) => p,
+                Err(_) => return DeleteOutcome::NotFound,
+            };
+            let _ = std::fs::remove_file(&full);
+            self.local.remove(path);
+            return DeleteOutcome::Deleted;
+        }
+        let now_ms = crate::now_ms();
+        match self.preserve_conflict(path, now_ms) {
+            Ok(Some(cp)) => {
                 let full = match join_under(&self.root, path) {
                     Ok(p) => p,
                     Err(_) => return DeleteOutcome::NotFound,
                 };
                 let _ = std::fs::remove_file(&full);
                 self.local.remove(path);
+                self.record_conflict(path, cp.clone(), ConflictKind::Delete, now_ms);
+                DeleteOutcome::ConflictDeleted { conflict_path: cp }
+            }
+            Ok(None) => {
+                // File already gone from disk: just drop the entry.
+                self.local.remove(path);
                 DeleteOutcome::Deleted
+            }
+            Err(e) => {
+                // Fail closed: never delete a local edit we could
+                // not preserve. The next manifest exchange re-drives
+                // the delete once the disk problem is fixed.
+                crate::diag(format!("conflict preserve failed for {path}: {e}"));
+                DeleteOutcome::PreserveFailed
             }
         }
     }
@@ -656,13 +1101,15 @@ mod tests {
     }
 
     fn write_file(root: &Path, rel: &str, content: &str) -> FileEntry {
+        write_bytes(root, rel, content.as_bytes())
+    }
+
+    fn write_bytes(root: &Path, rel: &str, content: &[u8]) -> FileEntry {
         let full = root.join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).unwrap();
         }
-        let mut f = std::fs::File::create(&full).unwrap();
-        f.write_all(content.as_bytes()).unwrap();
-        drop(f);
+        std::fs::write(&full, content).unwrap();
         let meta = std::fs::metadata(&full).unwrap();
         FileEntry {
             path: rel.to_string(),
@@ -670,6 +1117,35 @@ mod tests {
             hash: hash_file(&full).unwrap(),
             mtime_ms: mtime_ms(&meta),
         }
+    }
+
+    /// A FileEntry for content that lives on the peer (never written
+    /// to our disk): hash + size from the bytes, mtime as given —
+    /// which is how a skewed peer clock is simulated in tests.
+    fn entry_for(path: &str, content: &[u8], mtime_ms: u64) -> FileEntry {
+        let mut h = Sha256::new();
+        h.update(content);
+        FileEntry {
+            path: path.to_string(),
+            size: content.len() as u64,
+            hash: crate::device::hex_encode(&h.finalize()),
+            mtime_ms,
+        }
+    }
+
+    /// Drive one full incoming transfer (meta + single chunk + done).
+    fn receive(
+        eng: &mut FileEngine,
+        peer: &str,
+        entry: &FileEntry,
+        content: &[u8],
+    ) -> DoneDecision {
+        assert_eq!(eng.on_remote_meta(peer, entry), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_chunk(peer, &entry.path, 0, content),
+            ChunkDecision::Appended
+        );
+        eng.on_remote_done(peer, entry)
     }
 
     #[test]
@@ -794,23 +1270,60 @@ mod tests {
     }
 
     #[test]
-    fn remote_delete_keeps_newer_local_copy() {
+    fn remote_delete_preserves_local_edit_as_conflict() {
+        // No agreement yet (file created locally, never synced):
+        // a remote delete preserves the local version as a conflict
+        // file instead of silently discarding it — even when the
+        // delete is stamped OLDER than our copy's mtime (the old
+        // mtime rule would have kept the file and resurrected it on
+        // the peer; agreement, not mtime, decides now).
+        let root = tmp_root();
+        let entry = write_file(&root, "k.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan([(entry.path.clone(), entry.clone())].into(), 1000);
+        match eng.on_remote_delete("k.txt", entry.mtime_ms - 1000) {
+            DeleteOutcome::ConflictDeleted { conflict_path } => {
+                assert!(is_conflict_file(&conflict_path));
+                assert!(conflict_path.contains("MacBook"));
+                assert_eq!(std::fs::read(root.join(&conflict_path)).unwrap(), b"v1");
+            }
+            other => panic!("expected ConflictDeleted, got {other:?}"),
+        }
+        assert!(!root.join("k.txt").exists());
+        assert_eq!(eng.conflicts, 1);
+        assert_eq!(
+            eng.latest_conflict.as_ref().unwrap().kind,
+            ConflictKind::Delete
+        );
+        assert_eq!(
+            eng.latest_conflict.as_ref().unwrap().path,
+            "k.txt".to_string()
+        );
+    }
+
+    #[test]
+    fn remote_delete_of_agreed_file_is_plain() {
+        // Both sides agreed on the content (same entry seen in a
+        // peer manifest): the remote delete applies with no
+        // conflict file, whatever its timestamp says.
         let root = tmp_root();
         let entry = write_file(&root, "k.txt", "v1");
         let mut eng = FileEngine::new(root.clone());
         eng.on_local_scan([(entry.path.clone(), entry.clone())].into(), 1000);
-        // Delete stamped older than our copy's real mtime: kept.
-        assert_eq!(
-            eng.on_remote_delete("k.txt", entry.mtime_ms - 1000),
-            DeleteOutcome::KeptNewer
-        );
-        assert!(root.join("k.txt").exists());
-        // Delete stamped newer than our copy: deleted.
+        assert!(eng
+            .on_remote_manifest("peer", vec![entry.clone()])
+            .is_empty());
         assert_eq!(
             eng.on_remote_delete("k.txt", entry.mtime_ms + 1000),
             DeleteOutcome::Deleted
         );
         assert!(!root.join("k.txt").exists());
+        assert_eq!(eng.conflicts, 0);
+        assert_eq!(
+            eng.on_remote_delete("nope.txt", 9999),
+            DeleteOutcome::NotFound
+        );
     }
 
     #[test]
@@ -845,5 +1358,373 @@ mod tests {
         assert_eq!(eng.prune_stale_tombstones(), 1);
         assert!(!eng.tombstones().contains_key("back.txt"));
         assert!(eng.tombstones().contains_key("gone.txt"));
+    }
+
+    #[test]
+    fn conflict_file_naming() {
+        // Shape only: the stamp is local time, so the test pins the
+        // structure, not the clock.
+        let name = conflict_file_name("notes.txt", "MacBook Pro", 1_765_066_923_000, None);
+        assert!(name.starts_with("notes (conflict, MacBook Pro, "));
+        assert!(name.ends_with(").txt"));
+        assert!(is_conflict_file(&name));
+        assert!(validate_rel_path(&name));
+        assert!(!is_conflict_file("notes.txt"));
+        // No extension, subdirectory, multi-dot stem, dotfile.
+        let n2 = conflict_file_name("sub/archive.tar.gz", "WinPC", 1_765_066_923_000, None);
+        assert!(n2.starts_with("sub/archive.tar (conflict, WinPC, "));
+        assert!(n2.ends_with(").gz"));
+        assert!(validate_rel_path(&n2));
+        let n3 = conflict_file_name(".gitignore", "Mac", 1_765_066_923_000, None);
+        assert!(n3.starts_with(".gitignore (conflict, Mac, "));
+        assert!(validate_rel_path(&n3));
+        // Illegal device characters are sanitized; empty device
+        // falls back to "device"; counter suffix goes before the
+        // extension.
+        let n4 = conflict_file_name("f.txt", "Mac/Book:Pro", 1_765_066_923_000, None);
+        assert!(n4.contains("(conflict, Mac-Book-Pro, "));
+        assert!(!n4.contains("Mac/Book"));
+        let n5 = conflict_file_name("f.txt", "", 1_765_066_923_000, None);
+        assert!(n5.contains("(conflict, device, "));
+        let n6 = conflict_file_name("f.txt", "Mac", 1_765_066_923_000, Some(2));
+        assert!(n6.contains(") (2).txt"));
+        assert_ne!(
+            conflict_file_name("f.txt", "Mac", 1_765_066_923_000, None),
+            n6
+        );
+    }
+
+    #[test]
+    fn simultaneous_edit_preserves_local_as_conflict_and_converges() {
+        let root_a = tmp_root();
+        let root_b = tmp_root();
+        let mut eng_a = FileEngine::new(root_a.clone());
+        let mut eng_b = FileEngine::new(root_b.clone());
+        eng_a.set_device_name("MacBook".to_string());
+        eng_b.set_device_name("WinPC".to_string());
+
+        // Both start with the same file.
+        write_file(&root_a, "notes.txt", "v0");
+        write_file(&root_b, "notes.txt", "v0");
+        let (m_a, _) = scan_dir(&root_a, None).unwrap();
+        let (m_b, _) = scan_dir(&root_b, None).unwrap();
+        eng_a.on_local_scan(m_a.clone(), 1000);
+        eng_b.on_local_scan(m_b.clone(), 1000);
+        // Exchange manifests: identical content -> agreement recorded.
+        assert!(eng_a
+            .on_remote_manifest("b", m_b.values().cloned().collect())
+            .is_empty());
+        assert!(eng_b
+            .on_remote_manifest("a", m_a.values().cloned().collect())
+            .is_empty());
+
+        // Simultaneous edits, different content — and different
+        // sizes, so the scanner's (size, mtime) hash reuse cannot
+        // mistake the rewrite for no change when both writes land
+        // in the same millisecond.
+        write_file(&root_a, "notes.txt", "A edit, longer");
+        let vb = write_file(&root_b, "notes.txt", "B edit");
+        let (m_a2, _) = scan_dir(&root_a, Some(&m_a)).unwrap();
+        let (m_b2, _) = scan_dir(&root_b, Some(&m_b)).unwrap();
+        eng_a.on_local_scan(m_a2.clone(), 2000);
+        eng_b.on_local_scan(m_b2.clone(), 2000);
+
+        // A learns B's version: diverged -> download.
+        let actions = eng_a.on_remote_manifest("b", m_b2.values().cloned().collect());
+        assert_eq!(
+            actions,
+            vec![RemoteAction::Download("notes.txt".to_string())]
+        );
+        // A receives B's version: the local A edit is preserved as
+        // a conflict file, B's version takes the main path.
+        let entry_b = entry_for("notes.txt", b"B edit", vb.mtime_ms);
+        let conflict_path = match receive(&mut eng_a, "b", &entry_b, b"B edit") {
+            DoneDecision::CommittedWithConflict { conflict_path } => conflict_path,
+            other => panic!("expected CommittedWithConflict, got {other:?}"),
+        };
+        assert!(is_conflict_file(&conflict_path));
+        assert!(conflict_path.contains("MacBook"));
+        assert_eq!(
+            std::fs::read(root_a.join(&conflict_path)).unwrap(),
+            b"A edit, longer"
+        );
+        assert_eq!(std::fs::read(root_a.join("notes.txt")).unwrap(), b"B edit");
+        assert_eq!(eng_a.conflicts, 1);
+        let latest = eng_a.latest_conflict.clone().unwrap();
+        assert_eq!(latest.path, "notes.txt");
+        assert_eq!(latest.conflict_path, conflict_path);
+        assert_eq!(latest.kind, ConflictKind::Edit);
+
+        // A's next scan picks the conflict file up as a new file to
+        // sync — that is how the loser's version reaches the other
+        // end.
+        let (m_a3, _) = scan_dir(&root_a, Some(&m_a2)).unwrap();
+        let changes = eng_a.on_local_scan(m_a3.clone(), 3000);
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, LocalChange::Upsert(e) if is_conflict_file(&e.path))));
+        // B learns A's new state: the main file agrees, the
+        // conflict file downloads.
+        let actions = eng_b.on_remote_manifest("a", m_a3.values().cloned().collect());
+        assert_eq!(actions.len(), 1);
+        let RemoteAction::Download(p) = &actions[0] else {
+            panic!("expected one Download, got {actions:?}")
+        };
+        assert!(is_conflict_file(p));
+        let conflict_entry = m_a3.get(p).unwrap().clone();
+        let conflict_content = std::fs::read(root_a.join(&conflict_entry.path)).unwrap();
+        assert_eq!(
+            receive(&mut eng_b, "a", &conflict_entry, &conflict_content),
+            DoneDecision::Committed
+        );
+
+        // Converged: another full manifest exchange + rescan is
+        // quiet on both sides — the conflict file does not loop.
+        let (m_a4, _) = scan_dir(&root_a, Some(&m_a3)).unwrap();
+        assert!(eng_a.on_local_scan(m_a4.clone(), 4000).is_empty());
+        let (m_b4, _) = scan_dir(&root_b, Some(&m_b2)).unwrap();
+        assert!(eng_b.on_local_scan(m_b4.clone(), 4000).is_empty());
+        assert!(eng_a
+            .on_remote_manifest("b", m_b4.values().cloned().collect())
+            .is_empty());
+        assert!(eng_b
+            .on_remote_manifest("a", m_a4.values().cloned().collect())
+            .is_empty());
+        // Both ends hold the winner AND the loser's conflict file.
+        assert_eq!(std::fs::read(root_b.join("notes.txt")).unwrap(), b"B edit");
+        assert_eq!(
+            std::fs::read(root_b.join(&conflict_entry.path)).unwrap(),
+            b"A edit, longer"
+        );
+    }
+
+    #[test]
+    fn one_sided_edit_with_skewed_clock_still_syncs() {
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        // Agreement on v0 via a peer manifest listing the same content.
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        // The peer edits the file, but its clock is 5 minutes behind:
+        // the remote mtime is OLDER than our local mtime. The old
+        // mtime-LWW code would ignore this and the peer's edit would
+        // later be overwritten; agreement-based sync takes it (only
+        // the remote side changed since agreement).
+        let content = b"v1 from peer";
+        let remote = entry_for("f.txt", content, v0.mtime_ms - 300_000);
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![remote.clone()]),
+            vec![RemoteAction::Download("f.txt".to_string())]
+        );
+        assert_eq!(
+            receive(&mut eng, "peer", &remote, content),
+            DoneDecision::Committed
+        );
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), content);
+        assert_eq!(eng.conflicts, 0);
+    }
+
+    #[test]
+    fn stale_ancestor_manifest_and_meta_are_ignored() {
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        // Peer sends a newer version; we take it.
+        let v1_content = b"v1";
+        let v1 = entry_for("f.txt", v1_content, v0.mtime_ms + 1000);
+        assert_eq!(
+            receive(&mut eng, "peer", &v1, v1_content),
+            DoneDecision::Committed
+        );
+        // A delayed manifest listing the old v0 arrives: ignored,
+        // never resurrected over v1. Same for a re-sent FileMeta.
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        assert_eq!(eng.on_remote_meta("peer", &v0), MetaDecision::Ignore);
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), v1_content);
+    }
+
+    #[test]
+    fn meta_starts_diverged_transfer_even_when_remote_mtime_is_older() {
+        // Both sides edited; the peer's clock is behind, so its
+        // mtime is older — the old mtime gate would have ignored it.
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        write_file(&root, "f.txt", "local edit");
+        let mut prev = BTreeMap::new();
+        prev.insert(v0.path.clone(), v0.clone());
+        let (m, _) = scan_dir(&root, Some(&prev)).unwrap();
+        eng.on_local_scan(m, 2000);
+        let remote = entry_for("f.txt", b"peer edit", v0.mtime_ms - 300_000);
+        assert_eq!(eng.on_remote_meta("peer", &remote), MetaDecision::Start);
+    }
+
+    #[test]
+    fn local_edit_during_transfer_is_preserved() {
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        // Peer sends v1; the transfer starts while local is still v0...
+        let v1_content = b"v1 from peer";
+        let v1 = entry_for("f.txt", v1_content, v0.mtime_ms + 1000);
+        assert_eq!(eng.on_remote_meta("peer", &v1), MetaDecision::Start);
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.txt", 0, v1_content),
+            ChunkDecision::Appended
+        );
+        // ...but the user edits the file on disk before FileDone
+        // lands. No rescan runs: the engine's manifest still says
+        // v0, so the commit must notice the disk moved, not the
+        // stale entry.
+        write_file(&root, "f.txt", "local mid-transfer edit");
+        match eng.on_remote_done("peer", &v1) {
+            DoneDecision::CommittedWithConflict { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"local mid-transfer edit"
+                );
+            }
+            other => panic!("expected CommittedWithConflict, got {other:?}"),
+        }
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), v1_content);
+    }
+
+    #[test]
+    fn repeated_conflicts_keep_both_versions() {
+        let root_a = tmp_root();
+        let root_b = tmp_root();
+        let mut eng_a = FileEngine::new(root_a.clone());
+        let mut eng_b = FileEngine::new(root_b.clone());
+        eng_a.set_device_name("MacBook".to_string());
+        eng_b.set_device_name("WinPC".to_string());
+        write_file(&root_a, "f.txt", "v0");
+        write_file(&root_b, "f.txt", "v0");
+        let (m_a, _) = scan_dir(&root_a, None).unwrap();
+        let (m_b, _) = scan_dir(&root_b, None).unwrap();
+        eng_a.on_local_scan(m_a.clone(), 1000);
+        eng_b.on_local_scan(m_b.clone(), 1000);
+        assert!(eng_a
+            .on_remote_manifest("b", m_b.values().cloned().collect())
+            .is_empty());
+        assert!(eng_b
+            .on_remote_manifest("a", m_a.values().cloned().collect())
+            .is_empty());
+
+        let mut conflict_paths = Vec::new();
+        for round in 0..2 {
+            // Both sides edit again (round 2 starts from the round-1
+            // winner on both ends). Contents grow each round so the
+            // scanner's (size, mtime) hash reuse can never mistake
+            // the rewrite for no change.
+            let local_content = format!("A round {}{}", round, "x".repeat(round));
+            let remote_content = format!("B round {}{}", round, "y".repeat(round));
+            write_file(&root_a, "f.txt", &local_content);
+            let vb = write_file(&root_b, "f.txt", &remote_content);
+            let (m_a2, _) = scan_dir(&root_a, None).unwrap();
+            let (m_b2, _) = scan_dir(&root_b, None).unwrap();
+            eng_a.on_local_scan(m_a2.clone(), 2000 + round as u64 * 1000);
+            eng_b.on_local_scan(m_b2.clone(), 2000 + round as u64 * 1000);
+            assert_eq!(
+                eng_a.on_remote_manifest("b", m_b2.values().cloned().collect()),
+                vec![RemoteAction::Download("f.txt".to_string())]
+            );
+            let entry_b = entry_for("f.txt", remote_content.as_bytes(), vb.mtime_ms);
+            match receive(&mut eng_a, "b", &entry_b, remote_content.as_bytes()) {
+                DoneDecision::CommittedWithConflict { conflict_path } => {
+                    assert_eq!(
+                        std::fs::read(root_a.join(&conflict_path)).unwrap(),
+                        local_content.as_bytes()
+                    );
+                    conflict_paths.push(conflict_path);
+                }
+                other => {
+                    panic!("round {round}: expected CommittedWithConflict, got {other:?}")
+                }
+            }
+            // B learns A's new state (main file + the new conflict
+            // file) so the next round starts agreed.
+            let (m_a3, _) = scan_dir(&root_a, None).unwrap();
+            eng_a.on_local_scan(m_a3.clone(), 3000 + round as u64 * 1000);
+            for action in eng_b.on_remote_manifest("a", m_a3.values().cloned().collect()) {
+                let RemoteAction::Download(p) = action else {
+                    panic!("expected Download, got {action:?}")
+                };
+                let entry = m_a3.get(&p).unwrap().clone();
+                let content = std::fs::read(root_a.join(&p)).unwrap();
+                assert_eq!(
+                    receive(&mut eng_b, "a", &entry, &content),
+                    DoneDecision::Committed
+                );
+            }
+        }
+        // Two conflicts, two distinct files, both preserved — the
+        // second never overwrote the first, even if both happened
+        // within the same second (counter suffix).
+        assert_eq!(conflict_paths.len(), 2);
+        assert_ne!(conflict_paths[0], conflict_paths[1]);
+        assert!(root_a.join(&conflict_paths[0]).exists());
+        assert!(root_a.join(&conflict_paths[1]).exists());
+        assert_eq!(
+            std::fs::read(root_a.join(&conflict_paths[0])).unwrap(),
+            b"A round 0"
+        );
+        assert_eq!(
+            std::fs::read(root_a.join(&conflict_paths[1])).unwrap(),
+            b"A round 1x"
+        );
+        assert_eq!(eng_a.conflicts, 2);
+    }
+
+    #[test]
+    fn large_file_conflict_preserves_content() {
+        // 5 MiB each side: the preserve copy must stream, not
+        // buffer the whole file, and the conflict file must hash
+        // exactly like the local original. The local side edits
+        // after agreement, so the peer's version genuinely diverges.
+        let root = tmp_root();
+        let local_big: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let local_entry = write_bytes(&root, "big.bin", &local_big);
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan(
+            [(local_entry.path.clone(), local_entry.clone())].into(),
+            1000,
+        );
+        assert!(eng
+            .on_remote_manifest("peer", vec![local_entry.clone()])
+            .is_empty());
+        // Local edit after agreement (rewriting 5 MiB moves the
+        // mtime, so the rescan re-hashes instead of reusing).
+        let local_edit: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 241 + 7) as u8).collect();
+        let edited_entry = write_bytes(&root, "big.bin", &local_edit);
+        let (m, _) = scan_dir(
+            &root,
+            Some(&[(local_entry.path.clone(), local_entry.clone())].into()),
+        )
+        .unwrap();
+        eng.on_local_scan(m, 2000);
+        assert_eq!(edited_entry.hash, eng.local_entry("big.bin").unwrap().hash);
+        let peer_big: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|i| (255 - i % 251) as u8)
+            .collect();
+        let remote = entry_for("big.bin", &peer_big, local_entry.mtime_ms + 1000);
+        match receive(&mut eng, "peer", &remote, &peer_big) {
+            DoneDecision::CommittedWithConflict { conflict_path } => {
+                assert_eq!(
+                    hash_file(&root.join(&conflict_path)).unwrap(),
+                    edited_entry.hash
+                );
+            }
+            other => panic!("expected CommittedWithConflict, got {other:?}"),
+        }
+        assert_eq!(hash_file(&root.join("big.bin")).unwrap(), remote.hash);
     }
 }
