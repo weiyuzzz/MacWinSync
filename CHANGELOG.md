@@ -1,0 +1,98 @@
+# Changelog
+
+All notable changes to MacWinSync are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+Version numbers are the app version from `apps/desktop/src-tauri/tauri.conf.json`,
+which is the single source of truth (see `.github/workflows/ci.yml`,
+job `version-check`). The workspace `Cargo.toml` version (`0.1.0`) is the
+Rust crates' own version and is intentionally not tied to the app version.
+
+## [Unreleased]
+
+Changes on `main` after v0.4.2, not yet released.
+
+### Fixed
+
+- Sleep/wake and network-change recovery: the tray app now detects a
+  monotonic-clock jump (sleep/wake) and re-picks mDNS advertised addresses
+  when the network changes, instead of waiting on passive timeouts
+  (Issues #1, #2).
+- Heartbeat now expects an ACK (`Pong`): a peer that stops answering is
+  shown offline instead of staying "Online" forever (Issue #6).
+- TCP keepalive is enabled on sync connections, and reconnect uses
+  exponential backoff with jitter instead of a fixed 5 s retry
+  (Issues #7, #8).
+- Simultaneous edits to the same file no longer silently lose data: the
+  losing side is kept as a `*.conflict-*` file and the status window
+  reports it (Issue #4).
+- File transfers on slow links no longer loop forever, and an interrupted
+  transfer resumes across restarts instead of starting over
+  (Issues #9, #10).
+- Simultaneous dials no longer race: dials use a deterministic tie-break,
+  Tailscale addresses are detected, and dial candidates are ranked by
+  interface (Issues #12, #13, #14).
+
+### Security
+
+- The identity private key and clipboard history are restricted to the
+  current user via the Windows ACL, and token/secret-like clipboard
+  content is no longer recorded in history (Issue #5).
+- The sync channel negotiates TLS 1.3 only; TLS 1.2-only peers can no
+  longer connect (Issue #17).
+
+### Changed
+
+- Core locks are poison-tolerant, a panic hook logs crashes instead of
+  silently dying, and startup failures exit with a clear message
+  (Issue #3).
+
+## [0.4.2] - 2026-12-06
+
+### Fixed
+
+- Paired peers' addresses are remembered (`last_addrs`): when mDNS is
+  blocked or the peer is not discoverable, the app dials the
+  last-known address instead of leaving the pairing stranded.
+
+### Changed
+
+- Release workflow: build on `macos-latest`, keep the `.app` so the
+  Info.plist gate can inspect it, and check the real Windows binary
+  name (`macwinsync-desktop.exe`).
+
+## [0.4.1] - 2026-12-06
+
+### Fixed
+
+- macOS declares `_macwinsync._tcp` in `NSBonjourServices`: macOS 14+
+  no longer silently drops mDNS, so the Mac can be discovered and
+  connected to.
+- Default sync folder moved out of TCC-guarded `~/Documents` to
+  `~/MacWinSync` on macOS — a missing or partial privacy grant made
+  scans and renames stall. An existing `~/Documents/MacWinSync` is
+  moved once on startup.
+
+### Changed
+
+- Releases are built from the tag by GitHub Actions and gated on the
+  macOS (NSBonjourServices) and Windows (GUI subsystem) checks.
+  Before v0.4.1 installers were built by hand, so a release could be
+  cut from a working tree that did not contain the connectivity fixes.
+
+## [0.4.0] - 2026-12-06
+
+> No tag or GitHub release was ever cut for v0.4.0 — it was superseded
+> by v0.4.1 the same day. The entries below describe the code state
+> at `96861f3`.
+
+### Added
+
+- Clipboard images sync like text (screenshots, copied pictures —
+  PNG, 2 MiB cap, only to peers that advertise the capability).
+- Auto-start at login (macOS LaunchAgent, Windows Run key, Linux
+  autostart file).
+- Discovery advertises the LAN address and the Tailscale address,
+  dialling LAN first.
+- Local clipboard history (100 entries, click one to copy it back —
+  history never leaves the machine).
