@@ -3355,7 +3355,7 @@ fn spawn_sender_worker(
                     // keeps the worker responsive.
                     let measured_bps = state.peer_send_bps(&peer_id);
                     let (sent, frame_bytes, elapsed) = match conn.try_lock() {
-                        Ok(mut guard) => send_envelope_timed(&mut *guard, &env, measured_bps),
+                        Ok(mut guard) => send_envelope_timed(&mut guard, &env, measured_bps),
                         Err(_) => {
                             conn_busy = true;
                             break;
@@ -3430,7 +3430,7 @@ fn spawn_sender_worker(
                     }
                     let measured_bps = state.peer_send_bps(&peer_id);
                     let (sent, frame_bytes, elapsed) = match conn.try_lock() {
-                        Ok(mut guard) => send_envelope_timed(&mut *guard, &env, measured_bps),
+                        Ok(mut guard) => send_envelope_timed(&mut guard, &env, measured_bps),
                         Err(_) => {
                             // Reader holds the connection; keep the file
                             // chunk queued and come back in `BULK_BUSY_WAIT`.
@@ -3658,7 +3658,7 @@ fn handle_sync_connection(
             // Timed write (Phase 2, #9): a Hello is a tiny frame, so
             // the adaptive timeout is the 1500 ms floor — the same
             // as the socket timeout set at accept.
-            let _ = send_envelope_timed(&mut *guard, &hello, None).0;
+            let _ = send_envelope_timed(&mut guard, &hello, None).0;
         }
     }
     spawn_conn_reader(state.clone(), peer.id, shared);
@@ -4252,7 +4252,7 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                 // timeout is the 1500 ms floor — the
                                 // same as before, with no measurement
                                 // to feed (the reader has no EWMA).
-                                if let Err(e) = send_envelope_timed(&mut *guard, &pong, None).0 {
+                                if let Err(e) = send_envelope_timed(&mut guard, &pong, None).0 {
                                     state.push_log(
                                         "warn",
                                         format!(
