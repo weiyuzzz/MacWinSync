@@ -1541,6 +1541,18 @@ fn request_pairing(
         return Ok(false);
     }
     pin_peer_from_response(&state.store, &resp, &fingerprint, &der).map_err(|e| e.to_string())?;
+    // v0.4.2: the address the user typed is known-good — seed the
+    // address table and persist it. Previously pairing only pinned
+    // the certificate, so the new peer stayed unreachable until mDNS
+    // happened to discover it. That is precisely the case a manual
+    // "Peer IP" field exists for, and it silently did nothing.
+    let sync_addr = SocketAddr::new(ip_addr, SYNC_PORT);
+    state
+        .peers
+        .lock()
+        .unwrap()
+        .insert(resp.device_id.clone(), vec![sync_addr]);
+    remember_peer_addrs(state.inner(), &resp.device_id, &[sync_addr]);
     state.push_log(
         "info",
         format!("paired with {} ({})", resp.name, short_id(&resp.device_id)),
@@ -1601,13 +1613,29 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
     let addrs = match state.peers.lock().unwrap().get(peer_id) {
         Some(a) if !a.is_empty() => a.clone(),
         _ => {
-            // An empty address table means discovery never delivered
-            // this peer — the key diagnostic for a discovery failure.
+            // v0.4.2: discovery is only the primary source. It can be
+            // permanently unavailable — a Windows host with an empty
+            // inbound firewall rule set silently drops every mDNS
+            // reply, so the peer never appears no matter how long we
+            // wait. Fall back to the address it was last reached at.
+            let remembered = state.store.peer_addrs(peer_id);
+            if remembered.is_empty() {
+                state.push_log(
+                    "debug",
+                    format!(
+                        "probe {peer_id}: no addresses known (not discovered, none remembered)"
+                    ),
+                );
+                return false;
+            }
             state.push_log(
                 "debug",
-                format!("probe {peer_id}: no addresses known (not discovered)"),
+                format!(
+                    "probe {peer_id}: discovery empty, trying {} remembered address(es)",
+                    remembered.len()
+                ),
             );
-            return false;
+            remembered
         }
     };
     let pems = state.store.peer_cert_pems().unwrap_or_default();
@@ -1831,6 +1859,35 @@ fn main() {
             sync_folder.display()
         ),
     );
+
+    // v0.4.2: seed the address table with the address each paired peer
+    // was last reached at. Discovery overwrites this when it works, but
+    // mDNS is not always available — a Windows host with an empty
+    // inbound firewall rule set drops every reply, and then this is the
+    // only way the dialer ever learns where the peer is.
+    {
+        let paired = store.load_paired().unwrap_or_default();
+        let mut table = state.peers.lock().unwrap();
+        let mut seeded = 0usize;
+        for peer in &paired {
+            let addrs: Vec<SocketAddr> = peer
+                .last_addrs
+                .iter()
+                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                .collect();
+            if !addrs.is_empty() {
+                table.entry(peer.id.clone()).or_insert(addrs);
+                seeded += 1;
+            }
+        }
+        drop(table);
+        if seeded > 0 {
+            state.push_log(
+                "info",
+                format!("restored address for {seeded} paired peer(s) from the last run"),
+            );
+        }
+    }
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
     spawn_sync_loop(state.clone(), file_rx, sync_listener);
@@ -2339,7 +2396,17 @@ fn spawn_sender_worker(
                 }
                 let addrs = match peers.get(&peer_id) {
                     Some(a) if !a.is_empty() => a.clone(),
-                    _ => continue, // not discovered yet; keep queued
+                    // v0.4.2: discovery may never deliver this peer
+                    // (blocked mDNS). The address it was last reached
+                    // at still works, so keep the queue alive instead
+                    // of dropping it silently.
+                    _ => {
+                        let remembered = state.store.peer_addrs(&peer_id);
+                        if remembered.is_empty() {
+                            continue; // never reached yet; keep queued
+                        }
+                        remembered
+                    }
                 };
                 let conn = match state.get_conn(&peer_id) {
                     Some(c) => c,
@@ -3218,8 +3285,24 @@ fn connect_and_register(
         return None; // another connection won the race; drop ours
     }
     state.sync_connections.fetch_add(1, Ordering::SeqCst);
+    // v0.4.2: this peer just answered here — remember the address so
+    // a future start can dial it without mDNS.
+    remember_peer_addrs(state, peer_id, addrs);
     spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone());
     Some(shared)
+}
+
+/// Persist the addresses a peer was just reached at (v0.4.2).
+///
+/// Best-effort: a write failure only costs the fallback, never the
+/// live connection. `set_peer_addrs` is a no-op when the list is
+/// unchanged, so calling this on every reconnect is cheap.
+fn remember_peer_addrs(state: &Arc<AppState>, peer_id: &str, addrs: &[SocketAddr]) {
+    if addrs.is_empty() {
+        return;
+    }
+    let list: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
+    let _ = state.store.set_peer_addrs(peer_id, &list);
 }
 
 /// Build a TLS server config from the currently paired peers' certs

@@ -20,6 +20,16 @@ pub struct PairedDevice {
     /// SHA-256 fingerprint of the peer's certificate (hex).
     pub fingerprint: String,
     pub last_seen_ms: u64,
+    /// Socket addresses this peer was last reached at (v0.4.2), as
+    /// `"ip:port"` strings. mDNS is the primary way to find a peer,
+    /// but it is not always available: Windows machines with a
+    /// restrictive/absent inbound firewall rule set drop mDNS replies
+    /// entirely, and then a paired device becomes permanently
+    /// unreachable even though it is up and its ports are open.
+    /// Remembering the last known address gives the dialer a fallback
+    /// that does not depend on discovery.
+    #[serde(default)]
+    pub last_addrs: Vec<String>,
 }
 
 /// User settings: sync folder override + auto-start preference.
@@ -213,6 +223,43 @@ impl Store {
         Ok(list)
     }
 
+    /// Remember the addresses a peer was last reached at (v0.4.2).
+    ///
+    /// Called on every successful dial, so it must not write when
+    /// nothing changed — the file is rewritten atomically and a
+    /// write per 200 ms loop iteration would be silly.
+    /// Unknown ids are ignored: an unpaired peer has no record to
+    /// carry addresses, and inventing one would be a phantom device.
+    pub fn set_peer_addrs(&self, id: &str, addrs: &[String]) -> Result<bool> {
+        let mut list = self.load_paired()?;
+        let Some(peer) = list.iter_mut().find(|d| d.id == id) else {
+            return Ok(false);
+        };
+        if peer.last_addrs == addrs {
+            return Ok(false);
+        }
+        peer.last_addrs = addrs.to_vec();
+        self.save_paired(&list)?;
+        Ok(true)
+    }
+
+    /// Addresses remembered for a peer, as socket addresses. Used when
+    /// discovery has nothing (firewall blocking mDNS, peer on another
+    /// subnet, mDNS cache expired).
+    pub fn peer_addrs(&self, id: &str) -> Vec<std::net::SocketAddr> {
+        self.load_paired()
+            .unwrap_or_default()
+            .into_iter()
+            .find(|d| d.id == id)
+            .map(|d| {
+                d.last_addrs
+                    .iter()
+                    .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Load the identity PEMs, or generate + persist a fresh identity.
     /// Both files are written atomically (finding 8); on load the key is
     /// validated against the cert — a corrupt or mismatched pair is
@@ -374,6 +421,7 @@ mod tests {
             name: "Win".into(),
             fingerprint: "aa".into(),
             last_seen_ms: 1,
+            last_addrs: Vec::new(),
         };
         s.upsert_paired(dev.clone()).unwrap();
         let updated = PairedDevice {
@@ -384,6 +432,51 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].fingerprint, "bb");
         assert_eq!(s.remove_paired("peer-1").unwrap().len(), 0);
+    }
+
+    #[test]
+    fn legacy_paired_json_without_addrs_still_loads() {
+        // v0.4.2 added `last_addrs`. A paired.json written by an older
+        // build has no such field; it must load, not fail.
+        let (dir, s) = tmp_store();
+        std::fs::write(
+            dir.path().join("paired.json"),
+            r#"[{"id":"p1","name":"Mac","fingerprint":"aa","last_seen_ms":5}]"#,
+        )
+        .unwrap();
+        let list = s.load_paired().unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].last_addrs.is_empty());
+    }
+
+    #[test]
+    fn peer_addrs_round_trip_and_skip_unknown() {
+        let (_d, s) = tmp_store();
+        s.upsert_paired(PairedDevice {
+            id: "peer-1".into(),
+            name: "Mac".into(),
+            fingerprint: "aa".into(),
+            last_seen_ms: 1,
+            last_addrs: Vec::new(),
+        })
+        .unwrap();
+
+        let addrs = vec![
+            "192.168.31.166:53318".to_string(),
+            "not-an-address".to_string(),
+        ];
+        assert!(s.set_peer_addrs("peer-1", &addrs).unwrap());
+        // Unchanged list: no rewrite, no error.
+        assert!(!s.set_peer_addrs("peer-1", &addrs).unwrap());
+
+        let parsed = s.peer_addrs("peer-1");
+        assert_eq!(parsed.len(), 1, "unparseable entries are dropped");
+        assert_eq!(parsed[0].port(), 53318);
+
+        // Unknown id: no phantom record is invented.
+        assert!(!s.set_peer_addrs("nope", &addrs).unwrap());
+        assert_eq!(s.load_paired().unwrap().len(), 1);
+        assert!(s.peer_addrs("nope").is_empty());
     }
 
     #[test]

@@ -511,6 +511,9 @@ pub fn handle_pair_request(
         name: req.name.clone(),
         fingerprint: peer_fingerprint.to_string(),
         last_seen_ms: crate::now_ms(),
+        // The accepting side learns the peer's address on the next
+        // dial or discovery round; it never typed it in.
+        last_addrs: Vec::new(),
     })?;
     Ok(PairingResponse {
         accepted: true,
@@ -533,11 +536,22 @@ pub fn pin_peer_from_response(
     validate_device_id(&resp.device_id)?;
     let cert_pem = crate::device::der_to_pem(peer_cert_der);
     store.save_peer_cert(&resp.device_id, &cert_pem)?;
+    // Re-pairing must not wipe the address fallback: `upsert_paired`
+    // replaces the record wholesale, and a peer that is already
+    // reachable would then only be findable again via mDNS.
+    let previous_addrs = store
+        .load_paired()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|d| d.id == resp.device_id)
+        .map(|d| d.last_addrs)
+        .unwrap_or_default();
     store.upsert_paired(PairedDevice {
         id: resp.device_id.clone(),
         name: resp.name.clone(),
         fingerprint: peer_fingerprint.to_string(),
         last_seen_ms: crate::now_ms(),
+        last_addrs: previous_addrs,
     })?;
     Ok(())
 }
