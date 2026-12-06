@@ -322,6 +322,36 @@ impl Store {
         self.atomic_write_private("history.json", &bytes)
     }
 
+    /// Load the last clipboard envelope that was queued for sending
+    /// but not yet known delivered (Phase 3, #11). Missing or
+    /// corrupt file means nothing pending — never a startup
+    /// failure. Only ever one envelope: the latest queued copy
+    /// ("latest wins" — the outbox is not an unbounded queue).
+    /// Bounded by the wire caps (text <= 1 MiB, image <= 2 MiB
+    /// PNG); images are kept as-is, one at most, never accumulated.
+    pub fn load_pending_clipboard(&self) -> Option<crate::protocol::Envelope> {
+        match self.read("pending-clipboard.json") {
+            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
+            _ => None,
+        }
+    }
+
+    /// Persist the latest queued clipboard envelope (Phase 3, #11),
+    /// overwriting any earlier one. A private write, like history:
+    /// the envelope can hold a password or token the user copied.
+    pub fn save_pending_clipboard(&self, env: &crate::protocol::Envelope) -> Result<()> {
+        let bytes = serde_json::to_vec(env)?;
+        self.atomic_write_private("pending-clipboard.json", &bytes)
+    }
+
+    /// Forget the persisted pending clipboard item, once no peer
+    /// outbox still holds it (delivered, dropped, or pruned).
+    /// Best-effort: a stale file is re-read and re-queued on the
+    /// next start, which the peer dedups — never an error.
+    pub fn clear_pending_clipboard(&self) {
+        let _ = fs::remove_file(self.dir.join("pending-clipboard.json"));
+    }
+
     /// Load the device record, or create + persist a fresh one.
     /// The name is sanitized like everywhere else (v0.3.2): a future
     /// caller must not be able to store a dotted hostname again, and
@@ -593,6 +623,45 @@ mod tests {
         let rec = s.device_or_create("TestMac").unwrap();
         let again = s.device_or_create("TestMac").unwrap();
         assert_eq!(rec, again);
+    }
+
+    #[test]
+    fn pending_clipboard_round_trip_and_clear() {
+        // Phase 3, #11: the latest queued clipboard envelope
+        // survives a restart and is forgotten once delivered.
+        let (_d, s) = tmp_store();
+        assert!(s.load_pending_clipboard().is_none());
+        let env = crate::protocol::Envelope::clipboard_text("device-a", 1, 1000, "unsent copy");
+        s.save_pending_clipboard(&env).unwrap();
+        assert_eq!(s.load_pending_clipboard().as_ref(), Some(&env));
+        // A newer copy overwrites the older one (latest wins).
+        let newer = crate::protocol::Envelope::clipboard_text("device-a", 2, 2000, "newer copy");
+        s.save_pending_clipboard(&newer).unwrap();
+        assert_eq!(s.load_pending_clipboard().as_ref(), Some(&newer));
+        s.clear_pending_clipboard();
+        assert!(s.load_pending_clipboard().is_none());
+        // Clearing twice is fine.
+        s.clear_pending_clipboard();
+    }
+
+    #[test]
+    fn pending_clipboard_image_round_trip() {
+        // Images persist too, but only the one latest envelope —
+        // never an unbounded pile of payloads.
+        let (_d, s) = tmp_store();
+        let png = vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'];
+        let env = crate::protocol::Envelope::clipboard_image("device-a", 1, 1000, &png);
+        s.save_pending_clipboard(&env).unwrap();
+        assert_eq!(s.load_pending_clipboard().as_ref(), Some(&env));
+    }
+
+    #[test]
+    fn pending_clipboard_corrupt_file_loads_as_none() {
+        // A corrupt pending file must not fail startup: it loads
+        // as "nothing pending", like a corrupt history file.
+        let (_d, s) = tmp_store();
+        std::fs::write(s.dir.join("pending-clipboard.json"), b"{not json").unwrap();
+        assert!(s.load_pending_clipboard().is_none());
     }
 
     #[test]

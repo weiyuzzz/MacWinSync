@@ -15,7 +15,9 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 use macwinsync_core::backoff::ReconnectBackoff;
-use macwinsync_core::clipboard::{decode_png, encode_png, Clipboard, SystemClipboard};
+use macwinsync_core::clipboard::{
+    decode_png, encode_png, missed_clipboard_changes, Clipboard, SystemClipboard,
+};
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::{default_device_name, DeviceIdentity};
 use macwinsync_core::discovery::{
@@ -309,6 +311,11 @@ struct Status {
     last_sync_kind: String,
     /// Envelopes waiting in the sender worker's outbox (all peers).
     queued: usize,
+    /// Clipboard copies dropped from a full outbox since start
+    /// (Phase 3, #11): the status window shows the count, so an
+    /// offline copy lost to a full queue is visible without
+    /// reading the log.
+    clipboard_dropped: u64,
     /// Files fully synced (either direction) since start (v0.2).
     files_synced: u64,
     /// File conflicts recorded since start (Phase 2, #4): the local
@@ -585,6 +592,11 @@ struct AppState {
     peer_last_sync: Mutex<HashMap<String, (u64, String)>>,
     /// Envelopes waiting in the sender worker's outbox (all peers).
     outbox_depth: AtomicUsize,
+    /// Clipboard envelopes dropped from a full per-peer outbox
+    /// since start (Phase 3, #11): each one is a user copy lost
+    /// while its peer was offline. Shown in the status window and
+    /// the log, so a lost copy is never silent.
+    clipboard_dropped_total: AtomicU64,
     /// File sync engine (v0.2): manifests, tombstones, transfers.
     file_engine: Mutex<FileEngine>,
     /// Sequence numbers for file envelopes (clipboard has its own).
@@ -1407,6 +1419,7 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         last_sync_ms,
         last_sync_kind,
         queued: state.outbox_depth.load(Ordering::Relaxed),
+        clipboard_dropped: state.clipboard_dropped_total.load(Ordering::Relaxed),
         files_synced,
         conflict_count,
         latest_conflict,
@@ -1608,11 +1621,14 @@ fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), Stri
         .ok_or_else(|| "history entry not found".to_string())?;
     let mut clipboard = SystemClipboard::new().map_err(|e| e.to_string())?;
     let now = macwinsync_core::now_ms();
-    match entry.kind {
+    // Phase 3, #15: a replay can flush a still-pending user copy
+    // out of the engine — send it now, or it is lost. The replay
+    // itself goes out through the watcher's poll, as before.
+    let flushed = match entry.kind {
         HistoryKind::Text => {
             let text = entry.text.clone().unwrap_or_default();
             clipboard.set_text(&text).map_err(|e| e.to_string())?;
-            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_text(&text, now);
+            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_text(&text, now)
         }
         HistoryKind::Image => {
             use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -1620,7 +1636,17 @@ fn apply_history(state: State<'_, Arc<AppState>>, id: String) -> Result<(), Stri
             let png = B64.decode(&b64).map_err(|e| e.to_string())?;
             let img = decode_png(&png).map_err(|e| e.to_string())?;
             clipboard.set_image(img).map_err(|e| e.to_string())?;
-            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_image(&png, now);
+            lock_or_recover(&state.engine, "engine", &state.file_logger).replay_image(&png, now)
+        }
+    };
+    if let Some(env) = flushed {
+        if let Some(tx) = lock_or_recover(&state.send_tx, "send_tx", &state.file_logger).as_ref() {
+            if tx.send(env).is_err() {
+                state.push_log(
+                    "warn",
+                    "sender worker is gone; clipboard sync stopped".to_string(),
+                );
+            }
         }
     }
     Ok(())
@@ -2385,13 +2411,14 @@ fn bind_with_retry(port: u16, logger: &FileLogger) -> TcpListener {
 
 /// App Nap exemption (macOS only).
 ///
-/// The clipboard watcher polls the pasteboard every 300 ms. When the
-/// window is not focused, App Nap coalesces that timer: measured on
-/// macOS 27 with the app in the background, `sample` showed the watcher
-/// completing **4 polls in 30 s** (~7.5 s per pass) while 99.9 % of its
-/// samples sat in `nanosleep`. The result was clipboard sync that
-/// arrived "whenever it felt like it" (2 s to 26 s) and silently
-/// dropped every copy made between two polls.
+/// The clipboard watcher checks the pasteboard every 100 ms (150 ms
+/// without a generation counter). When the window is not focused,
+/// App Nap coalesces that timer: measured on macOS 27 with the app
+/// in the background, `sample` showed the watcher completing **4
+/// polls in 30 s** (~7.5 s per pass) while 99.9 % of its samples sat
+/// in `nanosleep`. The result was clipboard sync that arrived
+/// "whenever it felt like it" (2 s to 26 s) and silently dropped
+/// every copy made between two polls.
 ///
 /// Holding a user-initiated activity assertion for the lifetime of the
 /// process opts out of App Nap. Use the typed constant
@@ -2501,6 +2528,7 @@ fn main() {
         last_sync: Mutex::new((0, String::new())),
         peer_last_sync: Mutex::new(HashMap::new()),
         outbox_depth: AtomicUsize::new(0),
+        clipboard_dropped_total: AtomicU64::new(0),
         file_engine: Mutex::new(file_engine),
         file_seq: AtomicU64::new(0),
         file_tx,
@@ -2809,9 +2837,20 @@ fn main() {
     }
 }
 
-/// Clipboard watcher: polls the OS clipboard and feeds the engine; emitted
+/// Clipboard watcher: watches the OS clipboard and feeds the engine; emitted
 /// envelopes go to the sender worker thread (finding 3 — the watcher
 /// never blocks on a network connect).
+///
+/// Phase 3, #15: on macOS/Windows the watcher reads a cheap
+/// generation counter (`NSPasteboard.changeCount` /
+/// `GetClipboardSequenceNumber`) every 100 ms and only opens the
+/// clipboard when the counter moved — no double open, no image
+/// memcmp per tick. Linux has no such counter and reads the
+/// clipboard every 150 ms instead. A counter jump of more than one
+/// means copies happened between ticks that are gone for good
+/// (the clipboard holds only the latest); the watcher logs how
+/// many. A superseded-but-observed copy is flushed by the engine
+/// instead of dropped, so rapid successive copies both get sent.
 fn spawn_sync_loop(
     state: Arc<AppState>,
     file_rx: std::sync::mpsc::Receiver<(String, Envelope)>,
@@ -2820,6 +2859,24 @@ fn spawn_sync_loop(
     let (tx, rx) = std::sync::mpsc::channel::<Envelope>();
     *lock_or_recover(&state.send_tx, "send_tx", &state.file_logger) = Some(tx.clone());
     spawn_sender_worker(state.clone(), rx, file_rx);
+    // Phase 3, #11: resend the last clipboard item that was queued
+    // when a previous run ended (an offline queue used to vanish on
+    // restart). Queued before the watcher starts, so it goes out
+    // ahead of any fresh copy. The peer dedups it by hash /
+    // last-write-wins if it already received it, and the worker
+    // clears the file once no outbox still holds it.
+    if let Some(env) = state.store.load_pending_clipboard() {
+        if matches!(
+            env.msg_type,
+            MessageType::ClipboardText | MessageType::ClipboardImage
+        ) {
+            state.push_log(
+                "info",
+                "resending last undelivered clipboard item from previous run".to_string(),
+            );
+            let _ = tx.send(env);
+        }
+    }
     // The watcher thread gets its own Arc clone: the closure moves
     // what it captures, and `state` is still needed below for the
     // TLS server (clippy E0382 in CI #39 otherwise).
@@ -2835,26 +2892,98 @@ fn spawn_sync_loop(
         let mut last_text: Option<String> = None;
         // Last image seen, raw RGBA (v0.4). Change detection compares
         // the raw pixels (a memcmp, ~1 ms for a 1080p image) — PNG
-        // encoding every 300 ms just to detect "no change" would burn
+        // encoding every tick just to detect "no change" would burn
         // a CPU core. Only a changed image is PNG-encoded, and only
         // once per copy.
         let mut last_image: Option<arboard::ImageData<'static>> = None;
-        // Wake detector (Phase 1, #1): this loop sleeps 300 ms per
+        // Wake detector (Phase 1, #1): this loop sleeps ~100 ms per
         // pass, so a gap far past that means the machine slept —
         // the wake recovery runs on the spot. See `wake.rs` for why
         // this is a clock jump and not a `RunEvent`.
         let mut wake_detector = WakeDetector::new(WAKE_JUMP_THRESHOLD);
+        // Phase 3, #15: probe once for a cheap generation counter.
+        // With one (macOS/Windows) the tick is 100 ms and the
+        // clipboard is only opened when the counter moved; without
+        // one (Linux) the tick is 150 ms and the clipboard is read
+        // every tick, as before.
+        let mut last_count = clipboard.change_count().ok().flatten();
+        let tick_ms = if last_count.is_some() { 100 } else { 150 };
+        // The first tick always reads the clipboard, like the old
+        // 300 ms poll did: the baseline starts empty, so content
+        // already on the clipboard at startup is sent as a fresh
+        // copy. Without this the counter skip would silently drop
+        // the startup sync (a copy made while the app was down).
+        let mut first_tick = true;
+        // Send one envelope to the sender worker. False when the
+        // worker is gone — the caller then stops the watcher.
+        let send_envelope = |env: Envelope| -> bool {
+            if tx.send(env).is_err() {
+                watcher_state.push_log(
+                    "warn",
+                    "sender worker is gone; clipboard sync stopped".to_string(),
+                );
+                return false;
+            }
+            true
+        };
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            std::thread::sleep(std::time::Duration::from_millis(tick_ms));
             if let Some(slept) = wake_detector.tick() {
                 handle_wake(&watcher_state, slept);
             }
+            // Consume the wake re-baseline flag and the pause state
+            // up front: both need a clipboard read when set, even
+            // on a tick where the counter did not move.
+            let rebaseline = watcher_state
+                .rebaseline_clipboard
+                .swap(false, Ordering::SeqCst);
+            let paused = watcher_state.is_paused();
+            // Counter check (Phase 3, #15): when the platform
+            // counter has not moved, nothing on the clipboard
+            // changed — skip both reads entirely. When it moved by
+            // more than one, the copies in between are gone (the
+            // clipboard holds only the latest); count them so the
+            // loss is visible in the log below. The check runs on
+            // the first tick too, so a copy made between the probe
+            // above and the first read is still counted — only the
+            // skip is disabled there (see `first_tick`).
+            let mut missed: u64 = 0;
+            let mut counter_changed = true;
+            if let Some(prev) = last_count {
+                match clipboard.change_count() {
+                    Ok(Some(cur)) if cur == prev && !first_tick => counter_changed = false,
+                    Ok(Some(cur)) => {
+                        missed = missed_clipboard_changes(prev, cur);
+                        last_count = Some(cur);
+                    }
+                    Ok(None) => {
+                        // Counter unsupported after all: read every tick.
+                        last_count = None;
+                    }
+                    Err(_) => {
+                        // Transient failure: read the clipboard this tick.
+                    }
+                }
+            }
+            first_tick = false;
+            if !counter_changed && !rebaseline && !paused {
+                // No change — but a pending envelope's debounce may
+                // have expired, so still poll the engine.
+                let env = {
+                    let now = macwinsync_core::now_ms();
+                    lock_or_recover(&watcher_state.engine, "engine", &watcher_state.file_logger)
+                        .poll(now)
+                };
+                if let Some(env) = env {
+                    if !send_envelope(env) {
+                        return;
+                    }
+                }
+                continue;
+            }
             let current_text = clipboard.get_text().ok().flatten();
             let current_image = clipboard.get_image().ok().flatten();
-            if watcher_state
-                .rebaseline_clipboard
-                .swap(false, Ordering::SeqCst)
-            {
+            if rebaseline {
                 // Phase 1, #1: just woke — take the post-wake
                 // clipboard as the baseline without sending it, so
                 // pre-sleep content is not re-sent as a fresh copy.
@@ -2862,7 +2991,7 @@ fn spawn_sync_loop(
                 last_image = current_image;
                 continue;
             }
-            if watcher_state.is_paused() {
+            if paused {
                 // While paused, track the clipboard so a copy made during
                 // the pause is not retroactively sent on resume.
                 last_text = current_text;
@@ -2888,6 +3017,12 @@ fn spawn_sync_loop(
             let text_changed = current_text != last_text;
             let image_arrived = image_changed && current_image.is_some();
             let now = macwinsync_core::now_ms();
+            // True when a genuine new local copy was fed to the
+            // engine this tick (Phase 3, #15): gates the
+            // missed-copies warning below, so a counter jump caused
+            // by our own remote apply (an echo) is not reported as
+            // a lost copy.
+            let mut fed_new = false;
             // True once the image copy is actually queued for sync
             // (or is an echo the peer already has). Only then is the
             // text that came with the copy baselined — when the image
@@ -2903,7 +3038,7 @@ fn spawn_sync_loop(
                         if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
                             // Log once per oversized copy (the hash only
                             // changes on a new copy, so this does not
-                            // spam every 300 ms while it sits there).
+                            // spam every tick while it sits there).
                             watcher_state.push_log(
                                 "warn",
                                 format!(
@@ -2921,11 +3056,21 @@ fn spawn_sync_loop(
                             )
                             .is_known(&hash, now)
                             {
-                                watcher_state
+                                // Phase 3, #15: a superseded pending
+                                // copy comes back here — send it now,
+                                // before the newer copy's envelope
+                                // below, so both reach the peer.
+                                let flushed = watcher_state
                                     .engine
                                     .lock()
                                     .unwrap()
                                     .on_local_image(&png, now);
+                                if let Some(env) = flushed {
+                                    if !send_envelope(env) {
+                                        return;
+                                    }
+                                }
+                                fed_new = true;
                                 watcher_state.record_history(HistoryEntry::image(
                                     &png,
                                     width,
@@ -2953,11 +3098,19 @@ fn spawn_sync_loop(
                     if !lock_or_recover(&watcher_state.engine, "engine", &watcher_state.file_logger)
                         .is_known(&hash, now)
                     {
-                        watcher_state
+                        // Phase 3, #15: send a superseded pending
+                        // copy now (see the image branch above).
+                        let flushed = watcher_state
                             .engine
                             .lock()
                             .unwrap()
                             .on_local_clipboard(text, now);
+                        if let Some(env) = flushed {
+                            if !send_envelope(env) {
+                                return;
+                            }
+                        }
+                        fed_new = true;
                         watcher_state.record_history(HistoryEntry::text(
                             text,
                             HistorySource::Local,
@@ -2970,17 +3123,29 @@ fn spawn_sync_loop(
             if image_changed {
                 last_image = current_image;
             }
+            // Phase 3, #15: the counter moved more than once between
+            // ticks, and the latest change was a genuine new local
+            // copy — so intermediate copies were never seen. The
+            // clipboard holds only the latest; the loss is logged,
+            // not silent.
+            if fed_new && missed > 0 {
+                watcher_state.push_log(
+                    "warn",
+                    format!(
+                        "clipboard changed {} times since last check; only the latest could be synced ({} intermediate {} missed)",
+                        missed + 1,
+                        missed,
+                        if missed == 1 { "copy was" } else { "copies were" }
+                    ),
+                );
+            }
             let env = {
                 let now = macwinsync_core::now_ms();
                 lock_or_recover(&watcher_state.engine, "engine", &watcher_state.file_logger)
                     .poll(now)
             };
             if let Some(env) = env {
-                if tx.send(env).is_err() {
-                    watcher_state.push_log(
-                        "warn",
-                        "sender worker is gone; clipboard sync stopped".to_string(),
-                    );
+                if !send_envelope(env) {
                     return;
                 }
             }
@@ -3059,6 +3224,12 @@ fn spawn_sender_worker(
         // Per-peer dial results (Issue #12): dialer threads report
         // back here; the worker never blocks on a dial.
         let (dial_tx, dial_rx) = std::sync::mpsc::channel::<(String, DialOutcome)>();
+        // Hash of the clipboard envelope persisted as the pending
+        // item (Phase 3, #11), if any. Cleared once no peer outbox
+        // still holds it — delivered, dropped, or pruned with an
+        // unpaired peer — so a later restart does not re-send a
+        // copy every peer already has.
+        let mut persisted_clipboard: Option<String> = None;
         // Peers with a dial in flight — the worker skips them until
         // the dialer thread reports back. Worker-local: only this
         // thread touches it, so no lock is involved.
@@ -3089,15 +3260,69 @@ fn spawn_sender_worker(
                     // Queue the envelope for every paired peer, even one
                     // not discovered yet — it gets it when it appears.
                     let paired = state.store.load_paired().unwrap_or_default();
+                    let is_clipboard = matches!(
+                        env.msg_type,
+                        MessageType::ClipboardText | MessageType::ClipboardImage
+                    );
                     for peer in &paired {
                         let q = prio.entry(peer.id.clone()).or_default();
                         if q.len() >= OUTBOX_CAP {
                             // Drop the oldest; net outbox depth unchanged.
-                            q.pop_front();
+                            // Phase 3, #11: a dropped clipboard envelope
+                            // is a lost user copy — count it and say so
+                            // in the log + status window instead of
+                            // dropping it silently. Pings share this
+                            // queue, so only clipboard envelopes count.
+                            if let Some(old) = q.pop_front() {
+                                if matches!(
+                                    old.msg_type,
+                                    MessageType::ClipboardText | MessageType::ClipboardImage
+                                ) {
+                                    let total = state
+                                        .clipboard_dropped_total
+                                        .fetch_add(1, Ordering::SeqCst)
+                                        + 1;
+                                    state.push_log(
+                                        "warn",
+                                        format!(
+                                            "clipboard outbox full for peer {}: dropped oldest queued clipboard item (outbox holds {} per peer, {} dropped since start)",
+                                            short_id(&peer.id),
+                                            OUTBOX_CAP,
+                                            total
+                                        ),
+                                    );
+                                }
+                            }
                         } else {
                             state.outbox_depth.fetch_add(1, Ordering::SeqCst);
                         }
                         q.push_back(env.clone());
+                    }
+                    // Phase 3, #11: persist the latest queued
+                    // clipboard envelope (one item, "latest wins")
+                    // so a restart re-sends it instead of losing
+                    // the whole offline queue. Only when at least
+                    // one peer was queued for, and only when the
+                    // envelope carries its hash (clipboard
+                    // envelopes always do — the hash is how the
+                    // worker recognises it again below). With no
+                    // paired peers there is nobody to send to: drop
+                    // the persisted copy too, so a restart does not
+                    // keep re-queueing an undeliverable item.
+                    if is_clipboard && paired.is_empty() {
+                        state.store.clear_pending_clipboard();
+                        persisted_clipboard = None;
+                    } else if is_clipboard {
+                        if let Some(hash) = env.hash.clone() {
+                            if let Err(e) = state.store.save_pending_clipboard(&env) {
+                                state.push_log(
+                                    "warn",
+                                    format!("failed to persist pending clipboard: {e}"),
+                                );
+                            } else {
+                                persisted_clipboard = Some(hash);
+                            }
+                        }
                     }
                     prune_now = true;
                 }
@@ -3527,6 +3752,23 @@ fn spawn_sender_worker(
                             break;
                         }
                     }
+                }
+            }
+            // Phase 3, #11: the persisted pending clipboard item is
+            // done once no peer outbox still holds it — delivered,
+            // dropped as undeliverable (e.g. an image for a peer
+            // without image support), or pruned with an unpaired
+            // peer. Clear the file so a later restart does not
+            // re-send a copy every peer already has. Runs every
+            // loop pass (at least every IDLE_WAIT), so the file
+            // never lingers long after delivery.
+            if let Some(hash) = &persisted_clipboard {
+                let still_queued = prio
+                    .values()
+                    .any(|q| q.iter().any(|e| e.hash.as_deref() == Some(hash.as_str())));
+                if !still_queued {
+                    state.store.clear_pending_clipboard();
+                    persisted_clipboard = None;
                 }
             }
         }
@@ -4759,7 +5001,7 @@ fn handle_network_change(state: &Arc<AppState>) {
 /// loop doubles as a wake detector: a sleep freezes this thread,
 /// so a gap far past the 5 s interval is a wake, and the wake
 /// recovery runs (the clipboard watcher is the primary detector
-/// at 300 ms; this one covers it when the clipboard is
+/// at ~100 ms; this one covers it when the clipboard is
 /// unavailable).
 ///
 /// Throttled: a failed re-register is retried at most every 30 s,

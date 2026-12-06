@@ -111,80 +111,109 @@ impl SyncEngine {
     }
 
     /// Called when the OS clipboard changes locally (text). Returns
-    /// nothing immediately (debounce); call `poll` after the debounce
-    /// window to get the envelope to send, if any.
-    pub fn on_local_clipboard(&mut self, text: &str, now_ms: u64) {
+    /// the previously pending envelope, if a newer change superseded
+    /// it before its debounce window expired (Phase 3, #15): the
+    /// caller must send it now, or the earlier copy is lost. A
+    /// superseded pending entry is never silently dropped — the
+    /// clipboard still ends with the latest copy (last-write-wins),
+    /// but every copy the watcher actually observed gets sent.
+    /// Returns nothing immediately otherwise (debounce); call `poll`
+    /// after the debounce window to get the envelope to send, if any.
+    pub fn on_local_clipboard(&mut self, text: &str, now_ms: u64) -> Option<Envelope> {
         if self.paused {
-            return;
+            return None;
         }
         if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return; // too large to sync; stays local, documented
+            return None; // too large to sync; stays local, documented
         }
         let hash = hash_text(text);
         // Echo of a payload we just applied from the peer: ignore.
         if self.seen_contains(&hash, now_ms) {
-            return;
+            return None;
         }
         if self.last_sent_hash.as_deref() == Some(hash.as_str()) {
-            return;
+            return None;
         }
-        self.pending = Pending::Waiting {
-            payload: ClipboardPayload::Text(text.to_string()),
-            ready_at_ms: now_ms + DEBOUNCE_MS,
-            force: false,
-        };
+        self.set_pending(ClipboardPayload::Text(text.to_string()), now_ms, false)
     }
 
     /// Called when the OS clipboard changes locally (image, raw PNG
     /// bytes). Same debounce/echo rules as text. Oversize images are
     /// dropped silently here — the watcher already logged them.
-    pub fn on_local_image(&mut self, png: &[u8], now_ms: u64) {
+    /// Like `on_local_clipboard`, returns a superseded pending
+    /// envelope the caller must send (Phase 3, #15).
+    pub fn on_local_image(&mut self, png: &[u8], now_ms: u64) -> Option<Envelope> {
         if self.paused {
-            return;
+            return None;
         }
         if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return; // too large to sync; stays local, documented
+            return None; // too large to sync; stays local, documented
         }
         let hash = hash_bytes(png);
         if self.seen_contains(&hash, now_ms) {
-            return;
+            return None;
         }
         if self.last_sent_hash.as_deref() == Some(hash.as_str()) {
-            return;
+            return None;
         }
+        self.set_pending(ClipboardPayload::Image(png.to_vec()), now_ms, false)
+    }
+
+    /// Install a new pending entry, flushing (emitting) any entry
+    /// still waiting first. The flushed envelope is the copy the
+    /// user made before this one — it is final now that a newer
+    /// copy exists, so it goes out immediately instead of waiting
+    /// for a debounce window that a newer change already ended.
+    /// The flush goes through the same seen-set re-check as `poll`,
+    /// so a pending entry that turned out to be an echo while
+    /// waiting is dropped, not sent.
+    fn set_pending(
+        &mut self,
+        payload: ClipboardPayload,
+        now_ms: u64,
+        force: bool,
+    ) -> Option<Envelope> {
+        let flushed = self.emit_pending(now_ms);
         self.pending = Pending::Waiting {
-            payload: ClipboardPayload::Image(png.to_vec()),
+            payload,
             ready_at_ms: now_ms + DEBOUNCE_MS,
-            force: false,
+            force,
         };
+        flushed
     }
 
     /// Re-send a history entry the user explicitly re-copied. Bypasses
     /// the seen-set and last-sent checks — the hash is in the seen-set
     /// exactly because this content was copied or applied before —
     /// but still respects pause and the size cap. No debounce delay:
-    /// the user asked for it now.
-    pub fn replay_text(&mut self, text: &str, now_ms: u64) {
+    /// the user asked for it now. Like the `on_local_*` calls,
+    /// returns a superseded pending envelope the caller must send
+    /// (Phase 3, #15).
+    pub fn replay_text(&mut self, text: &str, now_ms: u64) -> Option<Envelope> {
         if self.paused || text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-            return;
+            return None;
         }
+        let flushed = self.emit_pending(now_ms);
         self.pending = Pending::Waiting {
             payload: ClipboardPayload::Text(text.to_string()),
             ready_at_ms: now_ms,
             force: true,
         };
+        flushed
     }
 
     /// Like `replay_text`, for a history image entry (raw PNG bytes).
-    pub fn replay_image(&mut self, png: &[u8], now_ms: u64) {
+    pub fn replay_image(&mut self, png: &[u8], now_ms: u64) -> Option<Envelope> {
         if self.paused || png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
-            return;
+            return None;
         }
+        let flushed = self.emit_pending(now_ms);
         self.pending = Pending::Waiting {
             payload: ClipboardPayload::Image(png.to_vec()),
             ready_at_ms: now_ms,
             force: true,
         };
+        flushed
     }
 
     /// Emit the pending local change once the debounce window has passed.
@@ -193,17 +222,25 @@ impl SyncEngine {
         if self.paused {
             return None;
         }
-        let (payload, ready_at, force) = match &self.pending {
-            Pending::Waiting {
-                payload,
-                ready_at_ms,
-                force,
-            } => (payload.clone(), *ready_at_ms, *force),
+        let ready_at = match &self.pending {
+            Pending::Waiting { ready_at_ms, .. } => *ready_at_ms,
             Pending::None => return None,
         };
         if now_ms < ready_at {
             return None;
         }
+        self.emit_pending(now_ms)
+    }
+
+    /// Take the pending entry and turn it into an envelope, applying
+    /// the same seen-set re-check `poll` always did. Used by `poll`
+    /// (after the debounce check) and by `set_pending` / `replay_*`
+    /// to flush a superseded entry early (Phase 3, #15).
+    fn emit_pending(&mut self, now_ms: u64) -> Option<Envelope> {
+        let (payload, force) = match &self.pending {
+            Pending::Waiting { payload, force, .. } => (payload.clone(), *force),
+            Pending::None => return None,
+        };
         self.pending = Pending::None;
         let hash = match &payload {
             ClipboardPayload::Text(t) => hash_text(t),
@@ -445,12 +482,65 @@ mod tests {
     }
 
     #[test]
-    fn rapid_retype_is_coalesced_to_latest() {
+    fn rapid_retype_sends_both_copies_in_order() {
+        // Phase 3, #15: a second copy no longer silently drops the
+        // first. The first copy is flushed the moment the second
+        // arrives, so both reach the peer in order — the clipboard
+        // still ends with the latest (last-write-wins), but the
+        // intermediate copy is delivered too.
         let mut e = engine();
-        e.on_local_clipboard("first", 1000);
-        e.on_local_clipboard("second", 1100);
+        let flushed = e.on_local_clipboard("first", 1000);
+        assert!(flushed.is_none());
+        let flushed = e.on_local_clipboard("second", 1100);
+        let first = flushed.expect("first copy must be flushed, not dropped");
+        assert_eq!(first.text.as_deref(), Some("first"));
         let env = e.poll(1100 + DEBOUNCE_MS).expect("envelope");
         assert_eq!(env.text.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn flush_skips_pending_that_became_an_echo() {
+        // The flush goes through the same seen-set re-check as poll:
+        // a pending copy the peer has since applied is an echo and
+        // must not be re-sent just because a newer copy arrived.
+        let mut e = engine();
+        e.on_local_clipboard("x", 1000);
+        let env = Envelope::clipboard_text("device-b", 1, 1100, "x");
+        assert!(e.on_remote(&env, 1100).is_some());
+        let flushed = e.on_local_clipboard("y", 1200);
+        assert!(flushed.is_none(), "echo must not be flushed");
+        let out = e.poll(1200 + DEBOUNCE_MS).expect("envelope");
+        assert_eq!(out.text.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn replay_flushes_pending_copy() {
+        // A history re-copy must not drop an unsent user copy that
+        // was still waiting out its debounce window either.
+        let mut e = engine();
+        e.on_local_clipboard("fresh", 1000);
+        let flushed = e.replay_text("old", 1100);
+        let first = flushed.expect("pending copy must be flushed");
+        assert_eq!(first.text.as_deref(), Some("fresh"));
+        let out = e.poll(1100).expect("replay emits immediately");
+        assert_eq!(out.text.as_deref(), Some("old"));
+    }
+
+    #[test]
+    fn rapid_image_retype_sends_both() {
+        // Same flush rule for images: the first image is flushed
+        // when the second copy arrives.
+        let mut e = engine();
+        let png1 = png_bytes();
+        let mut png2 = png_bytes();
+        png2.push(0);
+        e.on_local_image(&png1, 1000);
+        let flushed = e.on_local_image(&png2, 1100);
+        let first = flushed.expect("first image must be flushed");
+        assert_eq!(first.msg_type, MessageType::ClipboardImage);
+        let out = e.poll(1100 + DEBOUNCE_MS).expect("envelope");
+        assert_eq!(out.msg_type, MessageType::ClipboardImage);
+        assert_ne!(out.hash, first.hash);
     }
 
     #[test]

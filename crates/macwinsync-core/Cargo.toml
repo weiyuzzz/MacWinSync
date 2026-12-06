@@ -42,6 +42,9 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # current user via the platform ACL API (Phase 2, Issue #5).
 # windows-sys 0.61.2 is already in Cargo.lock (arboard/tauri dep),
 # so this adds no new crate versions — only the feature flags.
+# Win32_System_DataExchange (Phase 3, Issue #15) is
+# GetClipboardSequenceNumber, the cheap clipboard generation
+# counter the watcher polls instead of opening the clipboard.
 [target.'cfg(windows)'.dependencies]
 windows-sys = {
   version = "0.61",
@@ -49,9 +52,18 @@ windows-sys = {
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_System_DataExchange",
     "Win32_System_Threading",
   ],
 }
+
+# macOS only: NSPasteboard.changeCount, the cheap clipboard
+# generation counter (Phase 3, Issue #15). objc2-app-kit 0.3.2 is
+# already in Cargo.lock (arboard dep), and the feature set mirrors
+# arboard's exactly (default-features off + NSPasteboard), so this
+# adds no new crate versions.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard"] }
 
 [dev-dependencies]
 tempfile = "3"
