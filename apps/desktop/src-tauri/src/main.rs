@@ -22,8 +22,8 @@ use macwinsync_core::discovery::{
     addresses_changed, advertise_addresses, Discovery, DiscoveryEvent,
 };
 use macwinsync_core::filesync::{
-    cleanup_stale_parts, scan_dir, ChunkDecision, DeleteOutcome, DoneDecision, FileEngine,
-    LocalChange, MetaDecision, RemoteAction,
+    cleanup_stale_parts, scan_dir, ChunkDecision, ConflictRecord, DeleteOutcome, DoneDecision,
+    FileEngine, LocalChange, MetaDecision, RemoteAction,
 };
 use macwinsync_core::history::{
     record as record_history_entry, HistoryEntry, HistoryKind, HistorySource,
@@ -303,6 +303,12 @@ struct Status {
     queued: usize,
     /// Files fully synced (either direction) since start (v0.2).
     files_synced: u64,
+    /// File conflicts recorded since start (Phase 2, #4): the local
+    /// version was preserved as a conflict file instead of being
+    /// silently overwritten or deleted.
+    conflict_count: u64,
+    /// The most recent conflict, if any (Phase 2, #4).
+    latest_conflict: Option<ConflictRecord>,
     /// Files currently in the local sync folder (v0.2).
     file_count: usize,
     /// Live sync connections right now, inbound + outbound (v0.2.1).
@@ -1186,6 +1192,12 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
     // struct below only holds owned values.
     let files_synced =
         lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).files_synced;
+    // File conflicts (Phase 2, #4): hoisted like files_synced so
+    // the guard drops before the return expression (CI #63).
+    let (conflict_count, latest_conflict) = {
+        let engine = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger);
+        (engine.conflicts, engine.latest_conflict.clone())
+    };
     let file_count = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
         .local_manifest()
         .len();
@@ -1266,6 +1278,8 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         last_sync_kind,
         queued: state.outbox_depth.load(Ordering::Relaxed),
         files_synced,
+        conflict_count,
+        latest_conflict,
         file_count,
         connections: state.sync_connections.load(Ordering::SeqCst),
         sync_folder,
@@ -2246,6 +2260,10 @@ fn main() {
     // Keep a logger handle for the run-error path below: the
     // state's copy moves into the Tauri builder.
     let startup_logger = file_logger.clone();
+    // Conflict file names carry the local device name (Phase 2,
+    // #4): `name (conflict, <device>, <time>).ext`.
+    let mut file_engine = FileEngine::new(sync_folder.clone());
+    file_engine.set_device_name(identity.name.clone());
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
@@ -2267,7 +2285,7 @@ fn main() {
         last_sync: Mutex::new((0, String::new())),
         peer_last_sync: Mutex::new(HashMap::new()),
         outbox_depth: AtomicUsize::new(0),
-        file_engine: Mutex::new(FileEngine::new(sync_folder.clone())),
+        file_engine: Mutex::new(file_engine),
         file_seq: AtomicU64::new(0),
         file_tx,
         file_logger,
@@ -3798,6 +3816,20 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                                             ),
                                         );
                                     }
+                                    DoneDecision::CommittedWithConflict { conflict_path } => {
+                                        // Phase 2, #4: both sides edited
+                                        // the file — the remote version
+                                        // was applied, ours is kept as
+                                        // the conflict file. Warn, not
+                                        // info: the user must notice.
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "file conflict on {}: both sides edited it; local version preserved as {}",
+                                                entry.path, conflict_path
+                                            ),
+                                        );
+                                    }
                                     DoneDecision::Mismatch => {
                                         state.push_log(
                                             "info",
@@ -3814,14 +3846,37 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
                         MessageType::FileDelete if !state.is_paused() => {
                             if let (Some(path), Some(deleted_ms)) = (env.path.clone(), env.mtime_ms)
                             {
-                                if state
+                                match state
                                     .file_engine
                                     .lock()
                                     .unwrap()
                                     .on_remote_delete(&path, deleted_ms)
-                                    == DeleteOutcome::Deleted
                                 {
-                                    state.push_log("info", format!("deleted file {path}"));
+                                    DeleteOutcome::Deleted => {
+                                        state.push_log("info", format!("deleted file {path}"));
+                                    }
+                                    DeleteOutcome::ConflictDeleted { conflict_path } => {
+                                        // Phase 2, #4: the peer deleted
+                                        // a file we had edited — our
+                                        // version is kept as the
+                                        // conflict file, the delete
+                                        // was applied.
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "file conflict on {path}: peer deleted it but we had edited it; local version preserved as {conflict_path}"
+                                            ),
+                                        );
+                                    }
+                                    DeleteOutcome::PreserveFailed => {
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "file conflict on {path}: could not preserve our edited version (disk error), file kept, delete deferred"
+                                            ),
+                                        );
+                                    }
+                                    DeleteOutcome::NotFound => {}
                                 }
                             }
                         }
