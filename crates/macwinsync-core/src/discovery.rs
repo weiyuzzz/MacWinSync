@@ -184,29 +184,86 @@ pub fn parse_txt(props: &mdns_sd::TxtProperties) -> Result<(String, String)> {
     Ok((id.to_string(), fp.to_string()))
 }
 
+/// Order-insensitive address-set comparison (Phase 1, #2): true
+/// when the two sets differ — an address appeared, vanished, or
+/// changed. Used by the network watcher to decide whether the
+/// advertised set needs re-registering. Duplicates and ordering
+/// are ignored; only membership matters.
+pub fn addresses_changed(old: &[std::net::IpAddr], new: &[std::net::IpAddr]) -> bool {
+    use std::collections::HashSet;
+    let a: HashSet<_> = old.iter().collect();
+    let b: HashSet<_> = new.iter().collect();
+    a != b
+}
+
+/// Build the mDNS service record for this device (shared by
+/// `start` and `re_register`, Phase 1 #2).
+///
+/// Address advertisement (v0.2.1, extended in v0.4): the service
+/// is registered with explicit addresses — the default-route
+/// interface from `primary_local_ip()` (e.g. 192.168.31.39) plus
+/// the Tailscale address when one exists (100.64/10) — not
+/// `enable_addr_auto()`. Addr-auto advertised every interface,
+/// so peers were offered Tailscale (100.64/10) and VM host-only
+/// (192.168.56.1) addresses first and dialled dead ends. When no
+/// usable address is known (offline LAN with no gateway, no
+/// Tailscale) the lookup returns an empty list and we fall back
+/// to addr-auto, so the service is still discoverable instead of
+/// advertising nothing.
+fn build_service_info(id: &str, name: &str, fingerprint: &str, port: u16) -> Result<ServiceInfo> {
+    let name = crate::device::sanitize_device_name(name);
+    let host = format!("{id}.local.");
+    let props = txt_properties(id, fingerprint);
+    let props_ref: Vec<(&str, &str)> = props
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let primary = advertise_addresses();
+    if !primary.is_empty() {
+        // mdns-sd accepts a slice of addresses (AsIpAddrs for
+        // &[IpAddr]): LAN first, Tailscale second. The peer's
+        // dialer tries them in the order discovery delivers them
+        // (sorted LAN-first by sort_addresses on receipt).
+        ServiceInfo::new(
+            SERVICE_TYPE,
+            &name,
+            &host,
+            &primary[..],
+            port,
+            &props_ref[..],
+        )
+        .map_err(|e| err(format!("mDNS service info failed: {e}")))
+    } else {
+        Ok(
+            ServiceInfo::new(SERVICE_TYPE, &name, &host, "", port, &props_ref[..])
+                .map_err(|e| err(format!("mDNS service info failed: {e}")))?
+                .enable_addr_auto(),
+        )
+    }
+}
+
 /// A running discovery session: registers this device and browses for peers.
 pub struct Discovery {
     daemon: ServiceDaemon,
     service_name: String,
+    /// Registration params, kept so `re_register` can re-announce
+    /// with fresh addresses after a wake / network change (Phase 1,
+    /// #1/#2) without the caller re-supplying them.
+    id: String,
+    fingerprint: String,
+    port: u16,
 }
 
 impl Discovery {
     /// Register this device on `port` and start browsing. `on_peer` is
     /// called on the browsing thread for each resolved peer.
     ///
-    /// Address advertisement (v0.2.1, extended in v0.4): the service
-    /// is registered with explicit addresses — the default-route
-    /// interface from `primary_local_ip()` (e.g. 192.168.31.39) plus
-    /// the Tailscale address when one exists (100.64/10) — not
-    /// `enable_addr_auto()`. Addr-auto advertised every interface,
-    /// so peers were offered Tailscale (100.64/10) and VM host-only
-    /// (192.168.56.1) addresses first and dialled dead ends. When no
-    /// usable address is known (offline LAN with no gateway, no
-    /// Tailscale) the lookup returns an empty list and we fall back
-    /// to addr-auto, so the service is still discoverable instead of
-    /// advertising nothing.
-    /// Trade-off: the advertised addresses are picked once at startup —
-    /// switching Wi-Fi networks needs an app restart to re-advertise.
+    /// Address advertisement (v0.2.1, extended in v0.4): see
+    /// `build_service_info`. The registration params are kept on the
+    /// session, so `re_register` can re-announce with the current
+    /// addresses after a wake or a network change (Phase 1, #1/#2)
+    /// instead of the old "picked once at startup, restart to
+    /// re-advertise" behaviour.
     pub fn start(
         id: &str,
         name: &str,
@@ -218,32 +275,7 @@ impl Discovery {
         // (`MacBook-Air.local`) can never reach ServiceInfo::new.
         let name = crate::device::sanitize_device_name(name);
         let daemon = ServiceDaemon::new().map_err(|e| err(format!("mDNS failed: {e}")))?;
-        let host = format!("{id}.local.");
-        let props = txt_properties(id, fingerprint);
-        let props_ref: Vec<(&str, &str)> = props
-            .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
-            .collect();
-        let primary = advertise_addresses();
-        let info = if !primary.is_empty() {
-            // mdns-sd accepts a slice of addresses (AsIpAddrs for
-            // &[IpAddr]): LAN first, Tailscale second. The peer's
-            // dialer tries them in the order discovery delivers them
-            // (sorted LAN-first by sort_addresses on receipt).
-            ServiceInfo::new(
-                SERVICE_TYPE,
-                &name,
-                &host,
-                &primary[..],
-                port,
-                &props_ref[..],
-            )
-            .map_err(|e| err(format!("mDNS service info failed: {e}")))?
-        } else {
-            ServiceInfo::new(SERVICE_TYPE, &name, &host, "", port, &props_ref[..])
-                .map_err(|e| err(format!("mDNS service info failed: {e}")))?
-                .enable_addr_auto()
-        };
+        let info = build_service_info(id, &name, fingerprint, port)?;
         daemon
             .register(info)
             .map_err(|e| err(format!("mDNS register failed: {e}")))?;
@@ -304,9 +336,30 @@ impl Discovery {
             Self {
                 daemon,
                 service_name: name,
+                id: id.to_string(),
+                fingerprint: fingerprint.to_string(),
+                port,
             },
             rx,
         ))
+    }
+
+    /// Re-announce this device with the *current* local addresses
+    /// (Phase 1, #1/#2): call after a wake or a network change, when
+    /// the addresses picked at startup may be stale (new DHCP lease,
+    /// switched Wi-Fi).
+    ///
+    /// mdns-sd re-registering the same service replaces the old
+    /// announcement — no `unregister` first — and the browse session
+    /// (and its receiver) is untouched, so discovery of peers keeps
+    /// running. Returns the addresses just advertised, so the
+    /// caller can record the new advertised set.
+    pub fn re_register(&self) -> Result<Vec<std::net::IpAddr>> {
+        let info = build_service_info(&self.id, &self.service_name, &self.fingerprint, self.port)?;
+        self.daemon
+            .register(info)
+            .map_err(|e| err(format!("mDNS re-register failed: {e}")))?;
+        Ok(advertise_addresses())
     }
 
     pub fn service_name(&self) -> &str {
@@ -415,6 +468,52 @@ mod tests {
             addrs.len(),
             addrs.iter().collect::<std::collections::HashSet<_>>().len()
         );
+    }
+
+    #[test]
+    fn addresses_changed_is_order_and_duplicate_insensitive() {
+        let a: Vec<std::net::IpAddr> = vec!["192.168.1.5".parse().unwrap()];
+        let b: Vec<std::net::IpAddr> = vec!["192.168.1.5".parse().unwrap()];
+        assert!(!addresses_changed(&a, &b));
+        // Same set, different order / duplicates: no change.
+        let c: Vec<std::net::IpAddr> = vec![
+            "100.64.1.2".parse().unwrap(),
+            "192.168.1.5".parse().unwrap(),
+            "192.168.1.5".parse().unwrap(),
+        ];
+        let d: Vec<std::net::IpAddr> = vec![
+            "192.168.1.5".parse().unwrap(),
+            "100.64.1.2".parse().unwrap(),
+        ];
+        assert!(!addresses_changed(&c, &d));
+        // An address appeared, vanished, or changed: change.
+        let e: Vec<std::net::IpAddr> = vec!["192.168.1.6".parse().unwrap()];
+        assert!(addresses_changed(&a, &e));
+        assert!(addresses_changed(&a, &[]));
+        assert!(addresses_changed(&[], &b));
+    }
+
+    #[test]
+    fn re_register_reannounces_with_current_addresses() {
+        // Needs a working mDNS daemon (UDP sockets). In a sandbox
+        // without one this is untestable, not a failure — skip
+        // instead of failing the suite.
+        let Ok((discovery, _rx)) = Discovery::start(
+            "test-device-1",
+            "TestMac",
+            "abcdef0123456789abcdef0123456789",
+            53318,
+        ) else {
+            eprintln!("skipping re_register test: mDNS daemon unavailable");
+            return;
+        };
+        let addrs = discovery.re_register().expect("re-register must succeed");
+        assert_eq!(addrs, advertise_addresses());
+        // A second re-register is equally fine (wake storms).
+        let again = discovery
+            .re_register()
+            .expect("repeat re-register must succeed");
+        assert_eq!(again, addrs);
     }
 
     #[test]

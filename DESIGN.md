@@ -806,3 +806,88 @@ Fix, three layers, all via `device::sanitize_device_name`
   the verifier cannot be built with an empty root store, and that
   is the expected pre-pairing state — the 5 s `TLS config failed`
   spam is gone. A config failure WITH peers is still logged.
+
+## Phase 1 — wake + network recovery (Issues #1/#2, 2026-12-07)
+
+### Wake detection is a clock jump, not a platform event
+
+The audit asked for `NSWorkspaceDidWakeNotification` /
+`PBT_APMRESUMESUSPEND` / logind `PrepareForSleep`, ideally via
+Tauri's `RunEvent::Resumed`. Checked against the vendored tao
+0.38 source: `Event::Resumed`/`Suspended` are only ever emitted
+on Android/iOS — never on macOS, Windows or Linux. A `RunEvent`
+handler would compile and never fire on desktop, so it was not
+used.
+
+Instead, `macwinsync-core::wake::WakeDetector` watches the
+monotonic clock in the two short-interval loops (clipboard
+watcher 300 ms, network watcher 5 s). While the machine sleeps
+the thread is frozen; on wake the sleep returns and the elapsed
+monotonic time is the whole sleep duration. A gap over 10 s is a
+wake. False positives are harmless: recovery is idempotent
+(drop conns, re-register, re-probe). Real platform hooks remain
+possible follow-up work if this ever proves insufficient — each
+needs a new platform dependency and cannot be exercised on a
+Linux VM.
+
+No suspend-side hook: with no platform event there is nothing
+to log before sleep; the wake log line ("woke after ~Ns asleep")
+is the observable equivalent.
+
+### Wake recovery (Issue #1)
+
+On wake, immediately: drop all conns (stream swapped for a dead
+one, the `ClosedStream` pattern from `remove_peer`, so reader
+threads see EOF instead of waiting out the 60 s read timeout),
+clear `peer_last_activity`, re-register mDNS with fresh
+addresses, probe all peers immediately, reset the sender's
+per-peer retry backoff (`next_attempt` cleared via a flag — the
+map itself stays local to the sender worker), run a file scan
+immediately + force a manifest send, and re-baseline the
+clipboard watcher so pre-sleep content is not re-sent. Status
+window shows "Waking up… reconnecting" for 15 s (a deadline,
+not a flag, so no thread has to remember to clear it).
+
+### Network-change recovery (Issue #2)
+
+A network watcher thread re-enumerates `advertise_addresses()`
+every 5 s and compares the set with the advertised one
+(`addresses_changed`, order-insensitive). On change it
+re-registers mDNS — mdns-sd 0.15 re-registering the same service
+replaces the old announcement, no `unregister` first, and the
+browse session is untouched — resets the sender backoff and
+probes immediately. Deliberately lighter than wake: no conn drop
+(our address change does not break outbound conns; a dead
+inbound socket fails its next write within 1.5 s and redials),
+no clipboard re-baseline, no file scan. Retried at most every
+30 s while mDNS stays broken, so the log does not spam.
+
+The `Discovery` session is now kept in `AppState` (it used to
+be dropped into a thread-local), so the handlers can reach it;
+a missing session is restarted from scratch by the wake path
+only — the 5 s watcher must not race the startup thread.
+
+### Remembered addresses are timestamped (Issue #2)
+
+`PairedDevice.last_addrs` is now `Vec<RememberedAddr>` —
+`{addr, last_ok_ms}` — most-recent-success first, capped at 8.
+Only the address a dial/probe actually reached is recorded
+(`connect_to_peer` now returns the winning address; the old code
+stored the whole tried list, dead addresses included), so after
+a DHCP change the new address is tried before the stale one.
+Legacy `paired.json` files with plain `"ip:port"` strings still
+load (timestamp 0, sorts last). A re-proven front address inside
+a 60 s quiet window writes nothing, so the 30 s probe does not
+rewrite `paired.json` every pass. Downgrade note: a build from
+before this change cannot parse the new object form — it would
+read `paired.json` as empty. Forward-only, like every other
+format change in this file.
+
+### What this does NOT cover (Issue #14 stays open)
+
+`primary_local_ip()` still picks the default-route interface via
+a UDP connect to 8.8.8.8. Offline LANs and VPN-takeover routing
+still fall back to addr-auto, and the dial side still relies on
+`sort_addresses` to try LAN first. Re-registration makes a Wi-Fi
+switch / DHCP renewal recover without a restart, but the
+8.8.8.8 dependency itself is untouched.

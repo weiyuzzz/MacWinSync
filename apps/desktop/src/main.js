@@ -26,6 +26,7 @@ function relTime(ms) {
 }
 
 let lastPaired = [];
+let lastReconnecting = false;
 // Device id awaiting a second click ("Remove" → "Confirm?"). Deleting a
 // pairing is not undoable (the pinned certificate is gone), so the
 // button asks once more instead of firing on a stray click.
@@ -46,8 +47,9 @@ async function removePeer(id) {
   await refresh();
 }
 
-function renderPaired(list) {
+function renderPaired(list, reconnecting) {
   lastPaired = list;
+  lastReconnecting = !!reconnecting;
   const box = el('paired_list');
   box.textContent = '';
   if (!list.length) {
@@ -82,9 +84,13 @@ function renderPaired(list) {
     const right = document.createElement('div');
     right.className = 'st';
     const pill = document.createElement('span');
-    // Three states only: a live connection, reachable but idle, or
-    // unreachable. No timestamps in the pill.
-    if (d.connected) {
+    // Four states: reconnecting after a wake (Phase 1, #1), a live
+    // connection, reachable but idle, or unreachable. No timestamps
+    // in the pill.
+    if (reconnecting) {
+      pill.className = 'pill';
+      pill.textContent = 'Reconnecting';
+    } else if (d.connected) {
       pill.className = 'pill ok';
       pill.textContent = 'Online';
     } else if (d.reachable) {
@@ -109,10 +115,10 @@ function renderPaired(list) {
       setTimeout(() => {
         if (pendingRemove === d.id) {
           pendingRemove = null;
-          renderPaired(lastPaired);
+          renderPaired(lastPaired, lastReconnecting);
         }
       }, 5000);
-      renderPaired(lastPaired);
+      renderPaired(lastPaired, lastReconnecting);
     });
     right.appendChild(remove);
     row.appendChild(left);
@@ -160,7 +166,12 @@ async function refresh() {
     // (live sockets), shown on the linked-peers line.
     const online = (s.paired || []).filter((d) => d.connected).length;
     const lastSync = s.last_sync_ms || 0;
-    if (s.paused) {
+    // Phase 1, #1: a wake recovery is in progress — say so instead
+    // of showing a stale Online/Offline.
+    if (s.reconnecting) {
+      pill.textContent = 'Waking up… reconnecting';
+      pill.className = 'pill';
+    } else if (s.paused) {
       pill.textContent = 'Paused';
       pill.className = 'pill paused';
     } else if ((s.queued || 0) > 0 && online > 0) {
@@ -197,7 +208,7 @@ async function refresh() {
       el('log_path').textContent =
         'File logging disabled — diagnostics are kept in memory only (could not open log file).';
     }
-    renderPaired(s.paired || []);
+    renderPaired(s.paired || [], !!s.reconnecting);
     const code = await invoke('show_pairing_code');
     showCode(code);
     renderRing(s.pairing_seconds_left || 0, code);
