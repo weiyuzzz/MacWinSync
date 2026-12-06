@@ -69,19 +69,119 @@ pub fn is_cgnat_100_64_10(v4: &std::net::Ipv4Addr) -> bool {
     o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000
 }
 
+/// True for an interface that carries tunnelled / virtual traffic
+/// rather than a physical LAN: VPN tunnels (`utun*`, `tun*`, `tap*`,
+/// `ppp*`, WireGuard `wg*`, anything with `vpn` in the name) and
+/// container/VM bridges (`docker*`, `br-*`, `veth*`, `virbr*`).
+/// Only used to *order* advertised addresses (Issue #14): a VPN that
+/// took the default route must not outrank the Wi-Fi address, and a
+/// Docker bridge must not outrank it either. Nothing is excluded on
+/// this basis — a tunnel address is still advertised and tried, just
+/// last.
+fn is_tunnel_or_virtual_interface(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.starts_with("utun")
+        || n.starts_with("tun")
+        || n.starts_with("tap")
+        || n.starts_with("ppp")
+        || n.starts_with("wg")
+        || n.contains("vpn")
+        || n.starts_with("docker")
+        || n.starts_with("br-")
+        || n.starts_with("veth")
+        || n.starts_with("virbr")
+}
+
+/// Rank this machine's IPv4 interfaces for advertisement, pure for
+/// testing (Issue #14).
+///
+/// The old `primary_local_ip()` (a UDP `connect` to 8.8.8.8) picked
+/// exactly one address — the default route's — and needed a route to
+/// the internet to return anything at all. On a purely offline LAN
+/// (no gateway) it returned `None`, and when a VPN took the default
+/// route it returned the VPN address, so peers dialled a dead end
+/// first (3 s timeout) or had nothing to dial.
+///
+/// Now every usable IPv4 address is ranked and all of them are
+/// advertised; the dial side already tries them in order
+/// (`sort_addresses`). Order: the default-route (primary) address
+/// first when it is not on a tunnel/virtual interface, then other
+/// RFC1918 LAN addresses on real interfaces, then other IPv4, then
+/// anything on a tunnel/virtual interface; a numeric tiebreak keeps
+/// the order deterministic. Loopback, IPv6, and CGNAT (100.64/10)
+/// never appear here — the tailnet address comes from
+/// `tailscale_ip()` and loopback is never a peer address.
+pub fn rank_local_ipv4(
+    interfaces: &[(String, std::net::IpAddr)],
+    primary: Option<std::net::IpAddr>,
+) -> Vec<std::net::IpAddr> {
+    let mut addrs: Vec<(std::net::Ipv4Addr, bool)> = interfaces
+        .iter()
+        .filter_map(|(name, ip)| match ip {
+            std::net::IpAddr::V4(v4) if !v4.is_loopback() && !is_cgnat_100_64_10(v4) => {
+                Some((*v4, is_tunnel_or_virtual_interface(name)))
+            }
+            _ => None,
+        })
+        .collect();
+    // One address, one entry: the same IP on two interfaces (an
+    // alias) keeps the real-interface row, not the tunnel one.
+    addrs.sort_by_key(|(ip, tunnel)| (ip.octets(), *tunnel));
+    addrs.dedup_by(|b, a| a.0 == b.0);
+    addrs.sort_by_key(|(ip, tunnel)| {
+        let is_primary = primary
+            .map(|p| p == std::net::IpAddr::V4(*ip))
+            .unwrap_or(false);
+        (*tunnel, !is_primary, !ip.is_private(), ip.octets())
+    });
+    addrs
+        .into_iter()
+        .map(|(ip, _)| std::net::IpAddr::V4(ip))
+        .collect()
+}
+
+/// This machine's non-loopback, non-CGNAT IPv4 addresses, ranked for
+/// advertisement (Issue #14). Best-effort: on any error it returns an
+/// empty list instead of failing.
+pub fn local_ipv4_candidates() -> Vec<std::net::IpAddr> {
+    rank_local_ipv4(&list_interfaces(), primary_local_ip())
+}
+
+/// All non-loopback interfaces as (name, address) pairs.
+/// Best-effort: on any error it returns an empty list.
+fn list_interfaces() -> Vec<(String, std::net::IpAddr)> {
+    if_addrs::get_if_addrs()
+        .map(|ifaces| {
+            ifaces
+                .into_iter()
+                .filter(|iface| !iface.addr.ip().is_loopback())
+                .map(|iface| (iface.name, iface.addr.ip()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Pick the Tailscale address out of an interface list, pure for
-/// testing. Only an interface whose name looks like Tailscale
-/// (`tailscale0`, `Tailscale`, macOS `utun*` — Tailscale's tunnel
-/// interface) qualifies. A 100.64/10 address on an unnamed interface
-/// is an ISP CGNAT WAN address, not a tailnet address — advertising
-/// it would be a dead end that costs a 3 s dial timeout whenever
-/// LAN is down, so it is deliberately NOT picked (review S3).
+/// testing. Only an interface whose name literally contains
+/// `tailscale` (`tailscale0`, `Tailscale`) qualifies (Issue #13).
+///
+/// The old rule also accepted macOS `utun*` — but `utun*` is the
+/// generic tunnel interface: any VPN (WireGuard, OpenVPN, a company
+/// VPN) creates one, so a 100.64/10 address on a company VPN's
+/// `utun` was misidentified as a tailnet address and broadcast to
+/// peers. A `utun*` interface alone no longer qualifies; the
+/// authoritative source is `tailscale status --json`
+/// (`tailscale_ip_from_status_json`), and this name check is only
+/// its fallback when the CLI is unavailable. A 100.64/10 address on
+/// an unnamed interface is an ISP CGNAT WAN address, not a tailnet
+/// address — advertising it would be a dead end that costs a 3 s
+/// dial timeout whenever LAN is down, so it is deliberately NOT
+/// picked (review S3).
 pub fn pick_tailscale_ip(interfaces: &[(String, std::net::IpAddr)]) -> Option<std::net::IpAddr> {
     interfaces
         .iter()
         .find(|(name, ip)| {
-            let n = name.to_lowercase();
-            (n.contains("tailscale") || n.starts_with("utun"))
+            name.to_lowercase().contains("tailscale")
                 && match ip {
                     std::net::IpAddr::V4(v4) => is_cgnat_100_64_10(v4),
                     _ => false,
@@ -90,34 +190,168 @@ pub fn pick_tailscale_ip(interfaces: &[(String, std::net::IpAddr)]) -> Option<st
         .map(|(_, ip)| *ip)
 }
 
-/// This machine's Tailscale address (100.64/10), if a Tailscale
-/// interface exists. Best-effort: None when Tailscale is not running
-/// or has no address (LAN-only is the common case).
+/// Parse `tailscale status --json`: the daemon's own answer for this
+/// node's tailnet address (`Self.TailscaleIPs`, first IPv4 in
+/// 100.64/10). Pure for testing; `None` on malformed JSON, a missing
+/// `Self` block, or no CGNAT address (Tailscale not logged in).
+pub fn tailscale_ip_from_status_json(json: &str) -> Option<std::net::IpAddr> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let ips = v.get("Self")?.get("TailscaleIPs")?.as_array()?;
+    ips.iter()
+        .filter_map(|ip| ip.as_str()?.parse::<std::net::IpAddr>().ok())
+        .find(|ip| matches!(ip, std::net::IpAddr::V4(v4) if is_cgnat_100_64_10(v4)))
+}
+
+/// Candidate locations for the `tailscale` CLI, in order: PATH first,
+/// then the macOS app bundle (the GUI app is not on PATH — the App
+/// Store / direct-download install puts no `tailscale` on `$PATH`,
+/// but `/Applications/Tailscale.app/Contents/MacOS/Tailscale`
+/// accepts the same CLI arguments), Homebrew, /usr/local, and the
+/// Windows install dir.
+#[cfg(windows)]
+const TAILSCALE_CLI_CANDIDATES: &[&str] =
+    &["tailscale", r"C:\Program Files\Tailscale\tailscale.exe"];
+#[cfg(not(windows))]
+const TAILSCALE_CLI_CANDIDATES: &[&str] = &[
+    "tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/usr/local/bin/tailscale",
+];
+
+/// Run `tailscale status --json` with one binary and return the
+/// tailnet address, or `None` when the binary is missing, the daemon
+/// is not running, or the output does not parse. Bounded to 2 s: a
+/// wedged daemon must not stall discovery (the network watcher calls
+/// `advertise_addresses()` every 5 s). Stdout is read on its own
+/// thread while waiting: a big tailnet's status JSON can exceed the
+/// 64 KiB pipe buffer, and reading only after exit would deadlock
+/// the child instead.
+fn tailscale_ip_via_cli_bin(bin: &str) -> Option<std::net::IpAddr> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(bin)
+        .args(["status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let (out_tx, out_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        let _ = out_tx.send(out);
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                // The pipe closes when the child exits, so the reader
+                // finishes promptly; 1 s is only a bound, not a wait.
+                let out = out_rx
+                    .recv_timeout(std::time::Duration::from_secs(1))
+                    .ok()?;
+                return tailscale_ip_from_status_json(&out);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// This machine's Tailscale address via the CLI (Issue #13), cached
+/// for 30 s: the network watcher calls `advertise_addresses()` every
+/// 5 s and must not spawn a process on every tick. Both a hit and a
+/// miss are cached — a miss means tailscaled is not answering, and
+/// re-probing it every 5 s buys nothing. The fallback notice is
+/// logged only when a fresh probe fails, so it fires at most once
+/// per 30 s and only when a CGNAT-shaped address exists at all.
+fn tailscale_ip_via_cli_cached() -> Option<std::net::IpAddr> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<(Option<std::time::Instant>, Option<std::net::IpAddr>)>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new((None, None)));
+    {
+        // Check the cache, then release the lock BEFORE the probe:
+        // the probe can take up to 2 s per candidate binary, and
+        // holding the mutex across it would stall every other
+        // caller of `advertise_addresses()` (notably the 5 s network
+        // watcher). Two threads probing at once is harmless — the
+        // result is idempotent and both store it.
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(at), value) = (guard.0, guard.1) {
+            if at.elapsed() < std::time::Duration::from_secs(30) {
+                return value;
+            }
+        }
+    }
+    let value = TAILSCALE_CLI_CANDIDATES
+        .iter()
+        .find_map(|bin| tailscale_ip_via_cli_bin(bin));
+    if value.is_none() {
+        crate::diag(
+            "MacWinSync: `tailscale status` unavailable; falling back to interface-name heuristic for the Tailscale address",
+        );
+    }
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = (Some(std::time::Instant::now()), value);
+    }
+    value
+}
+
+/// This machine's Tailscale address (100.64/10), if Tailscale is
+/// running. Best-effort: None when Tailscale is not running or has
+/// no address (LAN-only is the common case).
+///
+/// Authoritative first: `tailscale status --json` (the daemon's own
+/// answer — interface names are never consulted). Only when the CLI
+/// is unavailable does it fall back to the interface-name heuristic
+/// (`pick_tailscale_ip`, an interface literally named *tailscale*);
+/// a `utun*` interface alone is no longer treated as Tailscale, so
+/// a company VPN's 100.64/10 address is never broadcast as a
+/// tailnet address (Issue #13). Discovery never breaks when
+/// Tailscale is absent: the fast path below skips the CLI entirely
+/// when no CGNAT-shaped address exists on any interface.
 pub fn tailscale_ip() -> Option<std::net::IpAddr> {
-    let interfaces: Vec<(String, std::net::IpAddr)> = if_addrs::get_if_addrs()
-        .map(|ifaces| {
-            ifaces
-                .into_iter()
-                .filter(|iface| !iface.addr.ip().is_loopback())
-                .map(|iface| (iface.name, iface.addr.ip()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let interfaces = list_interfaces();
+    if !interfaces
+        .iter()
+        .any(|(_, ip)| matches!(ip, std::net::IpAddr::V4(v4) if is_cgnat_100_64_10(v4)))
+    {
+        return None;
+    }
+    if let Some(ip) = tailscale_ip_via_cli_cached() {
+        return Some(ip);
+    }
     pick_tailscale_ip(&interfaces)
 }
 
-/// Addresses to advertise in mDNS (v0.4): the LAN address from the
-/// default route first, then the Tailscale address when one exists.
-/// The dialer tries them in this order, so a peer on the same Wi-Fi
-/// connects over LAN and a peer on another network (or behind a VPN
-/// that blocks LAN multicast) falls back to the tailnet address.
-/// Empty when neither is known — the caller falls back to addr-auto
-/// instead of advertising nothing.
+/// Addresses to advertise in mDNS (v0.4, extended in Phase 2):
+/// every ranked local IPv4 candidate (Issue #14 — the old code
+/// advertised only the default-route address, which is `None` on an
+/// offline LAN and the VPN address when a VPN takes the default
+/// route), then the Tailscale address when one exists. The dialer
+/// tries them in this order (sorted LAN-first by `sort_addresses`
+/// on receipt), so a peer on the same Wi-Fi connects over LAN and a
+/// peer on another network (or behind a VPN that blocks LAN
+/// multicast) falls back to the tailnet address. Empty when neither
+/// is known — the caller falls back to addr-auto instead of
+/// advertising nothing.
 pub fn advertise_addresses() -> Vec<std::net::IpAddr> {
-    let mut addrs = Vec::new();
-    if let Some(primary) = primary_local_ip() {
-        addrs.push(primary);
-    }
+    let mut addrs = local_ipv4_candidates();
     if let Some(ts) = tailscale_ip() {
         if !addrs.contains(&ts) {
             addrs.push(ts);
@@ -199,10 +433,11 @@ pub fn addresses_changed(old: &[std::net::IpAddr], new: &[std::net::IpAddr]) -> 
 /// Build the mDNS service record for this device (shared by
 /// `start` and `re_register`, Phase 1 #2).
 ///
-/// Address advertisement (v0.2.1, extended in v0.4): the service
-/// is registered with explicit addresses — the default-route
-/// interface from `primary_local_ip()` (e.g. 192.168.31.39) plus
-/// the Tailscale address when one exists (100.64/10) — not
+/// Address advertisement (v0.2.1, extended in v0.4, Phase 2): the
+/// service is registered with explicit addresses — every ranked
+/// local IPv4 candidate (Issue #14, not just the default-route one)
+/// plus the Tailscale address when one exists (100.64/10, confirmed
+/// via `tailscale status --json`, Issue #13) — not
 /// `enable_addr_auto()`. Addr-auto advertised every interface,
 /// so peers were offered Tailscale (100.64/10) and VM host-only
 /// (192.168.56.1) addresses first and dialled dead ends. When no
@@ -434,7 +669,7 @@ mod tests {
     fn pick_tailscale_ip_prefers_named_interface() {
         let ifaces = vec![
             ("eth0".to_string(), "100.64.1.2".parse().unwrap()),
-            ("utun4".to_string(), "100.64.1.3".parse().unwrap()),
+            ("tailscale0".to_string(), "100.64.1.3".parse().unwrap()),
         ];
         assert_eq!(
             pick_tailscale_ip(&ifaces).map(|ip| ip.to_string()),
@@ -455,19 +690,118 @@ mod tests {
     }
 
     #[test]
+    fn pick_tailscale_ip_rejects_company_vpn_utun() {
+        // Issue #13: macOS `utun*` is the generic tunnel interface —
+        // a company VPN's 100.64/10 address on `utun5` must NOT be
+        // mistaken for a tailnet address, even though it looks
+        // exactly like one. Only an interface literally named
+        // *tailscale* qualifies now; the authoritative source is
+        // `tailscale status --json`.
+        let ifaces = vec![("utun5".to_string(), "100.64.1.2".parse().unwrap())];
+        assert_eq!(pick_tailscale_ip(&ifaces), None);
+        let ifaces = vec![
+            ("utun5".to_string(), "100.64.1.2".parse().unwrap()),
+            ("tailscale0".to_string(), "100.64.1.3".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_tailscale_ip(&ifaces).map(|ip| ip.to_string()),
+            Some("100.64.1.3".to_string())
+        );
+    }
+
+    #[test]
+    fn tailscale_ip_from_status_json_reads_self_ips() {
+        // `tailscale status --json`: Self.TailscaleIPs carries the
+        // tailnet IPv4 first, then the ULA IPv6.
+        let json = r#"{"Self":{"TailscaleIPs":["100.101.2.3","fd7a:115c:a1e0::1"],"Online":true},"Peer":{}}"#;
+        assert_eq!(
+            tailscale_ip_from_status_json(json).map(|ip| ip.to_string()),
+            Some("100.101.2.3".to_string())
+        );
+        // No CGNAT address (not logged in / exit-node-only): None.
+        let json = r#"{"Self":{"TailscaleIPs":["fd7a:115c:a1e0::1"]}}"#;
+        assert_eq!(tailscale_ip_from_status_json(json), None);
+        // Missing Self, empty list, malformed JSON: None, never a
+        // panic — a wedged daemon must not break discovery.
+        assert_eq!(tailscale_ip_from_status_json(r#"{"Peer":{}}"#), None);
+        assert_eq!(
+            tailscale_ip_from_status_json(r#"{"Self":{"TailscaleIPs":[]}}"#),
+            None
+        );
+        assert_eq!(tailscale_ip_from_status_json("not json"), None);
+        assert_eq!(tailscale_ip_from_status_json(""), None);
+    }
+
+    #[test]
+    fn rank_local_ipv4_prefers_lan_over_vpn_default_route() {
+        // Issue #14: a VPN took the default route, so the 8.8.8.8
+        // probe returns the VPN address (10.8.0.2 on utun3) — the
+        // Wi-Fi LAN address must still rank first.
+        let ifaces = vec![
+            ("utun3".to_string(), "10.8.0.2".parse().unwrap()),
+            ("en0".to_string(), "192.168.1.5".parse().unwrap()),
+        ];
+        let ranked = rank_local_ipv4(&ifaces, Some("10.8.0.2".parse().unwrap()));
+        assert_eq!(ranked[0].to_string(), "192.168.1.5");
+        assert_eq!(ranked[1].to_string(), "10.8.0.2");
+    }
+
+    #[test]
+    fn rank_local_ipv4_offline_lan_without_default_route() {
+        // Issue #14: pure offline LAN, no gateway — primary is None,
+        // but the Wi-Fi address is still advertised, ahead of the
+        // Docker bridge.
+        let ifaces = vec![
+            ("docker0".to_string(), "172.17.0.1".parse().unwrap()),
+            ("en0".to_string(), "192.168.1.5".parse().unwrap()),
+        ];
+        let ranked = rank_local_ipv4(&ifaces, None);
+        assert_eq!(ranked[0].to_string(), "192.168.1.5");
+        assert_eq!(ranked[1].to_string(), "172.17.0.1");
+    }
+
+    #[test]
+    fn rank_local_ipv4_primary_first_and_excludes_cgnat_loopback() {
+        let ifaces = vec![
+            ("lo".to_string(), "127.0.0.1".parse().unwrap()),
+            ("eth0".to_string(), "10.0.0.9".parse().unwrap()),
+            ("en0".to_string(), "192.168.1.5".parse().unwrap()),
+            ("utun4".to_string(), "100.64.1.2".parse().unwrap()),
+        ];
+        let ranked = rank_local_ipv4(&ifaces, Some("192.168.1.5".parse().unwrap()));
+        // Primary first, then the other LAN address; loopback and the
+        // CGNAT (tailnet) address are never local candidates.
+        assert_eq!(
+            ranked.iter().map(|ip| ip.to_string()).collect::<Vec<_>>(),
+            vec!["192.168.1.5", "10.0.0.9"]
+        );
+        // Same interface listed twice (alias): one entry.
+        let ifaces = vec![
+            ("en0".to_string(), "192.168.1.5".parse().unwrap()),
+            ("bridge0".to_string(), "192.168.1.5".parse().unwrap()),
+        ];
+        assert_eq!(rank_local_ipv4(&ifaces, None).len(), 1);
+    }
+
+    #[test]
     fn advertise_addresses_is_lan_first_tailscale_second() {
         // On this VM there is no Tailscale interface, so the list is
-        // at most the primary LAN address — the ordering property is
-        // what this locks: primary first, no duplicates.
+        // the ranked local candidates — the ordering property is what
+        // this locks: primary first, no duplicates, no CGNAT.
         let addrs = advertise_addresses();
-        assert!(addrs.len() <= 2);
         if let Some(primary) = primary_local_ip() {
+            assert!(addrs.contains(&primary));
             assert_eq!(addrs[0], primary);
         }
         assert_eq!(
             addrs.len(),
             addrs.iter().collect::<std::collections::HashSet<_>>().len()
         );
+        for ip in &addrs {
+            if let std::net::IpAddr::V4(v4) = ip {
+                assert!(!is_cgnat_100_64_10(v4), "CGNAT leaked: {ip}");
+            }
+        }
     }
 
     #[test]
