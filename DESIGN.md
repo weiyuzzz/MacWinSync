@@ -1026,3 +1026,87 @@ transfer with a wedged reader on either side is what the
 (v0.4.2 and earlier) rely on keepalive plus the 10 s recency
 window for zombie detection — no drop, just an honest Offline
 once their Pings stop arriving.
+
+## Phase 2 — identity key + history privacy (Issue #5, 2026-12-07)
+
+### Windows ACL for identity_key.pem / history.json
+
+Unix already wrote the key 0600 (`atomic_write_mode`); Windows had
+no equivalent — `%APPDATA%\MacWinSync\identity_key.pem` and
+`history.json` carried the directory's inherited ACL. Both files are
+now private writes (`Store::atomic_write_private`):
+
+- Unix: mode 0600, applied to the temp file before the rename, as
+  before. `history.json` now gets 0600 too.
+- Windows: `core::acl::restrict_to_current_user` (windows-sys 0.61,
+  already in the lockfile via arboard/tauri — no new crate
+  versions) replaces the DACL with a single ACE granting the current
+  user full control and marks the DACL protected, so nothing is
+  inherited from `%APPDATA%`. The ACL is applied to the temp file
+  *before* any secret bytes are written: the rename preserves the
+  file's own security descriptor, so the destination inherits the
+  restriction and the secret is never briefly world-readable.
+- A failed ACL application is logged loudly (`MacWinSync: WARNING
+  failed to restrict …`, via `diag`) and the write continues:
+  losing the identity key or the history over an ACL quirk (e.g. a
+  data dir on a FAT volume, which has no ACLs at all) would be worse
+  than a loose ACL, but it must never fail silently.
+- The identity cert (`identity.pem`) keeps the plain write: it is
+  public by design. `paired.json` / `device.json` are unchanged.
+
+### History privacy settings
+
+Three new fields on `SyncSettings` (`settings.json`), all with
+`serde` defaults so a pre-#5 file loads unchanged:
+
+| setting | default | meaning |
+|---|---|---|
+| `history_paused` | false | recording on, as before |
+| `history_filter_secrets` | **true** | do not record text that looks like a secret |
+| `history_retention_hours` | 0 | never expire — the pre-#5 behaviour; set 24 for a day |
+
+The filter default is the one intentional behaviour change in #5:
+a clip that looks like a credential no longer lands in
+`history.json`. Ordinary clips are unaffected, the drop is counted
+in the status window (`history_secret_dropped`, plus an info log
+line that never includes the content), and the filter can be turned
+off. The other two defaults preserve existing behaviour exactly.
+
+### Secret heuristic (`history::looks_like_secret`)
+
+Pure and unit-tested; the exact rule lives in the code comments.
+Short version: a pasted private-key block (`-----BEGIN …`) is
+always a secret; a `http(s)://` URL never is; a known token prefix
+(`sk-`, `ghp_`, `AKIA`, `xoxb-`, …) at length >= 16 is; otherwise
+the clip must be a single whitespace-free token of >= 20 chars and
+then counts when it is a long (>= 32 chars) high-entropy blob
+(>= 4.5 bits/byte), or mixes >= 3 character classes with entropy
+>= 4.0 bits/byte, or is a long hex digest (>= 32 chars, entropy
+>= 3.0). Images are never scanned: the filter is text-only by
+design. Known blind spots, accepted: a password inside prose, a
+token inside a URL query string — those need a human, not a
+heuristic.
+
+### Expiry (`history::prune_expired`)
+
+Retention prunes on load (startup), on every record, and
+immediately when the setting changes. Expiry applies going
+forward: entries already in `history.json` keep working, and old
+ones are pruned, not kept forever. A corrupt `history.json` still
+loads as empty (never a startup failure), and pruning never deletes
+the whole file on a parse error; future-dated entries (clock skew)
+are kept, never deleted on a guess.
+
+### What this does NOT cover — OS keychain / DPAPI (explicit follow-up)
+
+The private key still lives in `identity_key.pem`, now with a
+current-user-only ACL instead of in the OS keychain (macOS
+Keychain / Windows DPAPI). That move was deliberately deferred:
+it cannot be verified on a Linux VM at all, and a bad migration
+breaks every pairing. When it is done, the requirements are:
+migrate-on-read with fallback to the existing
+`identity_key.pem`, the migration must preserve the current key
+bytes and keep pairing working (the property is already locked by
+the `identity_generated_once_and_reused` test, which asserts
+`key_pem` equality across loads), and the `.pem` must only be
+removed once the keychain copy is proven readable — never before.

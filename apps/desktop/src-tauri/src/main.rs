@@ -26,7 +26,8 @@ use macwinsync_core::filesync::{
     FileEngine, LocalChange, MetaDecision, RemoteAction,
 };
 use macwinsync_core::history::{
-    record as record_history_entry, HistoryEntry, HistoryKind, HistorySource,
+    looks_like_secret, prune_expired, record as record_history_entry, HistoryEntry, HistoryKind,
+    HistorySource,
 };
 use macwinsync_core::protocol::{
     is_recently_active, Envelope, FileEntry, HeartbeatState, MessageType, PeerFileCaps,
@@ -324,6 +325,16 @@ struct Status {
     /// the status window shows "Waking up… reconnecting" instead
     /// of a stale Online/Offline.
     reconnecting: bool,
+    /// Clipboard-history privacy state (Phase 2, Issue #5): whether
+    /// recording is paused, whether the secret filter is on, the
+    /// retention in hours (0 = never expire), and how many
+    /// suspected-secret clips were dropped since start. The drop
+    /// count is shown so a filtered clip is visible instead of
+    /// silently missing from history.
+    history_paused: bool,
+    history_filter_secrets: bool,
+    history_retention_hours: u64,
+    history_secret_dropped: u64,
 }
 
 /// Read + Write as a single trait: a trait object allows only one
@@ -587,6 +598,10 @@ struct AppState {
     /// Clipboard history, newest first (v0.4). Local only, capped,
     /// persisted to history.json on every record.
     history: Mutex<VecDeque<HistoryEntry>>,
+    /// Suspected-secret clips dropped from history since start
+    /// (Phase 2, Issue #5): the status window shows the count, so a
+    /// filtered clip is visible instead of silently missing.
+    history_secret_dropped: AtomicU64,
     /// The tray "Start at login" item, so its label can flip (v0.4).
     autostart_item: Mutex<Option<MenuItem<tauri::Wry>>>,
     /// ms of the last envelope sent to or received from each peer
@@ -972,8 +987,43 @@ impl AppState {
     /// Record one clipboard history entry (v0.4): newest first, caps
     /// enforced by `history::record`, persisted to history.json.
     /// A failed save is logged, not fatal — history is a convenience.
+    ///
+    /// Phase 2, Issue #5 gates, in order: (1) paused recording
+    /// drops the entry silently — the status window shows the paused
+    /// state, so there is nothing to log per clip; (2) the secret
+    /// filter (on by default) drops text that looks like a password
+    /// or token, counts it, and logs one generic line — never the
+    /// content; images are never scanned. (3) Expired entries are
+    /// pruned before the record, so the saved snapshot is already
+    /// pruned. A failed history write can never lose the identity
+    /// key or the paired list: `save_history` only touches
+    /// history.json, and the failure is logged here.
     fn record_history(&self, entry: HistoryEntry) {
+        let settings = self.store.load_settings().unwrap_or_default();
+        if settings.history_paused {
+            return;
+        }
+        if settings.history_filter_secrets {
+            if let HistoryKind::Text = entry.kind {
+                if let Some(text) = &entry.text {
+                    if looks_like_secret(text) {
+                        self.history_secret_dropped.fetch_add(1, Ordering::Relaxed);
+                        self.push_log(
+                            "info",
+                            "skipped recording a suspected secret from clipboard history"
+                                .to_string(),
+                        );
+                        return;
+                    }
+                }
+            }
+        }
         let mut history = lock_or_recover(&self.history, "history", &self.file_logger);
+        prune_expired(
+            &mut history,
+            macwinsync_core::now_ms(),
+            settings.history_max_age_ms(),
+        );
         record_history_entry(&mut history, entry);
         let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
         drop(history);
@@ -1223,6 +1273,12 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         .load_settings()
         .map(|s| s.auto_start)
         .unwrap_or(false);
+    // History privacy (Phase 2, Issue #5): the settings behind the
+    // history card, plus the secret-drop count since start. A
+    // corrupt settings file reads as the safe defaults (filter on,
+    // recording on, no expiry).
+    let history_settings = state.store.load_settings().unwrap_or_default();
+    let history_secret_dropped = state.history_secret_dropped.load(Ordering::Relaxed);
     Ok(Status {
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
@@ -1288,6 +1344,11 @@ async fn get_status(app: AppHandle) -> Result<Status, String> {
         // Phase 1, #1: a wake recovery is in progress until the
         // reconnecting window set by the wake handler expires.
         reconnecting: now < state.reconnecting_until_ms.load(Ordering::SeqCst),
+        // Phase 2, Issue #5: history privacy state for the history card.
+        history_paused: history_settings.history_paused,
+        history_filter_secrets: history_settings.history_filter_secrets,
+        history_retention_hours: history_settings.history_retention_hours,
+        history_secret_dropped,
     })
 }
 
@@ -1793,6 +1854,87 @@ fn set_auto_start(
     enabled: bool,
 ) -> Result<bool, String> {
     apply_auto_start(&app, &state, enabled)
+}
+
+/// History privacy settings (Phase 2, Issue #5): one command per
+/// option, following the `set_auto_start` pattern — load the
+/// existing settings first (never construct a fresh `SyncSettings`,
+/// which would reset every other setting), mutate one field, save.
+#[tauri::command]
+fn set_history_paused(state: State<'_, Arc<AppState>>, paused: bool) -> Result<bool, String> {
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.history_paused = paused;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        if paused {
+            "clipboard history recording paused".to_string()
+        } else {
+            "clipboard history recording resumed".to_string()
+        },
+    );
+    Ok(paused)
+}
+
+#[tauri::command]
+fn set_history_filter_secrets(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.history_filter_secrets = enabled;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        if enabled {
+            "history secret filter enabled: suspected passwords/tokens will not be recorded"
+                .to_string()
+        } else {
+            "history secret filter disabled: suspected passwords/tokens will be recorded"
+                .to_string()
+        },
+    );
+    Ok(enabled)
+}
+
+#[tauri::command]
+fn set_history_retention_hours(state: State<'_, Arc<AppState>>, hours: u64) -> Result<u64, String> {
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.history_retention_hours = hours;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        if hours == 0 {
+            "history retention: never expire".to_string()
+        } else {
+            format!("history retention: entries older than {hours}h will expire")
+        },
+    );
+    // Take effect at once: prune now instead of waiting for the
+    // next copy or restart.
+    if let Some(max_age) = settings.history_max_age_ms() {
+        let mut history = lock_or_recover(&state.history, "history", &state.file_logger);
+        let pruned = prune_expired(&mut history, macwinsync_core::now_ms(), Some(max_age));
+        if pruned > 0 {
+            let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+            drop(history);
+            let _ = state.store.save_history(&snapshot);
+            state.push_log(
+                "info",
+                format!("pruned {pruned} expired clipboard history entries"),
+            );
+        }
+    }
+    Ok(hours)
 }
 
 /// Reconcile the auto-start preference with the OS entry on startup
@@ -2312,8 +2454,33 @@ fn main() {
                 .into_iter()
                 .collect::<VecDeque<HistoryEntry>>(),
         ),
+        history_secret_dropped: AtomicU64::new(0),
         autostart_item: Mutex::new(None),
     });
+    // History retention (Phase 2, Issue #5): prune entries older
+    // than the retention setting on load, so an upgrade to a 24 h
+    // retention does not keep last week's clips until the next copy.
+    // A parse error in history.json already loads as empty (see
+    // Store) — pruning never deletes the whole file on a guess, and
+    // with no retention configured (0 = never expire) nothing is
+    // pruned at all.
+    {
+        let settings = store.load_settings().unwrap_or_default();
+        if let Some(max_age) = settings.history_max_age_ms() {
+            let mut history = lock_or_recover(&state.history, "history", &state.file_logger);
+            let pruned = prune_expired(&mut history, macwinsync_core::now_ms(), Some(max_age));
+            if pruned > 0 {
+                let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+                drop(history);
+                if store.save_history(&snapshot).is_ok() {
+                    state.push_log(
+                        "info",
+                        format!("pruned {pruned} expired clipboard history entries on startup"),
+                    );
+                }
+            }
+        }
+    }
     // Auto-start (v0.4): reconcile the preference with the OS entry
     // before the tray menu is built, so its label starts correct.
     sync_autostart_on_startup(&state);
@@ -2427,6 +2594,9 @@ fn main() {
             get_history,
             clear_history,
             apply_history,
+            set_history_paused,
+            set_history_filter_secrets,
+            set_history_retention_hours,
             set_auto_start
         ])
         .setup(move |app| {

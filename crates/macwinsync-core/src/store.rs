@@ -116,7 +116,7 @@ pub struct PairedDevice {
 }
 
 /// User settings: sync folder override + auto-start preference.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SyncSettings {
     /// Custom sync folder; None means the default `~/Documents/MacWinSync`.
     #[serde(default)]
@@ -128,6 +128,56 @@ pub struct SyncSettings {
     /// being silently recreated.
     #[serde(default)]
     pub auto_start: bool,
+    /// Pause clipboard-history recording (Phase 2, Issue #5).
+    /// Default false: recording on, as before.
+    #[serde(default)]
+    pub history_paused: bool,
+    /// Do not record text that looks like a secret (password, token,
+    /// private key — see `history::looks_like_secret`) (Phase 2,
+    /// Issue #5). Default true: this is the one intentional
+    /// behaviour change in #5 — a clip that looks like a credential
+    /// no longer lands in history.json. Ordinary clips are
+    /// unaffected, the drop is counted in the status window, and the
+    /// filter can be turned off in settings.
+    #[serde(default = "default_true")]
+    pub history_filter_secrets: bool,
+    /// Auto-expire history entries older than this many hours
+    /// (Phase 2, Issue #5). 0 means "never expire" — the pre-#5
+    /// behaviour, so retention is opt-in; set 24 for a day.
+    #[serde(default)]
+    pub history_retention_hours: u64,
+}
+
+/// Serde default for a field whose default is true: `#[serde(default)]`
+/// would give false (bool's Default), which would disagree with
+/// `SyncSettings::default()` for settings.json files written before
+/// the field existed.
+fn default_true() -> bool {
+    true
+}
+
+impl Default for SyncSettings {
+    fn default() -> Self {
+        Self {
+            sync_folder: None,
+            auto_start: false,
+            history_paused: false,
+            history_filter_secrets: true,
+            history_retention_hours: 0,
+        }
+    }
+}
+
+impl SyncSettings {
+    /// Auto-expiry for history entries, in ms. `None` means "never
+    /// expire" (the pre-#5 behaviour): retention is opt-in.
+    pub fn history_max_age_ms(&self) -> Option<u64> {
+        if self.history_retention_hours == 0 {
+            None
+        } else {
+            Some(self.history_retention_hours.saturating_mul(3_600_000))
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -162,7 +212,15 @@ impl Store {
     }
 
     fn atomic_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        self.atomic_write_mode(name, bytes, None)
+        self.atomic_write_mode(name, bytes, None, false)
+    }
+
+    /// Atomic write for private files (identity key, history):
+    /// Unix mode 0600 + a Windows current-user-only ACL (Phase 2,
+    /// Issue #5). See `atomic_write_mode` for where the restriction
+    /// is applied.
+    fn atomic_write_private(&self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.atomic_write_mode(name, bytes, Some(0o600), true)
     }
 
     /// Atomic write (temp file + rename), with fsync for durability and
@@ -171,7 +229,18 @@ impl Store {
     /// Named `_mode` because on non-Unix targets the value is never read
     /// (the `#[cfg(unix)]` use below is compiled out) — plain `mode`
     /// trips clippy's unused-variable lint on the Windows job.
-    fn atomic_write_mode(&self, name: &str, bytes: &[u8], _mode: Option<u32>) -> Result<()> {
+    /// `_private` is the same story in reverse: on Windows it applies
+    /// the current-user-only ACL to the temp file before any secret
+    /// bytes are written (the rename preserves the file's own security
+    /// descriptor, so the destination inherits the restriction); on
+    /// Unix the mode above already covers it and the flag is unused.
+    fn atomic_write_mode(
+        &self,
+        name: &str,
+        bytes: &[u8],
+        _mode: Option<u32>,
+        _private: bool,
+    ) -> Result<()> {
         use std::io::Write as _;
         self.ensure_dir()?;
         // Uniqueness: pid + ms + random + a process-wide counter.
@@ -192,6 +261,24 @@ impl Store {
             if let Some(m) = _mode {
                 use std::os::unix::fs::PermissionsExt;
                 f.set_permissions(fs::Permissions::from_mode(m))?;
+            }
+            #[cfg(windows)]
+            if _private {
+                // Apply the ACL to the temp file BEFORE any secret
+                // bytes are written (Phase 2, #5): the rename
+                // preserves the file's own security descriptor, so
+                // the destination inherits the restriction and the
+                // secret is never briefly world-readable. A failure
+                // is logged loudly and the write continues — losing
+                // the identity key or the history over an ACL quirk
+                // (e.g. a data dir on a FAT volume, which has no
+                // ACLs) would be worse than a loose ACL, but it must
+                // never fail silently.
+                if let Err(e) = crate::acl::restrict_to_current_user(&tmp) {
+                    crate::diag(format!(
+                        "MacWinSync: WARNING failed to restrict {name} to the current user: {e}"
+                    ));
+                }
             }
             f.write_all(bytes)?;
             f.sync_all()?;
@@ -227,9 +314,12 @@ impl Store {
         }
     }
 
+    /// Save the clipboard history (Phase 2, Issue #5: a private
+    /// write — 0600 on Unix, current-user-only ACL on Windows —
+    /// because history holds clipboard contents, passwords included).
     pub fn save_history(&self, entries: &[crate::history::HistoryEntry]) -> Result<()> {
         let bytes = serde_json::to_vec(entries)?;
-        self.atomic_write("history.json", &bytes)
+        self.atomic_write_private("history.json", &bytes)
     }
 
     /// Load the device record, or create + persist a fresh one.
@@ -353,6 +443,9 @@ impl Store {
     /// Both files are written atomically (finding 8); on load the key is
     /// validated against the cert — a corrupt or mismatched pair is
     /// regenerated loudly instead of silently breaking every pairing.
+    /// The key is a private write (Phase 2, Issue #5): 0600 on Unix,
+    /// current-user-only ACL on Windows. The cert is public by
+    /// design and keeps the plain write.
     pub fn identity_or_create(&self, name: &str) -> Result<crate::device::DeviceIdentity> {
         let cert_path = self.dir.join("identity.pem");
         let key_path = self.dir.join("identity_key.pem");
@@ -365,8 +458,8 @@ impl Store {
             crate::diag("MacWinSync: stored identity is corrupt/mismatched; regenerating");
         }
         let identity = crate::device::DeviceIdentity::generate(name)?;
-        self.atomic_write_mode("identity.pem", identity.cert_pem.as_bytes(), None)?;
-        self.atomic_write_mode("identity_key.pem", identity.key_pem.as_bytes(), Some(0o600))?;
+        self.atomic_write_mode("identity.pem", identity.cert_pem.as_bytes(), None, false)?;
+        self.atomic_write_private("identity_key.pem", identity.key_pem.as_bytes())?;
         // Keep device.json id in sync with the identity id.
         let rec = DeviceRecord {
             id: identity.id.clone(),
@@ -638,7 +731,101 @@ mod tests {
         let b = s.identity_or_create("TestMac").unwrap();
         assert_eq!(a.id, b.id);
         assert_eq!(a.cert_pem, b.cert_pem);
+        // The private key bytes must be preserved across loads: any
+        // key migration that regenerated the key would break every
+        // pairing (Phase 2, #5 — the keychain follow-up must pass
+        // this same property).
+        assert_eq!(a.key_pem, b.key_pem);
         assert!(!a.fingerprint().unwrap().is_empty());
+    }
+
+    #[test]
+    fn history_settings_defaults_do_not_change_behaviour_except_filter() {
+        // Fresh defaults: recording on, no expiry — the pre-#5
+        // behaviour. The one intentional change is the secret filter,
+        // on by default (documented in the struct docs + PR).
+        let s = SyncSettings::default();
+        assert!(!s.history_paused);
+        assert!(s.history_filter_secrets);
+        assert_eq!(s.history_retention_hours, 0);
+        assert_eq!(s.history_max_age_ms(), None);
+        // 24 h retention is 86_400_000 ms.
+        let day = SyncSettings {
+            history_retention_hours: 24,
+            ..SyncSettings::default()
+        };
+        assert_eq!(day.history_max_age_ms(), Some(24 * 3_600_000));
+    }
+
+    #[test]
+    fn history_settings_old_json_without_new_fields_loads() {
+        // A settings.json written before #5 has none of the history
+        // fields: it must load, and the secret filter must come out
+        // ON (the serde default), matching SyncSettings::default() —
+        // not false, which is what `#[serde(default)]` on a bool
+        // would give.
+        let (dir, s) = tmp_store();
+        std::fs::write(dir.path().join("settings.json"), r#"{"auto_start":true}"#).unwrap();
+        let loaded = s.load_settings().unwrap();
+        assert!(loaded.auto_start);
+        assert!(!loaded.history_paused);
+        assert!(loaded.history_filter_secrets);
+        assert_eq!(loaded.history_retention_hours, 0);
+        // A bare `{}` (no settings at all) behaves the same.
+        std::fs::write(dir.path().join("settings.json"), r#"{}"#).unwrap();
+        assert_eq!(s.load_settings().unwrap(), SyncSettings::default());
+    }
+
+    #[test]
+    fn history_settings_explicit_values_round_trip() {
+        let (_d, s) = tmp_store();
+        let want = SyncSettings {
+            sync_folder: None,
+            auto_start: false,
+            history_paused: true,
+            history_filter_secrets: false,
+            history_retention_hours: 24,
+        };
+        s.save_settings(&want).unwrap();
+        assert_eq!(s.load_settings().unwrap(), want);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn private_files_are_0600_on_unix() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_d, s) = tmp_store();
+        // The identity key: 0600, and the cert stays world-readable
+        // (it is public by design).
+        let _id = s.identity_or_create("TestMac").unwrap();
+        let key_mode = std::fs::metadata(s.dir().join("identity_key.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(key_mode, 0o600);
+        let cert_mode = std::fs::metadata(s.dir().join("identity.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_ne!(cert_mode, 0o600);
+        // History: 0600 too (Phase 2, #5 — it holds clipboard
+        // contents). The mode survives a rewrite: the restriction
+        // is applied to the temp file before the rename, every time.
+        let entries = vec![crate::history::HistoryEntry::text(
+            "hello",
+            crate::history::HistorySource::Local,
+            1000,
+        )];
+        s.save_history(&entries).unwrap();
+        s.save_history(&entries).unwrap();
+        let hist_mode = std::fs::metadata(s.dir().join("history.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(hist_mode, 0o600);
     }
 
     #[test]

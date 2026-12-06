@@ -207,6 +207,22 @@ async function refresh() {
     el('auto_start_state').textContent = autoStart.value ? 'On' : 'Off';
     el('toggle_autostart').textContent =
       autoStart.value ? 'Disable auto-start' : 'Enable auto-start';
+    // History privacy (Phase 2, Issue #5): settings + the
+    // suspected-secret drop count since start, from get_status.
+    // Don't clobber the retention field while the user is typing.
+    el('history_paused').checked = !!s.history_paused;
+    el('history_filter_secrets').checked = !!s.history_filter_secrets;
+    const retentionIn = el('history_retention_hours');
+    if (document.activeElement !== retentionIn) {
+      retentionIn.value = String(s.history_retention_hours ?? 0);
+    }
+    const dropped = s.history_secret_dropped ?? 0;
+    el('history_privacy_state').textContent =
+      (s.history_paused ? 'History recording is paused. ' : '') +
+      (dropped > 0
+        ? dropped + (dropped === 1 ? ' suspected secret was' : ' suspected secrets were') +
+          ' not recorded since start.'
+        : 'No suspected secrets dropped since start.');
     // File logging (Phase 0, Issue #3): when the log file could not
     // be opened, say so — otherwise the empty log path looks like
     // "no logs yet" and a user has no way to know diagnostics are
@@ -426,6 +442,43 @@ el('clear_history').onclick = async () => {
     el('history_result').textContent = 'History cleared.';
   } catch (e) { /* best-effort */ }
   refreshHistory();
+};
+// History privacy (Phase 2, Issue #5): the three settings behind the
+// history card. Each writes settings.json through the backend; the
+// 1 s status poll renders the stored value back into the controls.
+el('history_paused').onchange = async () => {
+  if (!invoke) return;
+  const out = el('history_privacy_result');
+  try {
+    const paused = await invoke('set_history_paused', { paused: el('history_paused').checked });
+    out.textContent = paused
+      ? 'History recording paused: new clips will not be saved.'
+      : 'History recording resumed.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
+};
+el('history_filter_secrets').onchange = async () => {
+  if (!invoke) return;
+  const out = el('history_privacy_result');
+  try {
+    const enabled = await invoke('set_history_filter_secrets', { enabled: el('history_filter_secrets').checked });
+    out.textContent = enabled
+      ? 'Secret filter on: suspected passwords/tokens will not be recorded.'
+      : 'Secret filter off: suspected passwords/tokens will be recorded.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
+};
+el('history_retention_hours').onchange = async () => {
+  if (!invoke) return;
+  const out = el('history_privacy_result');
+  const hours = Math.max(0, Math.floor(Number(el('history_retention_hours').value) || 0));
+  try {
+    await invoke('set_history_retention_hours', { hours });
+    out.textContent = hours === 0
+      ? 'History retention: entries never expire.'
+      : 'History retention: entries older than ' + hours + 'h will expire.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
 };
 refreshHistory();
 function scheduleHistory() { setTimeout(async () => { await refreshHistory(); scheduleHistory(); }, 2000); }
