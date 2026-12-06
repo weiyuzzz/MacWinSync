@@ -4,8 +4,8 @@
 
 use crate::consts::MAX_PAIRING_FAILURES;
 use crate::consts::MAX_SYNC_CONNECTIONS;
+use crate::dial::remember_peer_addr;
 use crate::logger::lock_or_recover;
-use crate::remember_peer_addr;
 use crate::state::AppState;
 use crate::util::short_id;
 use macwinsync_core::crypto::PairingCode;

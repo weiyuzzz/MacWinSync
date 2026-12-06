@@ -58,6 +58,8 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
       - name: Lint desktop
         run: cargo clippy -p macwinsync-desktop --locked -- -D warnings
+      - name: Test desktop
+        run: cargo test -p macwinsync-desktop --locked
       - name: Build universal app
         run: |
           cd apps/desktop
@@ -80,6 +82,8 @@ jobs:
         run: cargo install tauri-cli --version "^2" --locked
       - name: Lint desktop
         run: cargo clippy -p macwinsync-desktop --locked -- -D warnings
+      - name: Test desktop
+        run: cargo test -p macwinsync-desktop --locked
       - name: Build app
         run: |
           cd apps/desktop

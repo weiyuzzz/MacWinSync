@@ -3,7 +3,7 @@
 //! the manifest so missed transfers and deletes converge.
 
 use crate::logger::lock_or_recover;
-use crate::send_file_to_peer;
+use crate::sender::send_file_to_peer;
 use crate::state::AppState;
 use macwinsync_core::filesync::{scan_dir, LocalChange};
 use macwinsync_core::protocol::{Envelope, FileEntry};

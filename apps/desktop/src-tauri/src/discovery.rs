@@ -2,10 +2,10 @@
 //! the reachability probe loop, and wake / network-change recovery
 //! (Phase 1, #1/#2).
 
-use crate::connect_to_peer;
 use crate::consts::RECONNECTING_WINDOW_MS;
+use crate::dial::connect_to_peer;
+use crate::dial::remember_peer_addr;
 use crate::logger::lock_or_recover;
-use crate::remember_peer_addr;
 use crate::state::AppState;
 use macwinsync_core::device::DeviceIdentity;
 use macwinsync_core::discovery::{
