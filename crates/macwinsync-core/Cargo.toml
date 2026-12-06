@@ -19,7 +19,7 @@ rand.workspace = true
 uuid.workspace = true
 dirs = "6"
 rcgen = "0.14"
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 rustls-pemfile = "2"
 rustls-webpki = "0.103"
 hostname = "0.4"

@@ -71,6 +71,28 @@ fn enable_keepalive(stream: &TcpStream) {
     }
 }
 
+/// TLS versions offered on every config in this module (Issue
+/// #17): TLS 1.3 only. The `tls12` rustls feature is off, so a peer
+/// that offers only TLS 1.2 cannot complete a handshake with this
+/// build at all — the rejection surfaces as a `ProtocolVersion`
+/// alert, which the dialer logs with a TLS 1.3 hint (see
+/// `connect_to_peer` / `connect_and_register` in the desktop app).
+/// No released MacWinSync build speaks TLS 1.2 only (v0.4.2 already
+/// negotiates TLS 1.3), so this only breaks interop with a peer
+/// that was built TLS-1.2-only.
+pub const TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+/// Deterministic dial tie-break (Issue #12): when two peers discover
+/// each other at the same moment, exactly one of them dials — the one
+/// with the larger device id. Device ids are UUID strings, so a plain
+/// lexicographic comparison is deterministic on both sides with no
+/// clock or randomness involved. The smaller peer only listens.
+/// Equal ids (a duplicated identity) never dial: the same device
+/// must not connect to itself.
+pub fn is_designated_dialer(local_id: &str, peer_id: &str) -> bool {
+    local_id > peer_id
+}
+
 // ---------------------------------------------------------------------------
 // TOFU verifiers (pairing only): accept any parseable certificate, but
 // still verify its handshake signature with webpki, so the peer must hold
@@ -198,7 +220,7 @@ impl ClientCertVerifier for AcceptAnyClientVerifier {
 pub fn build_tofu_server_config(
     identity: &crate::device::DeviceIdentity,
 ) -> Result<rustls::ServerConfig> {
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS_VERSIONS)
         .with_client_cert_verifier(Arc::new(AcceptAnyClientVerifier))
         .with_single_cert(
             vec![cert_der(&identity.cert_pem)?],
@@ -212,7 +234,7 @@ pub fn build_tofu_server_config(
 pub fn build_tofu_client_config(
     identity: &crate::device::DeviceIdentity,
 ) -> Result<rustls::ClientConfig> {
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = rustls::ClientConfig::builder_with_protocol_versions(TLS_VERSIONS)
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAnyServerVerifier))
         .with_client_auth_cert(
@@ -253,7 +275,7 @@ fn cert_der(pem: &str) -> Result<CertificateDer<'static>> {
 pub fn build_validation_server_config(
     identity: &crate::device::DeviceIdentity,
 ) -> Result<rustls::ServerConfig> {
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS_VERSIONS)
         .with_no_client_auth()
         .with_single_cert(
             vec![cert_der(&identity.cert_pem)?],
@@ -272,7 +294,7 @@ pub fn build_server_config(
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(store))
         .build()
         .map_err(|e| err(format!("client verifier build failed: {e}")))?;
-    let cfg = rustls::ServerConfig::builder()
+    let cfg = rustls::ServerConfig::builder_with_protocol_versions(TLS_VERSIONS)
         .with_client_cert_verifier(verifier)
         .with_single_cert(
             vec![cert_der(&identity.cert_pem)?],
@@ -288,7 +310,7 @@ pub fn build_client_config(
     pinned_pems: &[&str],
 ) -> Result<rustls::ClientConfig> {
     let store = root_store_from_pems(pinned_pems)?;
-    let cfg = rustls::ClientConfig::builder()
+    let cfg = rustls::ClientConfig::builder_with_protocol_versions(TLS_VERSIONS)
         .with_root_certificates(store)
         .with_client_auth_cert(
             vec![cert_der(&identity.cert_pem)?],
@@ -606,12 +628,113 @@ mod tests {
     use super::*;
     use crate::device::DeviceIdentity;
     use crate::protocol::MessageType;
+    use rustls::Connection as _;
 
     fn identities() -> (DeviceIdentity, DeviceIdentity) {
         (
             DeviceIdentity::generate("MacA").unwrap(),
             DeviceIdentity::generate("WinB").unwrap(),
         )
+    }
+
+    #[test]
+    fn designated_dialer_is_the_larger_device_id() {
+        // Issue #12: the larger id dials, the smaller only listens.
+        // UUID strings compare lexicographically — deterministic on
+        // both sides with no clock or randomness involved.
+        let a = "11111111-1111-1111-1111-111111111111";
+        let b = "22222222-2222-2222-2222-222222222222";
+        assert!(is_designated_dialer(b, a));
+        assert!(!is_designated_dialer(a, b));
+        // Equal ids (a duplicated identity) never dial: the same
+        // device must not connect to itself.
+        assert!(!is_designated_dialer(a, a));
+    }
+
+    /// A minimal TLS 1.2 ClientHello, hand-built: legacy_version
+    /// 0x0303 with no supported_versions extension (a TLS 1.2-only
+    /// client never sends one). It carries the signature_algorithms
+    /// + supported_groups extensions a real client sends, so the
+    /// server gets far enough to judge the version itself instead of
+    /// rejecting the hello for a missing extension.
+    fn tls12_client_hello_bytes() -> Vec<u8> {
+        let mut body: Vec<u8> = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]); // legacy_version: TLS 1.2
+        body.extend_from_slice(&[0xAB; 32]); // random
+        body.push(0x00); // session id length
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // TLS_AES_128_GCM_SHA256
+        body.extend_from_slice(&[0x01, 0x00]); // compression: null
+        let mut exts: Vec<u8> = Vec::new();
+        // signature_algorithms (13): ecdsa_secp256r1_sha256 + ed25519.
+        exts.extend_from_slice(&[0x00, 0x0d, 0x00, 0x06, 0x00, 0x04, 0x04, 0x03, 0x08, 0x07]);
+        // supported_groups (10): secp256r1 + x25519.
+        exts.extend_from_slice(&[0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x17, 0x00, 0x1d]);
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&exts);
+        let mut msg: Vec<u8> = Vec::new();
+        msg.push(0x01); // ClientHello
+        let len = body.len() as u32;
+        msg.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        msg.extend_from_slice(&body);
+        let mut rec: Vec<u8> = Vec::new();
+        rec.extend_from_slice(&[0x16, 0x03, 0x01]); // handshake record
+        rec.extend_from_slice(&(msg.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&msg);
+        rec
+    }
+
+    #[test]
+    fn tls12_client_hello_is_rejected() {
+        // Issue #17: a peer offering only TLS 1.2 must fail the
+        // handshake. The `tls12` feature is off, so the TLS12
+        // version constant does not even exist to build a TLS 1.2
+        // client config with — the rejection is tested on the wire
+        // bytes instead.
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let mut conn = rustls::ServerConnection::new(server_cfg).unwrap();
+        let hello = tls12_client_hello_bytes();
+        conn.read_tls(&mut std::io::Cursor::new(hello)).unwrap();
+        let result = conn.process_new_packets();
+        // rustls demands the supported_versions extension, which
+        // only a TLS 1.3-capable client sends — a TLS 1.2-only hello
+        // fails here, on the version, not on some other detail.
+        let err = result.expect_err("TLS 1.2 ClientHello must be rejected");
+        assert!(
+            format!("{err:?}").contains("SupportedVersionsExtensionRequired"),
+            "TLS 1.2 hello must fail on the version, not something else: {err:?}"
+        );
+    }
+
+    #[test]
+    fn tls13_is_the_negotiated_version() {
+        // Issue #17: a real handshake over the loopback path
+        // negotiates TLS 1.3, not 1.2.
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).expect("server config"));
+        let client_cfg = Arc::new(build_client_config(&a, &[&b.cert_pem]).expect("client config"));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut stream = accept_tls(&listener, server_cfg).unwrap();
+            let env = recv_envelope(&mut stream).unwrap().unwrap();
+            assert_eq!(env.msg_type, MessageType::Ping);
+            assert_eq!(
+                stream.conn.protocol_version(),
+                Some(rustls::version::TLS13.version),
+                "server side must negotiate TLS 1.3"
+            );
+        });
+        let mut client = connect_tls(&addr, client_cfg).unwrap();
+        let ping = Envelope::ping(&a.id, 1, crate::now_ms());
+        send_envelope(&mut client, &ping).unwrap();
+        assert_eq!(
+            client.conn.protocol_version(),
+            Some(rustls::version::TLS13.version),
+            "client side must negotiate TLS 1.3"
+        );
+        drop(client);
+        server.join().unwrap();
     }
 
     #[test]

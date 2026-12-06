@@ -19,7 +19,8 @@ base64 = "0.22"
 arboard = "3.6"
 # Same spec as macwinsync-core: main.rs names rustls::ClientConfig /
 # rustls::ServerConfig in signatures, so it must be a direct dep here.
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
+# TLS 1.3 only (Issue #17): no `tls12` feature, same as core.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging"] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Native folder picker for the sync-folder setting (Browse button).
 tauri-plugin-dialog = "2"

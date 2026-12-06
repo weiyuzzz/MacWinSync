@@ -40,6 +40,14 @@ directly in tests — it talks to the `Clipboard` trait.
   X.509 certificate at first run (rcgen, **ECDSA P-256** — `KeyPair::generate()`
   defaults to P-256, not Ed25519 — CN = device id) and stores cert +
   private key in its local data dir.
+- **TLS 1.3 only (Issue #17).** Every config is built with
+  `builder_with_protocol_versions(&[&TLS13])` and the rustls `tls12`
+  feature is off, so a peer that offers only TLS 1.2 cannot complete
+  a handshake — the dialler logs the `ProtocolVersion` alert with a
+  TLS 1.3 hint instead of failing silently. No released MacWinSync
+  build speaks TLS 1.2 only (v0.4.2 already negotiates TLS 1.3), so
+  this only breaks interop with a peer that was built TLS-1.2-only.
+  Minimum version for interop is TLS 1.3.
 - **Fingerprint pinning, not a CA.** Fingerprint = SHA-256 of the DER cert.
   The sync channel uses **standard rustls/webpki verification with the
   pinned self-signed certs as trust anchors** — there is no custom
@@ -144,6 +152,10 @@ by the sync engine with a warning, not synced).
   them. A stuck peer stalls only its own queue; delivery to healthy
   peers is never blocked behind it. Envelopes go to **all**
   paired-and-discovered peers, not just the first.
+  Dialling runs on a per-peer thread (Issue #12), so one peer's
+  3 s-per-address dial never blocks the worker or other peers'
+  clipboard; only the larger device id dials (deterministic
+  tie-break), the smaller only listens.
 - **Pause:** a paused engine neither sends nor applies; local changes
   made while paused are not retroactively sent (documented behaviour).
 
@@ -915,14 +927,17 @@ before this change cannot parse the new object form — it would
 read `paired.json` as empty. Forward-only, like every other
 format change in this file.
 
-### What this does NOT cover (Issue #14 stays open)
+### What this does NOT cover (Issue #14 fixed in Phase 2)
 
 `primary_local_ip()` still picks the default-route interface via
-a UDP connect to 8.8.8.8. Offline LANs and VPN-takeover routing
-still fall back to addr-auto, and the dial side still relies on
-`sort_addresses` to try LAN first. Re-registration makes a Wi-Fi
-switch / DHCP renewal recover without a restart, but the
-8.8.8.8 dependency itself is untouched.
+a UDP connect to 8.8.8.8 — but it is now only a ranking hint and
+the status display, not the advertised set (Phase 2, Issue #14:
+all ranked local IPv4 candidates are advertised, so offline LANs
+and VPN-takeover routing no longer lose the LAN address). The dial
+side still relies on `sort_addresses` to try LAN first.
+Re-registration makes a Wi-Fi switch / DHCP renewal recover
+without a restart, and the 8.8.8.8 dependency itself is untouched
+for the hint.
 
 ## Phase 1b — heartbeat ACK + TCP keepalive + exponential backoff (Issues #6/#7/#8, 2026-12-07)
 
@@ -1203,3 +1218,105 @@ transfers, from 0, as before. A fresh `FileRequest` (offset 0) is
 byte-identical to the pre-resume form. An old receiver never asks
 for an offset, so a new sender never sends one a nonzero offset to
 it.
+
+## Phase 2 — deterministic dial, Tailscale detection, interface ranking, TLS 1.3-only (Issues #12/#13/#14/#17, 2026-12-07)
+
+### Deterministic dial tie-break + per-peer dial threads (Issue #12)
+
+When two peers discover each other at the same moment, exactly one
+of them dials: the one with the larger device id
+(`transport::is_designated_dialer`, pure and tested — UUID strings
+compare lexicographically, so the rule is deterministic on both
+sides with no clock or randomness). The smaller peer only listens;
+equal ids (a duplicated identity) never dial. `register_conn`
+first-wins stays as the backstop for old peers that dial
+unconditionally — a duplicate from one is dropped exactly as
+before, with no redial loop (the loser backs off like any other
+failed dial).
+
+Dialling moved off the sender worker onto a per-peer thread
+(`connect_and_register` runs there and reports a `DialOutcome`
+over a channel; the worker never blocks on a dial). One peer's
+3 s-per-address dial no longer delays other peers' clipboard:
+envelopes stay queued and the worker moves on. Only a `Failed`
+outcome records backoff and evicts the discovered peer (stale
+address); `NotDialer` is not a failure. The 16-connection cap is
+unchanged, but the reservation is now atomic: `fetch_add` first
+and release on the spot when the slot is not ours, mirroring
+`spawn_tls_server` — the old load-then-add could overshoot the cap
+when several dialer threads raced. The reader thread still owns
+the −1 on exit for both directions.
+
+### Tailscale detection via the daemon, not interface names (Issue #13)
+
+`tailscale_ip()` now asks the daemon first: `tailscale status
+--json` (tried at `tailscale` on PATH, the macOS app bundle
+`/Applications/Tailscale.app/Contents/MacOS/Tailscale`, Homebrew,
+`/usr/local/bin`, and the Windows install dir), parsed by
+`tailscale_ip_from_status_json` (`Self.TailscaleIPs`, first IPv4
+in 100.64/10). The result is cached for 30 s — the network
+watcher calls `advertise_addresses()` every 5 s and must not
+spawn a process on every tick — and the run is bounded to 2 s, so
+a wedged daemon cannot stall discovery. The CLI runs only when a
+CGNAT-shaped address exists on some interface at all; with no
+100.64/10 address anywhere, Tailscale is skipped outright.
+
+Only when the CLI is unavailable does it fall back to the
+interface-name heuristic (`pick_tailscale_ip`), and that heuristic
+no longer accepts macOS `utun*`: `utun*` is the generic tunnel
+interface, so a company VPN's 100.64/10 address on `utun5` used to
+be misidentified as a tailnet address and broadcast to peers. Now
+only an interface literally named *tailscale* qualifies. When
+Tailscale is absent, discovery is unchanged (LAN-only is the
+common case) — the fallback is logged, at most once per 30 s.
+
+### Interface ranking: advertise every local IPv4 candidate (Issue #14)
+
+`advertise_addresses()` no longer advertises only the
+default-route address: it advertises every ranked local IPv4
+candidate (`rank_local_ipv4`, pure and tested) plus the Tailscale
+address when one exists. Order: the default-route (primary)
+address first when it is not on a tunnel/virtual interface, then
+other RFC1918 LAN addresses on real interfaces, then other IPv4,
+then anything on a tunnel/virtual interface (VPN tunnels
+`utun*`/`tun*`/`tap*`/`ppp*`/`wg*`/`*vpn*`, container/VM bridges
+`docker*`/`br-*`/`veth*`/`virbr*`); a numeric tiebreak keeps the
+order deterministic. Loopback, IPv6, and CGNAT never appear here —
+the tailnet address comes from `tailscale_ip()`.
+
+Effect: on a purely offline LAN (no gateway, `primary_local_ip()`
+is `None`) the Wi-Fi address is still advertised; when a VPN
+takes the default route the LAN address outranks the VPN address
+instead of the peer dialling a dead end first. `primary_local_ip()`
+survives as the ranking hint and the status display. The Phase 1
+(#2) network-change re-registration is untouched:
+`addresses_changed` still compares the advertised set, so an
+address appearing, vanishing, or changing still triggers a
+re-announce. Residual: a VPN adapter with a non-tunnel-like name
+(e.g. Windows "Ethernet 2") can still outrank the LAN address
+when it also holds the default route — the LAN address is still
+broadcast and tried second, costing one 3 s dial timeout.
+
+### TLS 1.3 only (Issue #17)
+
+See the Transport & security section: every config is built with
+`builder_with_protocol_versions(&[&TLS13])`, the rustls `tls12`
+feature is off in both crates, and a TLS 1.2-only hello is
+rejected (`SupportedVersionsExtensionRequired`, covered by a
+wire-bytes unit test; a real handshake negotiates TLS 1.3, also
+tested). A Hello-send failure is now logged with a TLS 1.3 hint
+when the peer only speaks TLS 1.2 — before this fix that failure
+was silent (the TCP connect had already succeeded, so the
+handshake only runs on the first write).
+
+### Compatibility
+
+No wire version bump (`v` stays 1) and no new capability bit.
+Mixed-version behaviour: a new peer and a v0.4.2 peer still
+connect — v0.4.2 already negotiates TLS 1.3, and its
+unconditional dial loses the first-wins race cleanly against a
+new peer's designated dial (or wins it; either way one connection
+survives). A peer that offers only TLS 1.2 (no released
+MacWinSync build does) can no longer connect at all. The
+advertised set is a superset of the old one, so old peers just
+try more addresses in an order they already sort.

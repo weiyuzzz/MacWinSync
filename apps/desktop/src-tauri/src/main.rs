@@ -768,6 +768,14 @@ impl AppState {
     /// connection (e.g. both sides dialled at the same moment) is
     /// dropped by the caller. Marks the peer live and refreshes
     /// last-seen on success.
+    ///
+    /// First-wins is the backstop, not the plan: the deterministic
+    /// tie-break in `connect_and_register` (Issue #12 — only the
+    /// larger device id dials) normally prevents a second connection
+    /// from existing at all. A duplicate can still arrive from an
+    /// old peer that dials unconditionally; first-wins drops it
+    /// exactly as before, with no redial loop (the loser backs off
+    /// like any other failed dial).
     fn register_conn(&self, peer_id: &str, conn: SharedConn) -> bool {
         {
             let mut conns = lock_or_recover(&self.conns, "conns", &self.file_logger);
@@ -3048,6 +3056,14 @@ fn spawn_sender_worker(
         // log once per peer, not once per envelope.
         let mut bulk_drop_warned: std::collections::HashSet<String> =
             std::collections::HashSet::new();
+        // Per-peer dial results (Issue #12): dialer threads report
+        // back here; the worker never blocks on a dial.
+        let (dial_tx, dial_rx) = std::sync::mpsc::channel::<(String, DialOutcome)>();
+        // Peers with a dial in flight — the worker skips them until
+        // the dialer thread reports back. Worker-local: only this
+        // thread touches it, so no lock is involved.
+        let mut dial_in_flight: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         // Set when the previous iteration pushed file bytes, so the next
         // one does not wait out `IDLE_WAIT` before draining again.
         let mut bulk_pending = false;
@@ -3187,6 +3203,24 @@ fn spawn_sender_worker(
                 backoffs.clear();
             }
             let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
+            // Drain per-peer dial results (Issue #12) before the
+            // per-peer send loop: only Failed records backoff and
+            // evicts the discovered peer (stale address — same as
+            // the old synchronous path). The backoff gate in the
+            // loop below stops the same peer being re-dialled in
+            // this very iteration. A successful dial leaves the
+            // connection in the map for the send loop, and
+            // NotDialer is not a failure at all.
+            while let Ok((peer_id, outcome)) = dial_rx.try_recv() {
+                dial_in_flight.remove(&peer_id);
+                if matches!(outcome, DialOutcome::Failed) {
+                    lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&peer_id);
+                    backoffs
+                        .entry(peer_id)
+                        .or_default()
+                        .record_failure(macwinsync_core::now_ms());
+                }
+            }
             // Heartbeat (B4): keep idle connections alive and prove
             // both directions still work. One Ping per peer every
             // HEARTBEAT_INTERVAL_MS, only when no Ping is already
@@ -3292,24 +3326,44 @@ fn spawn_sender_worker(
                 };
                 let conn = match state.get_conn(&peer_id) {
                     Some(c) => c,
-                    None => match connect_and_register(&state, &peer_id, &addrs) {
-                        Some(c) => c,
-                        // Lost a registration race? The winner is live.
-                        None => match state.get_conn(&peer_id) {
-                            Some(c) => c,
-                            None => {
-                                // Stale address? Drop it so the next attempt
-                                // retries after re-discovery (finding 12).
-                                lock_or_recover(&state.peers, "peers", &state.file_logger)
-                                    .remove(&peer_id);
-                                backoffs
-                                    .entry(peer_id.clone())
-                                    .or_default()
-                                    .record_failure(macwinsync_core::now_ms());
-                                continue;
-                            }
-                        },
-                    },
+                    None => {
+                        // Issue #12: dial on a per-peer thread, never
+                        // on this worker. One peer's 3 s-per-address
+                        // dial used to block every other peer's
+                        // clipboard; now the envelopes stay queued
+                        // and the worker moves on to the next peer.
+                        if dial_in_flight.contains(&peer_id) {
+                            continue;
+                        }
+                        // Tie-break: only the larger device id dials;
+                        // the smaller side waits for the inbound
+                        // connection instead of racing it.
+                        if !macwinsync_core::transport::is_designated_dialer(
+                            &state.identity.id,
+                            &peer_id,
+                        ) {
+                            continue;
+                        }
+                        dial_in_flight.insert(peer_id.clone());
+                        let dial_state = state.clone();
+                        let dial_addrs = addrs.clone();
+                        let dial_peer = peer_id.clone();
+                        let dial_tx = dial_tx.clone();
+                        std::thread::spawn(move || {
+                            // A panic must not leak the in-flight
+                            // entry (that peer would never be dialled
+                            // again): report it as Failed, so the
+                            // worker backs off and retries like any
+                            // other failed dial.
+                            let outcome =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    connect_and_register(&dial_state, &dial_peer, &dial_addrs)
+                                }))
+                                .unwrap_or(DialOutcome::Failed);
+                            let _ = dial_tx.send((dial_peer, outcome));
+                        });
+                        continue;
+                    }
                 };
                 // Priority first: clipboard drains fully (bounded).
                 let mut sent_any = false;
@@ -4315,24 +4369,60 @@ fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
     });
 }
 
-/// Dial a peer, say hello, and register the connection (first wins).
-/// Returns the registered connection, or None if the dial failed or
-/// another connection to this peer already exists.
+/// Result of one outbound dial attempt (Issue #12). The dialer
+/// thread reports this back to the sender worker over the dial
+/// channel; the worker never blocks on a dial.
+enum DialOutcome {
+    /// A connection was dialled, registered, and its reader started.
+    Connected,
+    /// A connection to this peer already exists (ours, or an inbound
+    /// one won the race) — nothing to retry.
+    AlreadyConnected,
+    /// Tie-break: the peer has the larger device id, so it dials and
+    /// we only listen — not a failure, no backoff, no peer eviction.
+    NotDialer,
+    /// Dial, Hello, or the connection cap failed — back off and
+    /// retry after re-discovery.
+    Failed,
+}
+
+/// Hint appended to a Hello-send failure when the peer's TLS
+/// handshake failed on the protocol version (Issue #17): a peer that
+/// only speaks TLS 1.2 cannot connect to this build, and rustls
+/// reports the rejection as a `ProtocolVersion` alert, so match that
+/// name. Anything else gets no hint — the raw error is already in
+/// the log line.
+fn tls_version_hint(err: &str) -> &'static str {
+    if err.contains("ProtocolVersion") || err.contains("protocol version") {
+        " (peer may only support TLS 1.2; this build requires TLS 1.3)"
+    } else {
+        ""
+    }
+}
+
+/// Dial a peer, say hello, and register the connection.
+/// Returns how the attempt ended (see `DialOutcome`).
 ///
 /// Outbound connections count in `sync_connections` exactly like
 /// accepted ones (v0.2.1): the cap check runs before dialling, the
 /// count goes up once registration wins, and the reader thread owns
 /// the decrement when the connection ends — same as the inbound path.
-fn connect_and_register(
-    state: &Arc<AppState>,
-    peer_id: &str,
-    addrs: &[SocketAddr],
-) -> Option<SharedConn> {
-    if let Some(c) = state.get_conn(peer_id) {
-        return Some(c);
+/// The reservation itself is atomic (Issue #12): the old
+/// load-then-add could overshoot the cap when several per-peer
+/// dialer threads raced; `fetch_add` first and release on the spot
+/// when the slot is not ours, mirroring `spawn_tls_server`.
+fn connect_and_register(state: &Arc<AppState>, peer_id: &str, addrs: &[SocketAddr]) -> DialOutcome {
+    if state.get_conn(peer_id).is_some() {
+        return DialOutcome::AlreadyConnected;
+    }
+    // Deterministic tie-break (Issue #12): only the larger device id
+    // dials. The smaller side waits for the inbound connection — it
+    // must not record a failure for a dial it deliberately skipped.
+    if !macwinsync_core::transport::is_designated_dialer(&state.identity.id, peer_id) {
+        return DialOutcome::NotDialer;
     }
     if state.sync_connections.load(Ordering::SeqCst) >= MAX_SYNC_CONNECTIONS {
-        return None;
+        return DialOutcome::Failed;
     }
     // The trust store is read only when actually connecting, not on
     // every 200 ms loop iteration.
@@ -4342,10 +4432,13 @@ fn connect_and_register(
         Ok(c) => Arc::new(c),
         Err(e) => {
             state.push_log("warn", format!("client TLS config failed: {e}"));
-            return None;
+            return DialOutcome::Failed;
         }
     };
-    let (mut stream, ok_addr) = connect_to_peer(state, &config, addrs)?;
+    let (mut stream, ok_addr) = match connect_to_peer(state, &config, addrs) {
+        Some(t) => t,
+        None => return DialOutcome::Failed,
+    };
     // Short read timeout: the reader thread polls under the connection
     // lock, and the sender worker must never wait long to write.
     let _ = stream.get_ref().set_read_timeout(Some(READ_POLL_TIMEOUT));
@@ -4359,8 +4452,21 @@ fn connect_and_register(
         macwinsync_core::now_ms(),
         CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
     );
-    if send_envelope(&mut stream, &hello).is_err() {
-        return None;
+    if let Err(e) = send_envelope(&mut stream, &hello) {
+        // Issue #17: a TLS handshake failure lands here — the TCP
+        // connect already succeeded, so the handshake only runs on
+        // this first write. Before this fix the failure was silent
+        // (None, backoff, no trace at all); now it is logged, with
+        // a version hint when the peer only speaks TLS 1.2.
+        state.push_log(
+            "warn",
+            format!(
+                "hello to {} failed: {e}{}",
+                short_id(peer_id),
+                tls_version_hint(&e.to_string())
+            ),
+        );
+        return DialOutcome::Failed;
     }
     // Activity (B4): the Hello went out, the peer is alive.
     // Send-side, so it only counts until the peer proves it sends
@@ -4368,17 +4474,23 @@ fn connect_and_register(
     // field, which marks it in `peer_sends_heartbeat`).
     state.record_send_activity(peer_id);
     let shared: SharedConn = Arc::new(Mutex::new(Box::new(stream)));
-    if !state.register_conn(peer_id, shared.clone()) {
-        return None; // another connection won the race; drop ours
+    // Atomic cap reservation (see the fn docs): release immediately
+    // when the slot is not ours or registration loses the race.
+    if state.sync_connections.fetch_add(1, Ordering::SeqCst) >= MAX_SYNC_CONNECTIONS {
+        state.sync_connections.fetch_sub(1, Ordering::SeqCst);
+        return DialOutcome::Failed;
     }
-    state.sync_connections.fetch_add(1, Ordering::SeqCst);
+    if !state.register_conn(peer_id, shared.clone()) {
+        state.sync_connections.fetch_sub(1, Ordering::SeqCst);
+        return DialOutcome::AlreadyConnected; // another connection won the race; drop ours
+    }
     // v0.4.2: this peer just answered here — remember exactly this
     // address (Phase 1, #2: the old code stored the whole tried
     // list, dead addresses included) so a future start can dial it
     // without mDNS.
     remember_peer_addr(state, peer_id, &ok_addr);
     spawn_conn_reader(state.clone(), peer_id.to_string(), shared.clone());
-    Some(shared)
+    DialOutcome::Connected
 }
 
 /// Persist the address a peer was just reached at (v0.4.2, Phase 1 #2).
@@ -4874,5 +4986,18 @@ mod tests {
         let mutex = Mutex::new("hello".to_string());
         let guard = lock_or_recover(&mutex, "test", &logger);
         assert_eq!(*guard, "hello");
+    }
+
+    #[test]
+    fn tls_version_hint_names_tls12_only() {
+        // Issue #17: the rustls alert text carries the
+        // `ProtocolVersion` name; anything else gets no hint.
+        assert!(tls_version_hint("received fatal alert: ProtocolVersion").contains("TLS 1.2"));
+        assert!(tls_version_hint("received fatal alert: ProtocolVersion").contains("TLS 1.3"));
+        assert_eq!(
+            tls_version_hint("Connection reset by peer (os error 104)"),
+            ""
+        );
+        assert_eq!(tls_version_hint(""), "");
     }
 }
