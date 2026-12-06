@@ -7,6 +7,31 @@ on:
     branches: [main]
 
 jobs:
+  version-check:
+    name: Version consistency
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check versions agree
+        run: |
+          set -euo pipefail
+          VER=$(python3 -c "import json; print(json.load(open('apps/desktop/src-tauri/tauri.conf.json'))['version'])")
+          echo "tauri.conf.json: $VER"
+          grep -q "## Download (v$VER)" README.md \
+            || { echo "README Download section != $VER"; exit 1; }
+          grep -q "releases/tag/v$VER" README.md \
+            || { echo "README release link != $VER"; exit 1; }
+          grep -q "^- \*\*v$VER (latest release):\*\*" README.md \
+            || { echo "README latest-release bullet != $VER"; exit 1; }
+          grep -q "^# MacWinSync — DESIGN.md (v$VER)" DESIGN.md \
+            || { echo "DESIGN.md header != $VER"; exit 1; }
+          grep -q "^## \[$VER\]" CHANGELOG.md \
+            || { echo "CHANGELOG.md has no [$VER] entry"; exit 1; }
+          echo "versions agree: $VER"
+          # Note: the workspace Cargo.toml version (0.1.0) is deliberately
+          # NOT checked here — it is the Rust crates' own version, not the
+          # shipped app version (the status window reads tauri.conf.json).
+
   core-test:
     name: Core tests (Linux)
     runs-on: ubuntu-latest

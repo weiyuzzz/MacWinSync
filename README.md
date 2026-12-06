@@ -38,7 +38,7 @@ own Wi-Fi. No server, no cloud, no account.
   clipboard writes retry past transient collisions, App Nap no
   longer throttles the macOS clipboard poll, devices can be removed
   from the UI, and Windows builds never open a console window.
-- **v0.4.0 (latest release):** clipboard images sync like text
+- **v0.4.0:** clipboard images sync like text
   (screenshots, copied pictures — PNG, 2 MiB cap, only to peers
   that support it); **auto-start** at login (macOS LaunchAgent,
   Windows Run key, Linux autostart file — toggle in the status
@@ -46,19 +46,28 @@ own Wi-Fi. No server, no cloud, no account.
   **and** the Tailscale address, dialling LAN first; and a local
   **clipboard history** (100 entries, click one to copy it back —
   history never leaves the machine).
+- **v0.4.1:** macOS declares `_macwinsync._tcp` in
+  `NSBonjourServices`, so macOS 14+ no longer silently drops mDNS
+  and the Mac can be discovered and connected to; the default sync
+  folder moved out of TCC-guarded `~/Documents` to `~/MacWinSync`
+  on macOS. Releases are now built from the tag by CI.
+- **v0.4.2 (latest release):** paired peers' addresses are
+  remembered, so a blocked mDNS can no longer strand a pairing —
+  the app dials the last-known address instead of relying on
+  discovery alone. Details in [CHANGELOG.md](CHANGELOG.md).
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.4.0)
+## Download (v0.4.2)
 
 Latest release:
-[v0.4.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.4.0)
-— download the zips and unzip them (no GitHub login needed):
+[v0.4.2](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.4.2)
+— download the installer for your OS (no GitHub login needed):
 
-- **macOS:** `macwinsync-macos.zip` (~11 MB, universal `.dmg`, arm64 + x86_64)
-- **Windows:** `macwinsync-windows.zip` (~3.6 MB, NSIS `.exe` installer)
+- **macOS:** `MacWinSync_0.4.2_universal.dmg` (~13 MB, universal, arm64 + x86_64)
+- **Windows:** `MacWinSync_0.4.2_x64-setup.exe` (~3.7 MB, NSIS installer)
 
 macOS first launch: the app is unsigned, so Gatekeeper blocks the first
 open — right-click the app → **Open** → **Open**, once; afterwards it
