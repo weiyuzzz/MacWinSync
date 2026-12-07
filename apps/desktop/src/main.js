@@ -228,11 +228,11 @@ async function refresh() {
     if (document.activeElement !== retentionIn) {
       retentionIn.value = String(s.history_retention_hours ?? 0);
     }
-    const dropped = s.history_secret_dropped ?? 0;
+    const secretsDropped = s.history_secret_dropped ?? 0;
     el('history_privacy_state').textContent =
       (s.history_paused ? 'History recording is paused. ' : '') +
-      (dropped > 0
-        ? dropped + (dropped === 1 ? ' suspected secret was' : ' suspected secrets were') +
+      (secretsDropped > 0
+        ? secretsDropped + (secretsDropped === 1 ? ' suspected secret was' : ' suspected secrets were') +
           ' not recorded since start.'
         : 'No suspected secrets dropped since start.');
     // File logging (Phase 0, Issue #3): when the log file could not

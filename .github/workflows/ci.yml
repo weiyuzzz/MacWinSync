@@ -32,6 +32,18 @@ jobs:
           # NOT checked here — it is the Rust crates' own version, not the
           # shipped app version (the status window reads tauri.conf.json).
 
+  desktop-js-check:
+    name: Status window JS syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Regression guard for #33: refresh() once redeclared `const dropped`,
+      # which broke parsing of the whole status-window script. The Tauri
+      # build does not typecheck or syntax-check main.js, so this explicit
+      # check is the only CI gate that catches it.
+      - name: Check status window script parses
+        run: node --check apps/desktop/src/main.js
+
   core-test:
     name: Core tests (Linux)
     runs-on: ubuntu-latest
