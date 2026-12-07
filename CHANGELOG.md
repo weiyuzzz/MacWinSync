@@ -29,6 +29,17 @@ Changes on `main` after v0.4.2, not yet released.
 - File transfers on slow links no longer loop forever, and an interrupted
   transfer resumes across restarts instead of starting over
   (Issues #9, #10).
+- File transfers are budgeted per task instead of per queued chunk: a
+  large directory or a large file to a slow peer no longer drops
+  chunks mid-stream, a manifest over the 4 MiB frame limit is sent in
+  pages, sent files are distinguished from files the peer confirmed
+  saved, and clipboard latency behind file traffic is measurable in
+  the status window (Issues #36).
+- A frame that arrives in segments, or is interrupted by a read
+  timeout mid-frame, is restored instead of lost: the connection keeps
+  an incremental receive buffer, and idle polling, incomplete receive,
+  whole-frame timeout, and protocol errors are distinct outcomes
+  (Issue #37).
 - Simultaneous dials no longer race: dials use a deterministic tie-break,
   Tailscale addresses are detected, and dial candidates are ranked by
   interface (Issues #12, #13, #14).

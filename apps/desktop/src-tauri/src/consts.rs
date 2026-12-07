@@ -92,4 +92,27 @@ pub(crate) const OUTBOX_CAP: usize = 10;
 /// ~4,100 chunks; the cap bounds memory when a peer is offline, and
 /// a dropped chunk aborts cleanly at the receiver and retries on the
 /// next manifest exchange.
+///
+/// Since Round 2, #36 the bulk queue holds only file *control*
+/// envelopes (manifest pages, deletes, requests) — file data travels
+/// as transfer tasks (see `MAX_TASKS_PER_PEER`), so the queue no
+/// longer fills with chunks and a drop here can only delay a control
+/// envelope by one manifest cycle, never cut a transfer short.
 pub(crate) const BULK_CAP: usize = 8192;
+
+/// Outbound file-transfer tasks queued per peer (Round 2, #36). A
+/// task is metadata only (path + hash + offset, ~300 bytes), so
+/// 1024 tasks bound the queue to ~300 KiB per peer while still
+/// holding a whole large directory's worth of work — a 5000-file
+/// initial sync queues 1024 and the rest are re-driven by the
+/// manifest cycle, instead of the old 8192-envelope bulk queue
+/// dropping chunks mid-stream. Tasks beyond the cap are dropped
+/// with a warn (once per peer); the peer re-requests the file on
+/// the next manifest exchange.
+pub(crate) const MAX_TASKS_PER_PEER: usize = 1024;
+
+/// Clipboard queue wait (ms) above which the sender worker logs a
+/// warn (Round 2, #36): a paste that waited this long behind file
+/// traffic is worth noticing in the log, and the per-peer wait is
+/// shown in the status window so the delay is measurable.
+pub(crate) const CLIPBOARD_WAIT_WARN_MS: u64 = 1000;

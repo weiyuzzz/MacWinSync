@@ -959,6 +959,23 @@ pub struct FileEngine {
     pub conflicts: u64,
     /// The most recent conflict, for the status window.
     pub latest_conflict: Option<ConflictRecord>,
+    /// Partially received paged manifests, per peer id (Round 2,
+    /// #36): pages are accumulated here until the last one arrives,
+    /// and only the complete manifest is processed — a single page
+    /// must never be treated as the peer's whole manifest.
+    manifest_pages: HashMap<String, ManifestPages>,
+}
+
+/// Accumulation state for one peer's paged manifest (Round 2, #36).
+#[derive(Debug, Default)]
+struct ManifestPages {
+    /// Total page count the sender announced.
+    total: u32,
+    /// Next page index expected (pages arrive in order on one
+    /// connection).
+    next: u32,
+    /// Entries collected so far, in page order.
+    files: Vec<FileEntry>,
 }
 
 impl FileEngine {
@@ -978,6 +995,7 @@ impl FileEngine {
             recreated: std::collections::HashSet::new(),
             conflicts: 0,
             latest_conflict: None,
+            manifest_pages: HashMap::new(),
         }
     }
 
@@ -1008,6 +1026,10 @@ impl FileEngine {
         self.incoming.clear();
         self.agreed.clear();
         self.recreated.clear();
+        // A half-received paged manifest belongs to the old folder
+        // too (Round 2, #36): its entries must never complete
+        // against the new folder's manifest.
+        self.manifest_pages.clear();
     }
 
     /// Record that both sides now hold `entry` for its path (same
@@ -1396,6 +1418,71 @@ impl FileEngine {
         // tombstone newer -> DeleteRemote); nothing more to do here.
         self.remote.insert(peer_id.to_string(), remote);
         actions
+    }
+
+    /// Feed one page of a peer's manifest (Round 2, #36). Returns
+    /// `Some(actions)` once the manifest is complete — a single
+    /// page, or the last page of a multi-page manifest — and `None`
+    /// while more pages are still expected, so a partial manifest is
+    /// never processed as if it were whole. Pages arrive in order on
+    /// one connection; a page that arrives out of order (a stale
+    /// page from before a reconnect, or a page past the announced
+    /// total) drops the accumulation, and the next page 0 restarts
+    /// it — the sender re-sends the whole manifest every 60 s, so a
+    /// dropped accumulation always converges on the next cycle.
+    pub fn on_remote_manifest_page(
+        &mut self,
+        peer_id: &str,
+        files: Vec<FileEntry>,
+        page: u32,
+        pages: u32,
+    ) -> Option<Vec<RemoteAction>> {
+        if pages <= 1 {
+            self.manifest_pages.remove(peer_id);
+            return Some(self.on_remote_manifest(peer_id, files));
+        }
+        if page >= pages {
+            crate::diag(format!(
+                "ignoring manifest page {page} of {pages} from peer {peer_id}: past the announced total"
+            ));
+            self.manifest_pages.remove(peer_id);
+            return None;
+        }
+        if page == 0 {
+            self.manifest_pages.insert(
+                peer_id.to_string(),
+                ManifestPages {
+                    total: pages,
+                    next: 1,
+                    files,
+                },
+            );
+            return None;
+        }
+        let Some(acc) = self.manifest_pages.get_mut(peer_id) else {
+            // No accumulation in progress (page 0 was lost, or this
+            // is a retransmit after a reconnect): wait for a fresh
+            // page 0 instead of guessing where this page belongs.
+            crate::diag(format!(
+                "ignoring manifest page {page} of {pages} from peer {peer_id}: no page 0 seen"
+            ));
+            return None;
+        };
+        if page != acc.next || pages != acc.total {
+            crate::diag(format!(
+                "dropping paged manifest from peer {peer_id}: page {page} of {pages} arrived out of order (expected page {} of {})",
+                acc.next, acc.total
+            ));
+            self.manifest_pages.remove(peer_id);
+            return None;
+        }
+        acc.files.extend(files);
+        acc.next += 1;
+        if acc.next < acc.total {
+            return None;
+        }
+        let acc = self.manifest_pages.remove(peer_id).unwrap();
+        Some(self.on_remote_manifest(peer_id, acc.files))
     }
 
     /// A FileMeta arrived: decide whether to receive this file.
@@ -2005,6 +2092,117 @@ mod tests {
             ChunkDecision::Appended
         );
         eng.on_remote_done(peer, entry)
+    }
+
+    #[test]
+    fn paged_manifest_accumulates_until_the_last_page() {
+        // Round 2, #36: pages 0..n arrive in order; only the last
+        // page produces actions, and the actions cover the union of
+        // all pages — a single page is never treated as the peer's
+        // whole manifest.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        let a = entry_for("a.txt", b"aaa", 1000);
+        let b = entry_for("b.txt", b"bbb", 1000);
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        let actions = eng
+            .on_remote_manifest_page("peer", vec![b.clone()], 1, 2)
+            .expect("last page completes the manifest");
+        assert_eq!(
+            actions,
+            vec![
+                RemoteAction::Download("a.txt".to_string()),
+                RemoteAction::Download("b.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn paged_manifest_single_page_delegates() {
+        // pages <= 1 is a complete manifest, not a page: it is
+        // processed immediately, and any stale accumulation for the
+        // peer is dropped.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        let a = entry_for("a.txt", b"aaa", 1000);
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        let actions = eng
+            .on_remote_manifest_page("peer", vec![a.clone()], 0, 1)
+            .expect("a single-page manifest completes at once");
+        assert_eq!(actions, vec![RemoteAction::Download("a.txt".to_string())]);
+    }
+
+    #[test]
+    fn paged_manifest_out_of_order_page_drops_accumulation() {
+        // A page that arrives without its page 0, or out of order,
+        // drops the accumulation instead of guessing — the next page
+        // 0 restarts it, and the sender re-sends the whole manifest
+        // every 60 s.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        let a = entry_for("a.txt", b"aaa", 1000);
+        let b = entry_for("b.txt", b"bbb", 1000);
+        // Page 1 with no page 0: ignored, nothing accumulated.
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![b.clone()], 1, 2),
+            None
+        );
+        // Page 0, then page 0 again (a retransmit): the second page
+        // 0 restarts the accumulation.
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        // A page past the announced total drops the accumulation.
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![b.clone()], 2, 2),
+            None
+        );
+        // A fresh page 0 after the drop completes normally.
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        let actions = eng
+            .on_remote_manifest_page("peer", vec![b.clone()], 1, 2)
+            .expect("last page completes the manifest");
+        assert_eq!(
+            actions,
+            vec![
+                RemoteAction::Download("a.txt".to_string()),
+                RemoteAction::Download("b.txt".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn paged_manifest_accumulation_cleared_on_root_switch() {
+        // A half-received paged manifest belongs to the old folder:
+        // after set_root it must not complete against the new one.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        let a = entry_for("a.txt", b"aaa", 1000);
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 0, 2),
+            None
+        );
+        eng.set_root(tmp_root());
+        // The old page 1 is now orphaned (no page 0 seen under the
+        // new root): ignored, and nothing is downloaded.
+        assert_eq!(
+            eng.on_remote_manifest_page("peer", vec![a.clone()], 1, 2),
+            None
+        );
     }
 
     #[test]

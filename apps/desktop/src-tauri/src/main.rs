@@ -235,6 +235,11 @@ fn main() {
     // File sync channel (v0.2): the scanner and the reader threads
     // produce file envelopes; the sender worker consumes them.
     let (file_tx, file_rx) = std::sync::mpsc::channel::<(String, Envelope)>();
+    // File-transfer task channel (Round 2, #36): one task per file,
+    // worked by the sender worker on demand instead of one envelope
+    // per chunk.
+    let (file_task_tx, file_task_rx) =
+        std::sync::mpsc::channel::<crate::sender::FileTransferRequest>();
 
     // Keep a logger handle for the run-error path below: the
     // state's copy moves into the Tauri builder.
@@ -269,6 +274,11 @@ fn main() {
         file_engine: Mutex::new(file_engine),
         file_seq: AtomicU64::new(0),
         file_tx,
+        file_task_tx,
+        files_awaiting_save: Mutex::new(std::collections::HashSet::new()),
+        files_sent_total: AtomicU64::new(0),
+        files_saved_total: AtomicU64::new(0),
+        clipboard_wait_ms: Mutex::new(HashMap::new()),
         file_logger,
         peer_file_caps: Mutex::new(HashMap::new()),
         peer_image_caps: Mutex::new(HashMap::new()),
@@ -397,7 +407,7 @@ fn main() {
     }
 
     // Background: clipboard watcher -> sender worker -> TLS clients.
-    spawn_sync_loop(state.clone(), file_rx, sync_listener);
+    spawn_sync_loop(state.clone(), file_rx, file_task_rx, sync_listener);
     // Background: file scanner -> sender worker (v0.2).
     spawn_file_scanner(state.clone());
     // Background: mDNS discovery (results land in state.peers).

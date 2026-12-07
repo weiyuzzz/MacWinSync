@@ -27,6 +27,7 @@
 
 use crate::logger::lock_or_recover;
 use crate::logger::FileLogger;
+use crate::sender::FileTransferRequest;
 use crate::util::short_id;
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::DeviceIdentity;
@@ -36,7 +37,8 @@ use macwinsync_core::history::{
     looks_like_secret, prune_expired, record as record_history_entry, HistoryEntry, HistoryKind,
 };
 use macwinsync_core::protocol::{
-    update_send_ewma, Envelope, HeartbeatState, PeerFileCaps, PeerHeartbeatCaps, PeerImageCaps,
+    paginate_manifest, update_send_ewma, Envelope, HeartbeatState, PeerFileCaps, PeerHeartbeatCaps,
+    PeerImageCaps, MAX_FRAME_BYTES,
 };
 use macwinsync_core::store::Store;
 use macwinsync_core::sync::SyncEngine;
@@ -181,6 +183,27 @@ pub(crate) struct AppState {
     /// file scanner (local changes, manifests) and the reader threads
     /// (FileRequest replies, DeleteRemote). Consumer: sender worker.
     pub(crate) file_tx: std::sync::mpsc::Sender<(String, Envelope)>,
+    /// Outgoing file-transfer tasks, by target peer id (Round 2,
+    /// #36): one task per file, worked by the sender worker on
+    /// demand instead of one envelope per chunk. Producers: the file
+    /// scanner (local Upsert) and the reader threads (FileRequest).
+    pub(crate) file_task_tx: std::sync::mpsc::Sender<FileTransferRequest>,
+    /// Files whose FileDone we wrote but whose FileAck has not
+    /// arrived yet (Round 2, #36): (peer id, path). "Sent" is not
+    /// "saved by the peer" until the ack clears the entry; a peer
+    /// that never acks (an old build) leaves the entry until the
+    /// next manifest cycle re-drives the file.
+    pub(crate) files_awaiting_save: Mutex<std::collections::HashSet<(String, String)>>,
+    /// Files fully sent (FileDone written) since start (Round 2, #36).
+    pub(crate) files_sent_total: AtomicU64,
+    /// Files the peer confirmed saved (FileAck) since start.
+    pub(crate) files_saved_total: AtomicU64,
+    /// Clipboard queue wait per peer id, ms (Round 2, #36): (last
+    /// observed wait, max observed wait). The wait is measured from
+    /// the envelope reaching the sender worker to the send — a paste
+    /// that queued behind a big file transfer is measurable in the
+    /// status window instead of only felt.
+    pub(crate) clipboard_wait_ms: Mutex<HashMap<String, (u64, u64)>>,
     /// Rotating log file on disk (C8). Shared (`Arc`) so the panic
     /// hook installed in `main()` can write to it before the state
     /// exists (Phase 0, Issue #3).
@@ -738,6 +761,13 @@ impl AppState {
     /// Send our manifest plus a FileDelete for every tombstone to one
     /// peer. Sent when a connection to the peer opens and every 60 s
     /// by the file scanner, so deletes and missed transfers converge.
+    ///
+    /// Manifest paging (Round 2, #36): a manifest that does not fit
+    /// in one frame is split into pages by encoded size and sent as
+    /// several FileManifest envelopes; the receiver accumulates the
+    /// pages and only processes the complete manifest. A manifest
+    /// that fits is sent as one plain FileManifest, exactly as
+    /// before.
     pub(crate) fn send_manifest_to(&self, peer_id: &str) {
         // Review fix (v0.3.0): paused means no file sync at all —
         // not even a manifest. The 60 s scanner cycle re-drives it
@@ -759,10 +789,23 @@ impl AppState {
             (eng.local_manifest(), eng.tombstone_deletes())
         };
         let now = macwinsync_core::now_ms();
-        let _ = self.file_tx.send((
-            peer_id.to_string(),
-            Envelope::file_manifest(&self.identity.id, self.next_file_seq(), now, entries),
-        ));
+        let pages = paginate_manifest(&self.identity.id, &entries, MAX_FRAME_BYTES);
+        let page_count = pages.len() as u32;
+        for (i, page) in pages.into_iter().enumerate() {
+            let env = if page_count > 1 {
+                Envelope::file_manifest_paged(
+                    &self.identity.id,
+                    self.next_file_seq(),
+                    now,
+                    page,
+                    i as u32,
+                    page_count,
+                )
+            } else {
+                Envelope::file_manifest(&self.identity.id, self.next_file_seq(), now, page)
+            };
+            let _ = self.file_tx.send((peer_id.to_string(), env));
+        }
         for (path, deleted_ms, target_hash) in &tombs {
             let _ = self.file_tx.send((
                 peer_id.to_string(),
@@ -780,6 +823,73 @@ impl AppState {
 
     pub(crate) fn next_file_seq(&self) -> u64 {
         self.file_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Record that a file's FileDone was written to this peer (Round
+    /// 2, #36): the file is "sent" now, and stays in
+    /// `files_awaiting_save` until the peer's FileAck confirms it
+    /// actually saved the file.
+    pub(crate) fn note_file_sent(&self, peer_id: &str, path: &str) {
+        self.files_sent_total.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(
+            &self.files_awaiting_save,
+            "files_awaiting_save",
+            &self.file_logger,
+        )
+        .insert((peer_id.to_string(), path.to_string()));
+    }
+
+    /// Record that the peer confirmed it saved this file (FileAck,
+    /// Round 2, #36). Returns true when the file was awaiting its
+    /// ack — a duplicate or unexpected ack returns false and is
+    /// still counted as saved.
+    pub(crate) fn note_file_saved(&self, peer_id: &str, path: &str) -> bool {
+        self.files_saved_total.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(
+            &self.files_awaiting_save,
+            "files_awaiting_save",
+            &self.file_logger,
+        )
+        .remove(&(peer_id.to_string(), path.to_string()))
+    }
+
+    /// Drop the awaiting-save entries for peers that are no longer
+    /// paired (Round 2, #36): an unpaired peer will never ack them.
+    pub(crate) fn prune_files_awaiting_save(&self, paired_ids: &std::collections::HashSet<&str>) {
+        lock_or_recover(
+            &self.files_awaiting_save,
+            "files_awaiting_save",
+            &self.file_logger,
+        )
+        .retain(|(peer_id, _)| paired_ids.contains(peer_id.as_str()));
+    }
+
+    /// Record one clipboard queue-wait sample for this peer (Round 2,
+    /// #36): the ms a clipboard envelope sat in the sender worker's
+    /// outbox before it was written. Keeps the last and the max
+    /// observed wait, for the status window.
+    pub(crate) fn note_clipboard_wait(&self, peer_id: &str, wait_ms: u64) {
+        let mut map = lock_or_recover(
+            &self.clipboard_wait_ms,
+            "clipboard_wait_ms",
+            &self.file_logger,
+        );
+        let entry = map.entry(peer_id.to_string()).or_insert((0, 0));
+        entry.0 = wait_ms;
+        entry.1 = entry.1.max(wait_ms);
+    }
+
+    /// Last + max clipboard queue wait (ms) observed for this peer,
+    /// (0, 0) when nothing was ever sent (Round 2, #36).
+    pub(crate) fn clipboard_wait_for(&self, peer_id: &str) -> (u64, u64) {
+        lock_or_recover(
+            &self.clipboard_wait_ms,
+            "clipboard_wait_ms",
+            &self.file_logger,
+        )
+        .get(peer_id)
+        .copied()
+        .unwrap_or((0, 0))
     }
 
     /// Record a clipboard sync (status window + log), both directions.

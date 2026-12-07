@@ -53,6 +53,11 @@ pub(crate) struct PairedDeviceInfo {
     last_sync_ms: u64,
     /// "sent" or "received" for the last sync with this peer, "" if never.
     last_sync_kind: String,
+    /// Last clipboard queue wait for this peer, ms (Round 2, #36):
+    /// how long a paste sat in the sender worker's outbox behind
+    /// file traffic before it was written. 0 when nothing was ever
+    /// sent to this peer.
+    clipboard_wait_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -87,6 +92,12 @@ pub(crate) struct Status {
     clipboard_dropped: u64,
     /// Files fully synced (either direction) since start (v0.2).
     files_synced: u64,
+    /// Files sent (FileDone written) / saved by the peer (FileAck)
+    /// since start (Round 2, #36): "sent" is not "saved" until the
+    /// peer acks the commit, so the two numbers distinguish a file
+    /// that only left this machine from one the peer confirmed.
+    files_sent: u64,
+    files_saved: u64,
     /// File conflicts recorded since start (Phase 2, #4): the local
     /// version was preserved as a conflict file instead of being
     /// silently overwritten or deleted.
@@ -227,6 +238,9 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
                 let (reachable, checked_at_ms) = probes.get(&d.id).copied().unwrap_or((false, 0));
                 let (last_sync_ms, last_sync_kind) =
                     peer_syncs.get(&d.id).cloned().unwrap_or((0, String::new()));
+                // Clipboard queue wait (Round 2, #36): last observed
+                // wait behind file traffic, for the status window.
+                let (clipboard_wait_ms, _) = state.clipboard_wait_for(&d.id);
                 PairedDeviceInfo {
                     addresses: {
                         // IPv4 only, same-LAN-segment addresses first.
@@ -251,6 +265,7 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
                     checked_at_ms,
                     last_sync_ms,
                     last_sync_kind,
+                    clipboard_wait_ms,
                     name: d.name,
                     id: d.id,
                     fingerprint: d.fingerprint,
@@ -270,6 +285,9 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
         queued: state.outbox_depth.load(Ordering::Relaxed),
         clipboard_dropped: state.clipboard_dropped_total.load(Ordering::Relaxed),
         files_synced,
+        // Sent vs saved by the peer (Round 2, #36).
+        files_sent: state.files_sent_total.load(Ordering::Relaxed),
+        files_saved: state.files_saved_total.load(Ordering::Relaxed),
         conflict_count,
         latest_conflict,
         file_count,
