@@ -44,6 +44,21 @@ jobs:
       - name: Check status window script parses
         run: node --check apps/desktop/src/main.js
 
+  status-js-smoke:
+    name: Status window JS smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Round 2, #42: `node --check` only proves main.js parses — a
+      # renamed element id or a render branch that throws for one
+      # status shape loads fine and fails silently at runtime (the
+      # render functions swallow their own errors). The smoke test
+      # loads main.js with a stubbed DOM and a fake Tauri invoke,
+      # drives refresh() / refreshLogs() / refreshHistory(), and
+      # asserts on what was actually rendered.
+      - name: Run status window smoke test
+        run: node scripts/status-smoke.mjs
+
   core-test:
     name: Core tests (Linux)
     runs-on: ubuntu-latest

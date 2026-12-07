@@ -1527,3 +1527,73 @@ prove which build a file came from; they are not a signature, and
 the docs say so explicitly instead of claiming signing. What signing
 needs (certificate, notarization credentials, bundle config,
 rotation plan) is listed as a checklist in `docs/RELEASE.md`.
+
+## Round 2 — cross-platform acceptance (Issue #42, 2026-12-07)
+
+### Deterministic NIC test input
+
+The `advertise_addresses_is_lan_first_tailscale_second` test called
+the live `advertise_addresses()`, so its result depended on the test
+host's NICs: a VM with no Tailscale interface exercised a different
+branch than a developer's Mac, and a host with a CGNAT WAN address
+yet another. The composition is now a pure function,
+`advertise_addresses_from(lan, tailscale)` — ranked LAN candidates
+plus the tailnet address, appended only when not already present —
+and the test asserts the ordering on injected interface lists (LAN
+first, tailnet second, alias deduped, CGNAT and loopback excluded),
+identical on every host. `advertise_addresses()` is the same
+composition over live data. The other host-dependent tests
+(`local_addresses_never_includes_loopback`,
+`primary_local_ip_is_ipv4_if_present`) assert properties that hold
+on any host, so they stay as-is.
+
+### File-commit errors, split three ways
+
+`DoneDecision::Mismatch` used to cover everything `on_remote_done`
+could refuse: a genuine hash/size mismatch, a disk failure (local
+file unreadable, conflict preserve failed, rename failed, case
+conflict), and a transfer that had simply gone stale while in
+flight. The reader logged all of them as "file transfer failed
+hash check", so a locked file looked like corrupt bytes. The enum
+now has three distinct outcomes:
+
+- `Mismatch` — checksum only: the received bytes failed the size
+  or hash check.
+- `CommitFailed { reason }` — the bytes verified but the commit to
+  disk failed (unreadable local file, preserve failure, refused
+  name, failed rename / directory creation). The reason travels
+  with the outcome, and the reader logs it at warn level.
+- `Stale` — the transfer is obsolete, not failed: the local copy
+  moved on since agreement. Logged as info, never as a failure.
+
+Two existing tests that asserted `Mismatch` for a refused name and
+an unreadable file now assert `CommitFailed`; two new tests pin the
+split from the other sides (corrupt bytes are still `Mismatch`, a
+superseded transfer is `Stale` and leaves the local file alone).
+
+### Status-page JS errors in CI
+
+`node --check` proves `main.js` parses. It does not catch a runtime
+error on the load path, and the render functions swallow their own
+errors (the status window is best-effort), so a renamed element id
+or a render branch that throws for one status shape would fail
+silently at runtime. `scripts/status-smoke.mjs` loads the page in a
+`node:vm` with a stubbed DOM and a fake Tauri `invoke`, drives the
+real `refresh()` / `refreshLogs()` / `refreshHistory()` render path
+with two status shapes (peer online, peer offline), and asserts on
+what was actually rendered (device name, version, pill text, paired
+rows, pairing code, history and log rows). Because `refresh()`
+swallows errors, "it did not throw" proves nothing — the assertions
+on rendered text are the test. It runs in CI (new
+`status-js-smoke` job) and in the release workflow's `js-syntax`
+job. Verified by negative test: renaming `device_name` to
+`device_nam` in `main.js` fails the smoke test with exit 1.
+
+### Acceptance records
+
+The scenarios CI cannot run — dual-platform installer
+(install/upgrade/uninstall), Mac ↔ Windows online acceptance,
+network switch, sleep/wake, old-version interop, file locks — are
+documented as checklists with a results table in
+`docs/ACCEPTANCE.md`. They are records to fill in on real machines,
+not claims of automated coverage.

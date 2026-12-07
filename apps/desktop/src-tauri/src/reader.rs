@@ -560,6 +560,37 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                             ),
                                         );
                                     }
+                                    // Round 2, #42: a commit failure is
+                                    // a disk problem, not a hash
+                                    // problem — say what failed, at
+                                    // warn level, so the user can act
+                                    // on it (free space, permissions,
+                                    // a locked file) instead of
+                                    // re-downloading bytes that were
+                                    // fine. The next manifest exchange
+                                    // re-drives the transfer.
+                                    DoneDecision::CommitFailed { reason } => {
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "could not save received file {}: {}",
+                                                entry.path, reason
+                                            ),
+                                        );
+                                    }
+                                    // Round 2, #42: superseded, not
+                                    // failed — the local copy moved on
+                                    // while this transfer was in
+                                    // flight. Info, not a failure.
+                                    DoneDecision::Stale => {
+                                        state.push_log(
+                                            "info",
+                                            format!(
+                                                "ignoring superseded transfer for {}: local copy changed since agreement",
+                                                entry.path
+                                            ),
+                                        );
+                                    }
                                     DoneDecision::Unknown => {}
                                 }
                                 if committed {

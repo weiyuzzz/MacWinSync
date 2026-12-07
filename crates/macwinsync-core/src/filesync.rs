@@ -158,8 +158,28 @@ pub enum DoneDecision {
     /// version diverged from the remote one, so it was first
     /// preserved as the conflict file named here (Phase 2, #4).
     CommittedWithConflict { conflict_path: String },
-    /// Hash or size mismatch; temp file discarded.
+    /// Hash or size mismatch; temp file discarded. This is a
+    /// checksum failure only — a commit that fails for any other
+    /// reason reports `CommitFailed`, so the status window can tell
+    /// "the bytes were wrong" from "the disk refused the file"
+    /// (Round 2, #42: every commit failure used to display as a
+    /// hash problem).
     Mismatch,
+    /// The bytes verified, but the commit to disk failed — the
+    /// local file was unreadable, the conflict preserve failed,
+    /// the name collided, or the rename / directory creation
+    /// failed. `reason` says what, so the log (and the user) can
+    /// act on it instead of re-downloading a file whose bytes were
+    /// fine. The temp file is discarded; the next manifest exchange
+    /// re-drives the transfer once the disk problem is fixed.
+    CommitFailed { reason: String },
+    /// The transfer is obsolete, not failed: the local copy moved
+    /// on since agreement (or the peer still holds the agreed
+    /// content while we moved on), so the received bytes are
+    /// dropped. The next manifest exchange re-drives the file from
+    /// the side that actually holds the newer version. Logged as a
+    /// stale transfer, never as a hash or disk failure.
+    Stale,
     /// No transfer in progress for this file.
     Unknown,
 }
@@ -1922,9 +1942,13 @@ impl FileEngine {
         }
         let actual = match hash_file(&inc.tmp_path) {
             Ok(h) => h,
-            Err(_) => {
+            Err(e) => {
                 let _ = std::fs::remove_file(&inc.tmp_path);
-                return DoneDecision::Mismatch;
+                // Round 2, #42: the received bytes could not even be
+                // read back — a disk failure, not a checksum failure.
+                return DoneDecision::CommitFailed {
+                    reason: format!("could not re-hash received file: {e}"),
+                };
             }
         };
         if actual != entry.hash {
@@ -1933,9 +1957,13 @@ impl FileEngine {
         }
         let dest = match join_under(&self.root, &entry.path) {
             Ok(p) => p,
-            Err(_) => {
+            Err(e) => {
                 let _ = std::fs::remove_file(&inc.tmp_path);
-                return DoneDecision::Mismatch;
+                // Round 2, #42: the path is refused (symlink) — a
+                // commit failure, not a checksum failure.
+                return DoneDecision::CommitFailed {
+                    reason: format!("refusing unsafe path: {e}"),
+                };
             }
         };
         // Conflict check, against the current disk file: a divergence
@@ -1956,7 +1984,11 @@ impl FileEngine {
                     entry.path
                 ));
                 let _ = std::fs::remove_file(&inc.tmp_path);
-                return DoneDecision::Mismatch;
+                // Round 2, #42: the disk refused the read — a commit
+                // failure, not a checksum failure.
+                return DoneDecision::CommitFailed {
+                    reason: "local file unreadable, cannot verify overwrite".to_string(),
+                };
             }
             DiskState::Present(current) => match classify(&self.agreed, &current, entry) {
                 VersionRelation::Same | VersionRelation::RemoteChanged => {}
@@ -1971,7 +2003,9 @@ impl FileEngine {
                         entry.path
                     ));
                     let _ = std::fs::remove_file(&inc.tmp_path);
-                    return DoneDecision::Mismatch;
+                    // Round 2, #42: obsolete, not failed — never a
+                    // hash or disk failure in the log.
+                    return DoneDecision::Stale;
                 }
                 VersionRelation::Diverged => match self.preserve_conflict(&entry.path, now_ms) {
                     Ok(Some(p)) => conflict_path = Some(p),
@@ -1982,7 +2016,9 @@ impl FileEngine {
                     Err(e) => {
                         crate::diag(format!("conflict preserve failed for {}: {e}", entry.path));
                         let _ = std::fs::remove_file(&inc.tmp_path);
-                        return DoneDecision::Mismatch;
+                        return DoneDecision::CommitFailed {
+                            reason: format!("conflict preserve failed: {e}"),
+                        };
                     }
                 },
             },
@@ -1997,17 +2033,27 @@ impl FileEngine {
                 entry.path
             ));
             let _ = std::fs::remove_file(&inc.tmp_path);
-            return DoneDecision::Mismatch;
+            // Round 2, #42: the disk refused the name — a commit
+            // failure, not a checksum failure.
+            return DoneDecision::CommitFailed {
+                reason: format!(
+                    "name conflicts with existing file {existing} (case or Unicode normalisation); keeping the existing file"
+                ),
+            };
         }
         if let Some(parent) = dest.parent() {
-            if std::fs::create_dir_all(parent).is_err() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
                 let _ = std::fs::remove_file(&inc.tmp_path);
-                return DoneDecision::Mismatch;
+                return DoneDecision::CommitFailed {
+                    reason: format!("could not create parent directory: {e}"),
+                };
             }
         }
-        if std::fs::rename(&inc.tmp_path, &dest).is_err() {
+        if let Err(e) = std::fs::rename(&inc.tmp_path, &dest) {
             let _ = std::fs::remove_file(&inc.tmp_path);
-            return DoneDecision::Mismatch;
+            return DoneDecision::CommitFailed {
+                reason: format!("could not move file into place: {e}"),
+            };
         }
         set_mtime(&dest, entry.mtime_ms);
         self.local.insert(entry.path.clone(), entry.clone());
@@ -2552,8 +2598,10 @@ mod tests {
     #[test]
     fn commit_refuses_case_conflicting_name() {
         // Round 2, #34: the peer sends "notes.txt" while "Notes.txt"
-        // is on disk. The commit is refused (Mismatch), the existing
-        // file is kept byte-for-byte, and no second file appears.
+        // is on disk. The commit is refused (CommitFailed, Round 2
+        // #42 — a refused name is a disk failure, not a hash
+        // failure), the existing file is kept byte-for-byte, and no
+        // second file appears.
         let root = tmp_root();
         write_file(&root, "Notes.txt", "local notes");
         let mut eng = FileEngine::new(root.clone());
@@ -2568,7 +2616,10 @@ mod tests {
             eng.on_remote_chunk("peer", "notes.txt", 0, b"peer notes"),
             ChunkDecision::Appended
         );
-        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Mismatch);
+        assert!(matches!(
+            eng.on_remote_done("peer", &entry),
+            DoneDecision::CommitFailed { reason } if reason.contains("name conflicts")
+        ));
         assert_eq!(
             std::fs::read(root.join("Notes.txt")).unwrap(),
             b"local notes"
@@ -4338,12 +4389,90 @@ mod tests {
         );
         std::fs::remove_dir_all(root.join("sub")).unwrap();
         std::fs::write(root.join("sub"), b"not a directory").unwrap();
-        assert_eq!(eng.on_remote_done("peer", &v1), DoneDecision::Mismatch);
+        // Round 2, #42: an unreadable local file is a disk failure
+        // (CommitFailed), not a hash failure (Mismatch).
+        assert!(matches!(
+            eng.on_remote_done("peer", &v1),
+            DoneDecision::CommitFailed { .. }
+        ));
         assert_eq!(eng.local_entry("sub/f.txt"), Some(&v0));
         assert_eq!(
             eng.on_remote_delete("sub/f.txt", v0.mtime_ms + 2000, Some(&v0.hash)),
             DeleteOutcome::DeleteFailed
         );
         assert_eq!(eng.local_entry("sub/f.txt"), Some(&v0));
+    }
+
+    #[test]
+    fn corrupt_bytes_are_mismatch_not_commit_failed() {
+        // Round 2, #42: the split cuts both ways — bytes that fail
+        // the hash check are still Mismatch (checksum), even though
+        // a disk failure during the same step is CommitFailed.
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        let m = scan_dir(&root, None).unwrap().manifest;
+        eng.on_local_scan(report(m), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        let v1 = entry_for("f.txt", b"v1 from peer", v0.mtime_ms + 1000);
+        assert_eq!(
+            eng.on_remote_meta("peer", &v1),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        // Same length as v1, different bytes: the size check passes,
+        // the hash check fails.
+        assert_eq!(
+            eng.on_remote_chunk("peer", "f.txt", 0, b"v1 corrupted"),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer", &v1), DoneDecision::Mismatch);
+        // The local file is untouched.
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"v0");
+    }
+
+    #[test]
+    fn superseded_transfer_is_stale_not_a_failure() {
+        // Round 2, #42: a transfer that started for v1, was
+        // superseded when v1 was agreed via another peer and the
+        // local file then moved on to v2, is dropped as Stale —
+        // never logged as a hash or disk failure.
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        let m = scan_dir(&root, None).unwrap().manifest;
+        eng.on_local_scan(report(m), 1000);
+        assert!(eng
+            .on_remote_manifest("peer-a", vec![v0.clone()])
+            .is_empty());
+        let v1_content = b"v1 from peer";
+        let v1 = entry_for("f.txt", v1_content, v0.mtime_ms + 1000);
+        // Peer A starts sending v1; the transfer is in flight.
+        assert_eq!(
+            eng.on_remote_meta("peer-a", &v1),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer-a", "f.txt", 0, v1_content),
+            ChunkDecision::Appended
+        );
+        // Peer B sends the same v1 and completes it: v1 is agreed
+        // and committed.
+        assert_eq!(
+            eng.on_remote_meta("peer-b", &v1),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer-b", "f.txt", 0, v1_content),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer-b", &v1), DoneDecision::Committed);
+        // The local file moves on to v2.
+        write_file(&root, "f.txt", "v2 local edit");
+        let m = scan_dir(&root, None).unwrap().manifest;
+        eng.on_local_scan(report(m), 2000);
+        // Peer A's FileDone for the now-superseded v1: dropped as
+        // stale, and the local v2 is untouched.
+        assert_eq!(eng.on_remote_done("peer-a", &v1), DoneDecision::Stale);
+        assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"v2 local edit");
     }
 }
