@@ -25,8 +25,22 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  js-syntax:
+    name: Status window JS syntax
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      # Regression guard for #33: a duplicate `const dropped` once broke
+      # parsing of the whole status-window script. The Tauri build does not
+      # syntax-check main.js, so gate the release on it here as well as in CI.
+      - name: Check status window script parses
+        run: node --check apps/desktop/src/main.js
+
   macos:
     name: Build macOS (universal)
+    needs: js-syntax
     # macos-latest, not a pinned macos-14: GitHub rejects the pinned label on
     # this repo ("configuration 'macos-14-arm64-us-default' is not supported")
     # while the moving label resolves to a runner that is actually available.
@@ -90,6 +104,7 @@ jobs:
 
   windows:
     name: Build Windows (NSIS)
+    needs: js-syntax
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
