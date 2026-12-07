@@ -279,7 +279,7 @@ pub(crate) fn spawn_sender_worker(
                     let _ =
                         state
                             .outbox_depth
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                            .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
                                 Some(v.saturating_sub(dropped))
                             });
                     state.push_log(
