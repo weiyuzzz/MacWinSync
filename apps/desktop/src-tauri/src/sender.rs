@@ -250,7 +250,47 @@ pub(crate) fn spawn_sender_worker(
         // removed device's queues are cleaned even when no new
         // envelope arrives afterwards.
         let mut last_prune_ms: u64 = 0;
+        // Sync-folder generation (Round 2, #38): a change means the
+        // old folder's queued file work must be dropped, never sent
+        // into the new folder.
+        let mut last_gen = state.sync_root_gen.load(Ordering::SeqCst);
         loop {
+            // Root switch (Round 2, #38): the old folder's queued
+            // file tasks and control envelopes must never touch the
+            // new folder — the scanner re-drives the new folder's
+            // files from its manifest, and the peer re-requests what
+            // it still needs. The clipboard queue is untouched: a
+            // paste is not folder content. The awaiting-save set dies
+            // with the tasks — a FileAck for an old-folder file can
+            // never arrive for a task that no longer exists.
+            let gen = state.sync_root_gen.load(Ordering::SeqCst);
+            if gen != last_gen {
+                last_gen = gen;
+                let dropped_tasks: usize = tasks.values().map(|q| q.len()).sum();
+                let dropped_bulk: usize = bulk.values().map(|q| q.len()).sum();
+                let dropped = dropped_tasks + dropped_bulk;
+                tasks.clear();
+                bulk.clear();
+                if dropped > 0 {
+                    // Saturating: the counter also covers the prio
+                    // queue, so it can only drift low, never below
+                    // the dropped count — but a wrap would be worse
+                    // than a stale count.
+                    let _ =
+                        state
+                            .outbox_depth
+                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                                Some(v.saturating_sub(dropped))
+                            });
+                    state.push_log(
+                        "info",
+                        format!(
+                            "sync folder changed: dropped {dropped_tasks} queued file task(s) and {dropped_bulk} queued file envelope(s) for the old folder"
+                        ),
+                    );
+                }
+                state.prune_files_awaiting_save(&std::collections::HashSet::new());
+            }
             let wait = if bulk_pending || conn_busy {
                 BULK_BUSY_WAIT
             } else {

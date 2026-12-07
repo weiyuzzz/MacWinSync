@@ -747,9 +747,80 @@ fn apply_sync_folder(state: &Arc<AppState>, path: PathBuf) -> Result<String, Str
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
     *lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger) = path.clone();
+    // Round 2, #38: the old folder's baseline goes to disk BEFORE
+    // the switch — `set_root` drops the old folder's tombstones,
+    // agreement history, and transfers from memory, and the saved
+    // baseline is what restores them if the user switches back.
+    let old_root = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .root()
+        .to_path_buf();
+    let snap = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).snapshot();
+    if let Err(e) = state.store.save_filesync_state(&old_root, &snap) {
+        state.push_log(
+            "warn",
+            format!(
+                "failed to save file-sync state for {}: {e}; the old folder's deletes and resume checkpoints are lost for this switch",
+                old_root.display()
+            ),
+        );
+    }
+    // Bump the generation BEFORE `set_root`: the scanner and the
+    // sender worker watch it, and any tick after this point resets
+    // its caches before it can scan the new folder — a scan of the
+    // new folder against the old folder's hash-reuse baseline would
+    // stamp the new files with the old files' hashes and stick them
+    // in a mismatch loop. A tick that started before the bump still
+    // sees the old folder against the old engine, which is
+    // consistent.
+    state.sync_root_gen.fetch_add(1, Ordering::SeqCst);
     // The file engine follows the folder: manifests and transfers
     // reset, the next scan rebuilds from the new location.
     lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).set_root(path.clone());
+    // Restore the NEW folder's baseline. The load uses the canonical
+    // root — `set_root` canonicalised it — so the stored key matches
+    // even when the user picked a symlinked or `~`-spelled path.
+    let new_root = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .root()
+        .to_path_buf();
+    match state.store.load_filesync_state(&new_root) {
+        Ok(Some(saved)) => {
+            match lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                .restore(saved)
+            {
+                Some(report) => {
+                    state.push_log(
+                        "info",
+                        format!(
+                            "restored file-sync state for {}: {} delete tombstone(s), {} resumed transfer(s) from checkpoint",
+                            new_root.display(),
+                            report.tombstones,
+                            report.resumed
+                        ),
+                    );
+                }
+                None => {
+                    state.push_log(
+                        "warn",
+                        "ignoring saved file-sync state for the new folder: unsupported version or a different folder"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            // No baseline for this folder yet: it starts empty. The
+            // legacy `tombstones.json` is deliberately NOT migrated
+            // here — it was already migrated once, at startup, into
+            // the folder that was current after the upgrade, and
+            // those deletes belong to that folder, not this one.
+        }
+        Err(e) => {
+            state.push_log(
+                "warn",
+                format!("could not load file-sync state for the new folder: {e}"),
+            );
+        }
+    }
     state.push_log("info", format!("sync folder changed to {}", path.display()));
     Ok(path.to_string_lossy().into_owned())
 }

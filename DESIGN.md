@@ -1297,6 +1297,89 @@ byte-identical to the pre-resume form. An old receiver never asks
 for an offset, so a new sender never sends one a nonzero offset to
 it.
 
+## Round 2 — persisted baseline + root isolation (Issue #38, 2026-12-07)
+
+### One baseline per folder
+
+Each sync folder keeps its own persisted baseline in
+`filesync-state.json`, keyed by the canonical root path string: a
+versioned `FileSyncState` holding the folder's delete tombstones,
+its agreement history (capped at `AGREED_HISTORY` per path), and
+its resume index — one entry per in-progress incoming transfer
+(peer, path, hash, size, received bytes, temp file name). The
+scanner re-saves the baseline whenever the tombstones or the resume
+index change (at most one small atomic write per 2 s scan tick), so
+a restart resumes from a checkpoint at most one tick old; the
+snapshot is taken under the engine lock, so a tombstone and its
+matching resume entry are always written together.
+
+`FileEngine::snapshot()` builds the baseline;
+`FileEngine::restore()` applies one — but only for the same root
+and the same version (anything else restores nothing, never on a
+guess). A resume entry is re-created only when its temp file still
+exists under the folder's tmp dir; `received` is clamped to the
+file's actual length on disk, and the file is truncated back to it
+when longer — exactly the `on_remote_meta` rule — so a stale
+counter can never claim bytes that are not there, and a missing
+temp file means the transfer restarts from 0 on the next manifest
+cycle. Entries that fail validation (bad path, non-hex hash,
+oversize, a temp name that is not a plain file name) are skipped
+and counted. The startup cleanup (`cleanup_stale_parts`) takes the
+restored temp names as a keep-list: a `.part` the resume index
+still needs is a checkpoint, not an orphan.
+
+The legacy `tombstones.json` (which held deletes with no folder
+attached) is migrated exactly once, at the first startup after the
+upgrade, into the then-current folder's baseline; the file is left
+in place afterwards and never migrated again — attaching those
+deletes to a different folder on a later switch would be wrong.
+There is no `save_tombstones` anymore: one writer for the baseline,
+or the two files would drift apart.
+
+### Root switch isolation
+
+Switching folders is a clean break, in three places:
+
+- The engine: `set_root` now also clears the tombstones (the old
+  doc said they survived — that was the #38 bug: a file deleted in
+  the old folder stayed deleted in the new one). The caller
+  snapshots the old root's baseline to disk before the switch and
+  restores the new root's baseline after it, so switching back
+  restores the old folder's deletes and checkpoints. The generation
+  is bumped BEFORE `set_root`, not after: a scanner tick that lands
+  between the bump and the switch still sees the old folder against
+  the old engine (consistent), while a tick after the switch always
+  resets its caches first — the reverse order would let one tick
+  scan the new folder against the old folder's hash-reuse baseline
+  and stamp the new files with the old files' hashes.
+- The scanner: it watches a `sync_root_gen` counter and, on change,
+  drops its cached manifest (the hash-reuse baseline belongs to the
+  old folder — the new folder re-hashes from scratch), its
+  tombstone/resume snapshots, and forces an immediate manifest
+  send for the new folder instead of waiting out the 60 s cycle.
+- The sender worker: on a generation change it drops every queued
+  file task and every queued bulk control envelope (adjusting
+  `outbox_depth`, saturating) and clears the awaiting-save set, so
+  no old-folder file can be sent into the new folder. The clipboard
+  queue is untouched — a paste is not folder content. A stale task
+  that somehow survives is still self-healing: the receiver's hash
+  check rejects wrong bytes, and the reader's `FileDone` for an
+  unknown transfer is ignored because `set_root` cleared the
+  incoming entry.
+
+Cross-restart resume, corrected scope: Phase 2 (#10) kept the
+resume offset in memory only, so the CHANGELOG line claiming a
+restart resumed "instead of starting over" was inaccurate. With
+#38 the claim is true — the resume index and the temp files it
+names persist, and a restart re-creates the incoming entries from
+the checkpoint (clamped to the bytes actually on disk) and resumes
+from there when the peer re-sends FileMeta. What #38 does NOT do:
+it does not persist outbound (sender-side) tasks — a file this
+machine was sending is re-queued by the next scan/manifest cycle,
+not resumed mid-file from the sender side — and it does not make
+the sender remember which chunks it already sent. The receiver-side
+checkpoint is what makes a restart a resume instead of a restart.
+
 ## Phase 2 — deterministic dial, Tailscale detection, interface ranking, TLS 1.3-only (Issues #12/#13/#14/#17, 2026-12-07)
 
 ### Deterministic dial tie-break + per-peer dial threads (Issue #12)

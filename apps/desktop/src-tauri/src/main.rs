@@ -279,6 +279,9 @@ fn main() {
         files_sent_total: AtomicU64::new(0),
         files_saved_total: AtomicU64::new(0),
         clipboard_wait_ms: Mutex::new(HashMap::new()),
+        // Sync-folder generation (Round 2, #38): starts at 0, bumped
+        // on every folder change.
+        sync_root_gen: AtomicU64::new(0),
         file_logger,
         peer_file_caps: Mutex::new(HashMap::new()),
         peer_image_caps: Mutex::new(HashMap::new()),
@@ -338,33 +341,92 @@ fn main() {
     // Auto-start (v0.4): reconcile the preference with the OS entry
     // before the tray menu is built, so its label starts correct.
     sync_autostart_on_startup(&state);
-    // Restore delete tombstones from the previous run.
+    // Restore the per-directory file-sync baseline (Round 2, #38):
+    // delete confirmations, agreement history, and the resume index
+    // for THIS sync folder. A baseline from another folder never
+    // applies here; when no baseline exists yet, a legacy
+    // `tombstones.json` is migrated into this folder's baseline.
+    let root = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+        .root()
+        .to_path_buf();
     let mut tombstone_count = 0usize;
-    if let Ok(tombs) = store.load_tombstones() {
-        tombstone_count = tombs.len();
-        lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
-            .set_tombstones(tombs);
+    let mut resumed = 0usize;
+    let mut skipped_resume = 0usize;
+    let mut keep_parts: std::collections::HashSet<String> = std::collections::HashSet::new();
+    match store.load_filesync_state(&root) {
+        Ok(Some(saved)) => {
+            match lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                .restore(saved)
+            {
+                Some(report) => {
+                    tombstone_count = report.tombstones;
+                    resumed = report.resumed;
+                    skipped_resume = report.skipped;
+                    keep_parts = report.tmp_names;
+                }
+                None => {
+                    state.push_log(
+                        "warn",
+                        "ignoring saved file-sync state: unsupported version or a different folder"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        Ok(None) => {
+            // Legacy migration: the pre-#38 `tombstones.json` holds
+            // deletes with no folder attached — they belong to the
+            // folder this install last used, which is the current one
+            // on a first run after the upgrade. Migrate them into
+            // this folder's baseline and leave the legacy file in
+            // place (a downgrade still reads it).
+            if let Ok(tombs) = store.load_tombstones() {
+                if !tombs.is_empty() {
+                    tombstone_count = tombs.len();
+                    lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                        .set_tombstones(tombs);
+                    let snap =
+                        lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                            .snapshot();
+                    if store.save_filesync_state(&root, &snap).is_ok() {
+                        state.push_log(
+                            "info",
+                            format!(
+                                "migrated {tombstone_count} delete tombstone(s) from tombstones.json into this folder's file-sync baseline"
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            state.push_log(
+                "warn",
+                format!("could not load file-sync state: {e}; starting with an empty baseline"),
+            );
+        }
     }
     // Crash-residue cleanup (Phase 0, Issue #3): orphaned `.part`
     // files are unrenamed incoming transfers with no persistent
     // index, so they are safe to delete — but only here, at startup,
-    // before any transfer thread runs. Tombstones are pruned only
-    // by the safe rule in `prune_stale_tombstones` (file exists
-    // again under the sync root); anything else is kept and only
-    // counted, never deleted on a guess.
-    let parts_removed = cleanup_stale_parts(&sync_folder);
+    // before any transfer thread runs. `.part` files named in the
+    // restored resume index are checkpoints, not orphans (Round 2,
+    // #38), and are kept. Tombstones are pruned only by the safe rule
+    // in `prune_stale_tombstones` (file exists again under the sync
+    // root); anything else is kept and only counted, never deleted on
+    // a guess.
+    let parts_removed = cleanup_stale_parts(&sync_folder, &keep_parts);
     let stale_tombstones = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
         .prune_stale_tombstones();
     if stale_tombstones > 0 {
-        let tombs = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
-            .tombstones()
-            .clone();
-        let _ = store.save_tombstones(&tombs);
+        let snap =
+            lock_or_recover(&state.file_engine, "file_engine", &state.file_logger).snapshot();
+        let _ = store.save_filesync_state(&root, &snap);
     }
     state.push_log(
         "info",
         format!(
-            "startup cleanup: restored {tombstone_count} delete tombstone(s), removed {parts_removed} orphaned transfer file(s), pruned {stale_tombstones} stale tombstone(s)"
+            "startup cleanup: restored {tombstone_count} delete tombstone(s), resumed {resumed} transfer(s) from checkpoint ({skipped_resume} skipped), removed {parts_removed} orphaned transfer file(s), pruned {stale_tombstones} stale tombstone(s)"
         ),
     );
     state.push_log(
