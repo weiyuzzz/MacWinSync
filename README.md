@@ -51,23 +51,29 @@ own Wi-Fi. No server, no cloud, no account.
   and the Mac can be discovered and connected to; the default sync
   folder moved out of TCC-guarded `~/Documents` to `~/MacWinSync`
   on macOS. Releases are now built from the tag by CI.
-- **v0.4.2 (latest release):** paired peers' addresses are
+- **v0.4.2:** paired peers' addresses are
   remembered, so a blocked mDNS can no longer strand a pairing —
   the app dials the last-known address instead of relying on
   discovery alone. Details in [CHANGELOG.md](CHANGELOG.md).
+- **v0.5.0 (latest release):** audit round 2 — sleep/wake and
+  network-change recovery, heartbeat ACKs, TLS 1.3 only, simultaneous
+  edits kept as `*.conflict-*` files, transfers resume across restarts,
+  event-driven incremental scan, and a hardened release flow (pinned
+  actions, SHA-256 digests, provenance attestations). Details in
+  [CHANGELOG.md](CHANGELOG.md).
 
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.4.2)
+## Download (v0.5.0)
 
 Latest release:
-[v0.4.2](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.4.2)
+[v0.5.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.5.0)
 — download the installer for your OS (no GitHub login needed):
 
-- **macOS:** `MacWinSync_0.4.2_universal.dmg` (~13 MB, universal, arm64 + x86_64)
-- **Windows:** `MacWinSync_0.4.2_x64-setup.exe` (~3.7 MB, NSIS installer)
+- **macOS:** `MacWinSync_0.5.0_universal.dmg` (~13 MB, universal, arm64 + x86_64)
+- **Windows:** `MacWinSync_0.5.0_x64-setup.exe` (~3.7 MB, NSIS installer)
 
 macOS first launch: the app is unsigned, so Gatekeeper blocks the first
 open — right-click the app → **Open** → **Open**, once; afterwards it

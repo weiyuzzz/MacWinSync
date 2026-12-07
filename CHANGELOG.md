@@ -10,7 +10,7 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
-Changes on `main` after v0.4.2, not yet released.
+## [0.5.0] - 2026-12-07
 
 ### Fixed
 
