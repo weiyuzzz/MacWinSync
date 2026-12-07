@@ -225,6 +225,9 @@ async function refresh() {
     // Don't clobber the retention field while the user is typing.
     el('history_paused').checked = !!s.history_paused;
     el('history_filter_secrets').checked = !!s.history_filter_secrets;
+    // Round 2, #39: offline-recovery settings, from get_status.
+    el('offline_clipboard_recovery').checked = !!s.offline_clipboard_recovery;
+    el('pending_filter_secrets').checked = !!s.pending_filter_secrets;
     const retentionIn = el('history_retention_hours');
     if (document.activeElement !== retentionIn) {
       retentionIn.value = String(s.history_retention_hours ?? 0);
@@ -475,7 +478,13 @@ el('clear_history').onclick = async () => {
   try {
     await invoke('clear_history');
     el('history_result').textContent = 'History cleared.';
-  } catch (e) { /* best-effort */ }
+  } catch (e) {
+    // Round 2, #39: the clear now reports failure instead of
+    // silently succeeding — say so, and that the entries may
+    // return after a restart.
+    el('history_result').textContent =
+      'Could not clear history: ' + e + ' — entries may return after a restart.';
+  }
   refreshHistory();
 };
 // History privacy (Phase 2, Issue #5): the three settings behind the
@@ -512,6 +521,31 @@ el('history_retention_hours').onchange = async () => {
     out.textContent = hours === 0
       ? 'History retention: entries never expire.'
       : 'History retention: entries older than ' + hours + 'h will expire.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
+};
+// Offline clipboard recovery (Round 2, Issue #39): separate from
+// history — pausing history never silently changes offline
+// behaviour, and vice versa.
+el('offline_clipboard_recovery').onchange = async () => {
+  if (!invoke) return;
+  const out = el('history_privacy_result');
+  try {
+    const enabled = await invoke('set_offline_clipboard_recovery', { enabled: el('offline_clipboard_recovery').checked });
+    out.textContent = enabled
+      ? 'Offline recovery on: copies made with no peer reachable will be re-sent after a restart.'
+      : 'Offline recovery off: copies made with no peer reachable will be lost on restart.';
+    refresh();
+  } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
+};
+el('pending_filter_secrets').onchange = async () => {
+  if (!invoke) return;
+  const out = el('history_privacy_result');
+  try {
+    const enabled = await invoke('set_pending_filter_secrets', { enabled: el('pending_filter_secrets').checked });
+    out.textContent = enabled
+      ? 'Pending secret filter on: suspected passwords/tokens will not be saved for offline recovery.'
+      : 'Pending secret filter off: suspected passwords/tokens will be saved for offline recovery.';
     refresh();
   } catch (e) { out.textContent = 'Could not change history setting: ' + e; refresh(); }
 };

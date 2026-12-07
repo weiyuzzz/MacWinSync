@@ -118,6 +118,14 @@ pub(crate) struct Status {
     history_filter_secrets: bool,
     history_retention_hours: u64,
     history_secret_dropped: u64,
+    /// Offline clipboard recovery (Round 2, #39): whether a copy
+    /// made while no peer is reachable is persisted for re-send
+    /// after a restart, and whether the secret filter applies to
+    /// that persisted item. Separate from the history settings:
+    /// turning history off never silently changed offline
+    /// behaviour, and vice versa.
+    offline_clipboard_recovery: bool,
+    pending_filter_secrets: bool,
 }
 
 /// The status window polls this every second. Async on purpose (v0.2.1):
@@ -277,6 +285,9 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
         history_filter_secrets: history_settings.history_filter_secrets,
         history_retention_hours: history_settings.history_retention_hours,
         history_secret_dropped,
+        // Round 2, #39: offline-recovery settings for the history card.
+        offline_clipboard_recovery: history_settings.offline_clipboard_recovery,
+        pending_filter_secrets: history_settings.pending_filter_secrets,
     })
 }
 
@@ -436,11 +447,22 @@ pub(crate) async fn get_history(app: AppHandle) -> Result<Vec<HistoryEntryView>,
 
 /// Clear the clipboard history (v0.4): in-memory list and the
 /// persisted history.json. The clipboard itself is untouched.
+///
+/// Round 2, #39: returns an error when the clear did not persist
+/// (the store verifies the file reads back empty), so the UI can say
+/// so instead of reporting success while the entries come back on
+/// the next start. The history lock is held across the clear + the
+/// disk write, serialising against `record_history`: a record that
+/// snapshots before the clear cannot save after it and resurrect
+/// entries.
 #[tauri::command]
-pub(crate) fn clear_history(state: State<'_, Arc<AppState>>) {
-    lock_or_recover(&state.history, "history", &state.file_logger).clear();
-    let _ = state.store.save_history(&[]);
+pub(crate) fn clear_history(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let mut history = lock_or_recover(&state.history, "history", &state.file_logger);
+    history.clear();
+    state.store.clear_history().map_err(|e| e.to_string())?;
+    drop(history);
     state.push_log("info", "clipboard history cleared".to_string());
+    Ok(())
 }
 
 /// Copy a history entry back to the clipboard (v0.4). The watcher
@@ -569,15 +591,93 @@ pub(crate) fn set_history_retention_hours(
         let pruned = prune_expired(&mut history, macwinsync_core::now_ms(), Some(max_age));
         if pruned > 0 {
             let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+            // Round 2, #39: hold the lock across the save (same
+            // serialisation as record_history / clear_history).
+            let saved = state.store.save_history(&snapshot);
             drop(history);
-            let _ = state.store.save_history(&snapshot);
-            state.push_log(
-                "info",
-                format!("pruned {pruned} expired clipboard history entries"),
-            );
+            match saved {
+                Ok(()) => state.push_log(
+                    "info",
+                    format!("pruned {pruned} expired clipboard history entries"),
+                ),
+                Err(e) => state.push_log(
+                    "warn",
+                    format!("failed to save pruned clipboard history: {e}"),
+                ),
+            }
         }
     }
     Ok(hours)
+}
+
+/// Offline-recovery setting (Round 2, Issue #39): whether a copy
+/// made while no peer is reachable is persisted for re-send after a
+/// restart. Separate from history: pausing history never silently
+/// changed offline behaviour, and vice versa. Defaults on (the
+/// pre-#39 behaviour); turning it off takes effect at once — any
+/// stored pending item is discarded, so a restart cannot resurrect
+/// it.
+#[tauri::command]
+pub(crate) fn set_offline_clipboard_recovery(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.offline_clipboard_recovery = enabled;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        if enabled {
+            "offline clipboard recovery enabled: copies made with no peer \
+             reachable will be re-sent after a restart"
+                .to_string()
+        } else {
+            "offline clipboard recovery disabled: copies made with no peer \
+             reachable will be lost on restart"
+                .to_string()
+        },
+    );
+    if !enabled {
+        if let Err(e) = state.store.clear_pending_clipboard() {
+            state.push_log("warn", format!("failed to discard pending clipboard: {e}"));
+        }
+    }
+    Ok(enabled)
+}
+
+/// Secret-filter setting for the pending item (Round 2, Issue #39):
+/// whether a clipboard text that looks like a password/token is
+/// kept out of the offline-recovery file. History has had this
+/// filter since #5; the pending path did not — a secret copied while
+/// offline was written to disk unfiltered. Defaults on. Applies to
+/// the next persist, not to an item already stored.
+#[tauri::command]
+pub(crate) fn set_pending_filter_secrets(
+    state: State<'_, Arc<AppState>>,
+    enabled: bool,
+) -> Result<bool, String> {
+    let mut settings = state.store.load_settings().unwrap_or_default();
+    settings.pending_filter_secrets = enabled;
+    state
+        .store
+        .save_settings(&settings)
+        .map_err(|e| e.to_string())?;
+    state.push_log(
+        "info",
+        if enabled {
+            "pending clipboard secret filter on: suspected passwords/tokens \
+             will not be saved for offline recovery"
+                .to_string()
+        } else {
+            "pending clipboard secret filter off: suspected passwords/tokens \
+             will be saved for offline recovery"
+                .to_string()
+        },
+    );
+    Ok(enabled)
 }
 
 /// Change the sync folder: validate the path, create it, persist the
