@@ -2,8 +2,9 @@
 //! channel with real temp dirs. A writes a file -> B receives it byte
 //! identical; B edits -> A receives; A deletes -> B deletes; a delete
 //! made while B is offline still propagates via tombstones after a
-//! reconnect (the manifest still lists the file, the tombstone is
-//! newer, so B is told to delete instead of re-sending).
+//! reconnect (the manifest still lists the file, the peer's copy
+//! still holds the deleted version, so B is told to delete instead
+//! of re-sending).
 //!
 //! Each side runs the same driver the desktop app uses: scan the
 //! folder every step, push local changes (meta + chunks + done), send
@@ -27,8 +28,9 @@ use std::time::Duration;
 /// Wall-clock ms. File mtimes are real filesystem times, so the
 /// driver's clock must be real too — a synthetic clock would stamp
 /// deletes older than every file and the tombstone comparison
-/// (deleted_ms > entry mtime) would never fire, so a deleted file
-/// would be re-downloaded instead of deleted on the peer.
+/// (deleted_ms > entry mtime, the fallback for tombstones with no
+/// target hash) would never fire, so a deleted file would be
+/// re-downloaded instead of deleted on the peer.
 fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -135,10 +137,21 @@ fn handle_env(
                             &Envelope::file_request(id, next_seq(seq), now, &path, resume_from),
                         );
                     }
-                    RemoteAction::DeleteRemote { path, deleted_ms } => {
+                    RemoteAction::DeleteRemote {
+                        path,
+                        deleted_ms,
+                        target_hash,
+                    } => {
                         send_env(
                             stream,
-                            &Envelope::file_delete(id, next_seq(seq), now, &path, deleted_ms),
+                            &Envelope::file_delete_with_target(
+                                id,
+                                next_seq(seq),
+                                now,
+                                &path,
+                                deleted_ms,
+                                target_hash.as_deref(),
+                            ),
                         );
                     }
                 }
@@ -193,7 +206,11 @@ fn handle_env(
         }
         MessageType::FileDelete => {
             if let (Some(path), Some(deleted_ms)) = (env.path, env.mtime_ms) {
-                let _ = engine.lock().unwrap().on_remote_delete(&path, deleted_ms);
+                let _ =
+                    engine
+                        .lock()
+                        .unwrap()
+                        .on_remote_delete(&path, deleted_ms, env.hash.as_deref());
             }
         }
         _ => {}
@@ -214,17 +231,28 @@ fn run_side(
     while !done.load(Ordering::Relaxed) {
         let now = now_ms();
         let root = engine.lock().unwrap().root().to_path_buf();
-        let (manifest, _skipped) = scan_dir(&root, Some(&last_manifest)).unwrap();
-        let changes = engine.lock().unwrap().on_local_scan(manifest.clone(), now);
-        last_manifest = manifest;
+        let report = scan_dir(&root, Some(&last_manifest)).unwrap();
+        last_manifest = report.manifest.clone();
+        let changes = engine.lock().unwrap().on_local_scan(report, now);
         for change in changes {
             match change {
                 LocalChange::Upsert(entry) => {
                     send_file(&mut stream, &id, &mut seq, &engine, &entry, 0)
                 }
-                LocalChange::Delete { path, deleted_ms } => send_env(
+                LocalChange::Delete {
+                    path,
+                    deleted_ms,
+                    target_hash,
+                } => send_env(
                     &mut stream,
-                    &Envelope::file_delete(&id, next_seq(&mut seq), now, &path, deleted_ms),
+                    &Envelope::file_delete_with_target(
+                        &id,
+                        next_seq(&mut seq),
+                        now,
+                        &path,
+                        deleted_ms,
+                        target_hash.as_deref(),
+                    ),
                 ),
             }
         }
@@ -232,16 +260,23 @@ fn run_side(
             last_manifest_sent = now;
             let (entries, tombs) = {
                 let eng = engine.lock().unwrap();
-                (eng.local_manifest(), eng.tombstones().clone())
+                (eng.local_manifest(), eng.tombstone_deletes())
             };
             send_env(
                 &mut stream,
                 &Envelope::file_manifest(&id, next_seq(&mut seq), now, entries),
             );
-            for (path, deleted_ms) in &tombs {
+            for (path, deleted_ms, target_hash) in &tombs {
                 send_env(
                     &mut stream,
-                    &Envelope::file_delete(&id, next_seq(&mut seq), now, path, *deleted_ms),
+                    &Envelope::file_delete_with_target(
+                        &id,
+                        next_seq(&mut seq),
+                        now,
+                        path,
+                        *deleted_ms,
+                        target_hash.as_deref(),
+                    ),
                 );
             }
         }
@@ -338,8 +373,8 @@ fn two_file_engines_sync_create_edit_delete_and_offline_delete() {
     // Let A's engine record the tombstone before reconnecting: run a
     // scan directly (the driver is stopped, so do it by hand).
     {
-        let (manifest, _) = scan_dir(&root_a, None).unwrap();
-        eng_a.lock().unwrap().on_local_scan(manifest, now_ms());
+        let report = scan_dir(&root_a, None).unwrap();
+        eng_a.lock().unwrap().on_local_scan(report, now_ms());
     }
     assert!(eng_a.lock().unwrap().tombstones().contains_key("other.txt"));
     let (a_stream2, b_stream2) = connect_pair(&a_id, &b_id);

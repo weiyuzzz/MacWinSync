@@ -39,15 +39,21 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
             let now = macwinsync_core::now_ms();
             let root =
                 lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger).clone();
-            let (manifest, skipped) = match scan_dir(&root, Some(&last_manifest)) {
+            let mut report = match scan_dir(&root, Some(&last_manifest)) {
                 Ok(m) => m,
                 Err(e) => {
                     state.push_log("warn", format!("file scan failed: {e}"));
                     continue;
                 }
             };
-            for s in &skipped {
+            for s in &report.skipped {
                 state.push_log("info", format!("skipped file {} ({})", s.path, s.reason));
+            }
+            if report.incomplete {
+                state.push_log(
+                    "warn",
+                    "file scan incomplete: some files or directories could not be read; keeping last valid manifest for them, no deletes issued for unreadable paths".to_string(),
+                );
             }
             // A file whose mtime is under 1 s old is still being
             // written. Hide its change from the engine this round
@@ -62,6 +68,9 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                 .into_iter()
                 .map(|e| (e.path.clone(), e))
                 .collect();
+            // The raw manifest stays the hash-reuse baseline for the
+            // next scan; only the engine gets the settled view.
+            let manifest = std::mem::take(&mut report.manifest);
             let mut filtered = manifest.clone();
             for (path, entry) in &manifest {
                 if old_local.get(path) != Some(entry) && now.saturating_sub(entry.mtime_ms) < 1000 {
@@ -75,11 +84,8 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                     }
                 }
             }
-            let changes = state
-                .file_engine
-                .lock()
-                .unwrap()
-                .on_local_scan(filtered, now);
+            report.manifest = filtered;
+            let changes = state.file_engine.lock().unwrap().on_local_scan(report, now);
             last_manifest = manifest;
             let paired = state.store.load_paired().unwrap_or_default();
             for change in changes {
@@ -89,16 +95,21 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                             send_file_to_peer(&state, &peer.id, &entry, 0);
                         }
                     }
-                    LocalChange::Delete { path, deleted_ms } => {
+                    LocalChange::Delete {
+                        path,
+                        deleted_ms,
+                        target_hash,
+                    } => {
                         for peer in &paired {
                             state.send_file_envelope(
                                 &peer.id,
-                                Envelope::file_delete(
+                                Envelope::file_delete_with_target(
                                     &state.identity.id,
                                     state.next_file_seq(),
                                     now,
                                     &path,
                                     deleted_ms,
+                                    target_hash.as_deref(),
                                 ),
                             );
                         }
