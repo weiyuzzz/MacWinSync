@@ -64,6 +64,15 @@ Changes on `main` after v0.4.2, not yet released.
   test asserts on the rendered output — a renamed element id or a
   render branch that throws for one status shape now fails CI
   instead of failing silently at runtime (Issue #42).
+- File scanning is event-driven instead of re-walking the whole
+  folder every 2 s: a filesystem watcher (`notify` — inotify /
+  FSEvents / ReadDirectoryChanges) reports changed paths and only
+  those are re-scanned (`scan_changed`); a full scan still
+  reconciles every 60 s, after a wake, and whenever the watcher is
+  unavailable, and every 10 minutes it re-hashes everything to
+  catch a same-size edit that kept its mtime (Issue #43). Reference
+  numbers at 2000 files: incremental scan ~2–3 ms vs warm full scan
+  ~8–11 ms (see `docs/PERF_BASELINE.md`).
 - Simultaneous dials no longer race: dials use a deterministic tie-break,
   Tailscale addresses are detected, and dial candidates are ranked by
   interface (Issues #12, #13, #14).
