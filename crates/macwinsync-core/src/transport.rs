@@ -492,6 +492,12 @@ pub struct PairingResponse {
     pub accepted: bool,
     pub device_id: String,
     pub name: String,
+    /// Why the request was rejected, when the listener knows (Round
+    /// 2, #35: a fingerprint change). Additive optional field: old
+    /// peers ignore it, old responses load as None — the same compat
+    /// rule as the heartbeat-ACK capability and the #32 delete hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl PairingRequest {
@@ -550,6 +556,25 @@ pub fn send_pair_request_tls(
     Ok((resp, fingerprint, der.as_ref().to_vec()))
 }
 
+/// Reject re-pairing a known device id under a different certificate
+/// fingerprint (Round 2, #35): a changed fingerprint means the
+/// device's identity changed (its identity was regenerated, or an
+/// impostor is presenting the same id) — silently re-pinning would
+/// defeat the pinning entirely. The user must unpair first, which is
+/// an explicit decision. A first pairing, and a re-pairing with the
+/// same fingerprint (e.g. the user re-entered the code), pass through
+/// unchanged — already-paired devices keep working without re-pairing.
+fn reject_fingerprint_change(store: &Store, id: &str, fingerprint: &str) -> Result<()> {
+    if let Some(existing) = store.load_paired()?.into_iter().find(|d| d.id == id) {
+        if existing.fingerprint != fingerprint {
+            return Err(err(format!(
+                "paired device {id} presented a different certificate fingerprint; unpair it first if this device was reinstalled"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Handle an incoming pairing request. `peer_fingerprint` and
 /// `peer_cert_der` come from the TLS handshake, not from the JSON
 /// payload. `accept` is the receiving user's explicit decision. On
@@ -569,8 +594,12 @@ pub fn handle_pair_request(
             accepted: false,
             device_id: identity.id.clone(),
             name: identity.name.clone(),
+            reason: None,
         });
     }
+    // Round 2, #35: check BEFORE writing anything — a changed
+    // fingerprint must not overwrite the pinned cert or record.
+    reject_fingerprint_change(store, &req.device_id, peer_fingerprint)?;
     let cert_pem = crate::device::der_to_pem(peer_cert_der);
     store.save_peer_cert(&req.device_id, &cert_pem)?;
     store.upsert_paired(PairedDevice {
@@ -586,6 +615,7 @@ pub fn handle_pair_request(
         accepted: true,
         device_id: identity.id.clone(),
         name: identity.name.clone(),
+        reason: None,
     })
 }
 
@@ -601,6 +631,10 @@ pub fn pin_peer_from_response(
         return Err(err("pairing was rejected by the other device"));
     }
     validate_device_id(&resp.device_id)?;
+    // Round 2, #35: same rule as `handle_pair_request` — a changed
+    // fingerprint must not silently re-pin the peer. Checked BEFORE
+    // writing the cert, so the pinned record survives untouched.
+    reject_fingerprint_change(store, &resp.device_id, peer_fingerprint)?;
     let cert_pem = crate::device::der_to_pem(peer_cert_der);
     store.save_peer_cert(&resp.device_id, &cert_pem)?;
     // Re-pairing must not wipe the address fallback: `upsert_paired`
@@ -923,6 +957,133 @@ mod tests {
             handle_pair_request(&store_b, &b, &req, &a.fingerprint().unwrap(), &a_der, true);
         assert!(result.is_err());
         assert!(store_b.load_paired().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_rejects_fingerprint_change_and_keeps_pinned_record() {
+        // Round 2, #35: a known device id presenting a DIFFERENT
+        // certificate fingerprint must not silently re-pin — on
+        // either side of the handshake. The pinned record and cert
+        // survive untouched, so the old (still valid) pairing keeps
+        // working and the user must explicitly unpair first.
+        let (a, b) = identities();
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_a = Store::new(dir_a.path().to_path_buf());
+        let store_b = Store::new(dir_b.path().to_path_buf());
+        let code = PairingCode::generate();
+        let req = PairingRequest::new(&a, &code);
+        let a_der = pem_to_der(&a.cert_pem).unwrap();
+        let b_der = pem_to_der(&b.cert_pem).unwrap();
+        let resp = handle_pair_request(&store_b, &b, &req, &a.fingerprint().unwrap(), &a_der, true)
+            .unwrap();
+        pin_peer_from_response(&store_a, &resp, &b.fingerprint().unwrap(), &b_der).unwrap();
+
+        // A "reinstalled" A: same device id, fresh identity (and a
+        // different fingerprint). Both directions must refuse it.
+        let a2 = crate::device::DeviceIdentity {
+            id: a.id.clone(),
+            ..DeviceIdentity::generate("MacA-reinstalled").unwrap()
+        };
+        assert_ne!(a2.fingerprint().unwrap(), a.fingerprint().unwrap());
+        let a2_der = pem_to_der(&a2.cert_pem).unwrap();
+        let req2 = PairingRequest::new(&a2, &code);
+        let err = handle_pair_request(
+            &store_b,
+            &b,
+            &req2,
+            &a2.fingerprint().unwrap(),
+            &a2_der,
+            true,
+        )
+        .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("different certificate fingerprint"));
+        // B's pinned record and cert are untouched.
+        assert_eq!(
+            store_b.load_paired().unwrap()[0].fingerprint,
+            a.fingerprint().unwrap()
+        );
+        assert_eq!(store_b.load_peer_cert(&a.id).unwrap(), a.cert_pem);
+        // The initiator side refuses the same way: a response naming
+        // B's id with a different fingerprint does not re-pin.
+        let b2 = DeviceIdentity::generate("WinB-reinstalled").unwrap();
+        let b2_der = pem_to_der(&b2.cert_pem).unwrap();
+        let resp2 = PairingResponse {
+            accepted: true,
+            device_id: b.id.clone(),
+            name: b.name.clone(),
+            reason: None,
+        };
+        let err = pin_peer_from_response(&store_a, &resp2, &b2.fingerprint().unwrap(), &b2_der)
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("different certificate fingerprint"));
+        assert_eq!(
+            store_a.load_paired().unwrap()[0].fingerprint,
+            b.fingerprint().unwrap()
+        );
+        assert_eq!(store_a.load_peer_cert(&b.id).unwrap(), b.cert_pem);
+    }
+
+    #[test]
+    fn re_pairing_same_fingerprint_updates_name_and_keeps_addrs() {
+        // Round 2, #35: re-pairing with the SAME fingerprint is
+        // still allowed (the user re-entered the code) — it updates
+        // the display name but keeps the remembered addresses, so an
+        // already-paired device keeps working without re-pairing.
+        let (_a, b) = identities();
+        let dir_a = tempfile::tempdir().unwrap();
+        let store_a = Store::new(dir_a.path().to_path_buf());
+        let b_der = pem_to_der(&b.cert_pem).unwrap();
+        let resp = PairingResponse {
+            accepted: true,
+            device_id: b.id.clone(),
+            name: b.name.clone(),
+            reason: None,
+        };
+        pin_peer_from_response(&store_a, &resp, &b.fingerprint().unwrap(), &b_der).unwrap();
+        // Seed a remembered address, then re-pair with a new name.
+        let addr: std::net::SocketAddr = "192.168.1.9:53318".parse().unwrap();
+        assert!(store_a.note_peer_addr_ok(&b.id, &addr).unwrap());
+        let resp2 = PairingResponse {
+            accepted: true,
+            device_id: b.id.clone(),
+            name: "WinB-renamed".to_string(),
+            reason: None,
+        };
+        pin_peer_from_response(&store_a, &resp2, &b.fingerprint().unwrap(), &b_der).unwrap();
+        let paired = store_a.load_paired().unwrap();
+        assert_eq!(paired.len(), 1);
+        assert_eq!(paired[0].name, "WinB-renamed");
+        assert_eq!(paired[0].fingerprint, b.fingerprint().unwrap());
+        assert_eq!(paired[0].last_addrs.len(), 1);
+        assert_eq!(paired[0].last_addrs[0].addr, "192.168.1.9:53318");
+    }
+
+    #[test]
+    fn pairing_response_reason_round_trips_and_old_responses_load() {
+        // Round 2, #35: the additive optional `reason` field
+        // serialises when present, and a response written by an old
+        // peer (no `reason` key) loads as None — both directions of
+        // the compat rule.
+        let resp = PairingResponse {
+            accepted: false,
+            device_id: "11111111-1111-1111-1111-111111111111".to_string(),
+            name: "WinB".to_string(),
+            reason: Some("fingerprint changed".to_string()),
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        assert!(json.contains("fingerprint changed"));
+        let back: PairingResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, resp);
+        let old: PairingResponse = serde_json::from_str(
+            r#"{"accepted":true,"device_id":"11111111-1111-1111-1111-111111111111","name":"WinB"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.reason, None);
     }
 
     #[test]
