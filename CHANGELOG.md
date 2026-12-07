@@ -59,6 +59,14 @@ Changes on `main` after v0.4.2, not yet released.
   content is no longer recorded in history (Issue #5).
 - The sync channel negotiates TLS 1.3 only; TLS 1.2-only peers can no
   longer connect (Issue #17).
+- The release workflow runs least-privilege (only the publish job can
+  write, and only it holds the OIDC token), pins every Action to a
+  commit SHA and the tools to fixed versions (Rust 1.100.1, Tauri
+  CLI 2.13.0), never overwrites a published asset, and ships a
+  SHA-256 digest plus a build-provenance attestation with every
+  installer, so a download traces back to its tag and commit
+  (Issue #41). The installers are still unsigned — see
+  `docs/RELEASE.md` for exactly what code signing needs.
 
 ### Changed
 

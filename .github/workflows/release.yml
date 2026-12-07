@@ -7,6 +7,30 @@ name: Release
 # how v0.3.4 shipped without NSBonjourServices and could not connect to a
 # Mac). Anything published from here is built from the tag and gated on the
 # checks below.
+#
+# Round 2, #41: the release is immutable and verifiable.
+# - Least privilege: the workflow defaults to `contents: read`; only the
+#   `publish` job gets `contents: write` (create the release, upload
+#   assets) plus `id-token: write` / `attestations: write` (build
+#   provenance). The build jobs can read the repo and nothing else.
+# - Every Action is pinned to a full commit SHA (the `# vN` comment is
+#   the tag the SHA was taken from — re-resolve it when bumping, never
+#   float the tag), and the tool versions are pinned too (Rust
+#   1.100.1, Tauri CLI 2.13.0). A future bump is a deliberate diff,
+#   not a silent upstream move.
+# - Assets are never overwritten: `gh release upload` runs WITHOUT
+#   `--clobber`, so re-running the workflow for a tag whose assets
+#   already exist fails loudly instead of silently replacing a
+#   shipped installer. To re-cut a tag, delete the release first.
+# - Every asset ships with a SHA-256 digest (`SHA256SUMS.txt`) and a
+#   SLSA build-provenance attestation (GitHub OIDC, no external
+#   certificate needed), so an installed package traces back to this
+#   tag, this commit, and this workflow run.
+# - Code signing is NOT done here yet: no Apple Developer ID or
+#   Windows code-signing certificate is available to this repo (see
+#   `docs/RELEASE.md` for exactly what signing needs). The digests +
+#   attestation above are the verifiable part that can be done
+#   without a certificate; do not mistake them for a signature.
 
 on:
   push:
@@ -18,7 +42,7 @@ on:
         required: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -29,7 +53,7 @@ jobs:
     name: Status window JS syntax
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
       # Regression guard for #33: a duplicate `const dropped` once broke
@@ -47,22 +71,23 @@ jobs:
     # Both architectures are cross-built here, so the host arch does not matter.
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: "1.100.1"
           targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache Tauri CLI
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-tauri
-          key: cargo-tauri-v2-macos-1
+          key: cargo-tauri-2.13.0-macos-1
 
       - name: Install Tauri CLI
-        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version 2.13.0 --locked
 
       - name: Build universal app
         working-directory: apps/desktop
@@ -97,7 +122,7 @@ jobs:
           cp target/universal-apple-darwin/release/bundle/dmg/*.dmg out/
           ls -lh out/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-dmg
           path: out/*.dmg
@@ -107,21 +132,23 @@ jobs:
     needs: js-syntax
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Cache Tauri CLI
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-tauri.exe
-          key: cargo-tauri-v2-windows-1
+          key: cargo-tauri-2.13.0-windows-1
 
       - name: Install Tauri CLI
         shell: bash
-        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version "^2" --locked
+        run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version 2.13.0 --locked
 
       - name: Build installer
         working-directory: apps/desktop
@@ -154,7 +181,7 @@ jobs:
           cp target/release/bundle/nsis/*.exe out/
           ls -lh out/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-installer
           path: out/*.exe
@@ -163,14 +190,45 @@ jobs:
     name: Publish release
     runs-on: ubuntu-latest
     needs: [macos, windows]
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
 
       - name: List assets
         run: ls -lhR dist
+
+      # Round 2, #41: one checksum file for every asset, uploaded
+      # alongside them — the user verifies a download against it
+      # instead of trusting the file name. Written here, in the
+      # publish job, so the digests cover exactly the files that
+      # ship (the build jobs' artifacts, as downloaded).
+      - name: Write checksums
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      # Round 2, #41: SLSA build provenance for every asset,
+      # attested with the workflow's OIDC identity — no external
+      # certificate needed. Anyone can check an installer against
+      # the release's attestation (`gh attestation verify`); a
+      # rebuild from the same tag and commit must produce the same
+      # digests. This is provenance, not code signing: the .dmg
+      # and .exe are still unsigned (see docs/RELEASE.md).
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "dist/*"
 
       - name: Create or update the release
         env:
@@ -179,10 +237,17 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          SHA=$(git rev-parse HEAD)
+          # Round 2, #41: no --clobber. An asset with the same name
+          # already on the release makes this step FAIL instead of
+          # silently replacing a shipped installer — a release is
+          # immutable once published. To re-cut a tag, delete the
+          # release first. Uploading a genuinely new asset to an
+          # existing release (a partial earlier run) still works.
           if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+            gh release upload "$TAG" dist/* --repo "$REPO"
           else
             gh release create "$TAG" dist/* --repo "$REPO" \
               --title "MacWinSync ${TAG#v}" \
-              --notes "Built from tag \`$TAG\` by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。"
+              --notes "Built from tag \`$TAG\` (commit \`$SHA\`) by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。校验：随附 SHA256SUMS.txt（\`sha256sum -c\`）；构建来源证明见该 release 的 attestations（\`gh attestation verify <文件> --repo $REPO\`）。安装包未做代码签名，见 docs/RELEASE.md。"
           fi

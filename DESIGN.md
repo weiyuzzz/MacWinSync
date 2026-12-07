@@ -1481,3 +1481,49 @@ survives). A peer that offers only TLS 1.2 (no released
 MacWinSync build does) can no longer connect at all. The
 advertised set is a superset of the old one, so old peers just
 try more addresses in an order they already sort.
+
+## Round 2 — release hardening (Issue #41, 2026-12-07)
+
+The release workflow (`.github/workflows/release.yml`) used to run
+with a workflow-wide `contents: write`, floating Action tags
+(`actions/checkout@v4`), a floating Rust toolchain (`stable`), a
+floating Tauri CLI (`--version "^2"`), and `gh release upload
+--clobber` — so a re-run could silently replace a shipped installer
+with a different build, and a compromised or moved Action tag could
+change what the release did without any diff in this repo.
+
+### What changed
+
+- **Least privilege.** The workflow defaults to `contents: read`.
+  Only the `publish` job gets `contents: write` (create the release,
+  upload assets) plus `id-token: write` / `attestations: write` for
+  build provenance. The build jobs can read the repo and nothing
+  else.
+- **Pinned inputs.** Every Action is pinned to a full commit SHA,
+  with the tag it came from in a `# vN` comment — re-resolve the SHA
+  when bumping, never float the tag. Tools are pinned too: Rust
+  `1.100.1`, Tauri CLI `2.13.0` (cache keys carry the version, so a
+  bump does not reuse a stale `cargo-tauri` binary). The runner
+  labels stay floating on purpose: GitHub rejects the pinned
+  `macos-14` label on this repo (see the comment in the workflow).
+- **Immutable assets.** `gh release upload` runs without `--clobber`.
+  An asset with the same name already on the release makes the step
+  fail instead of silently replacing a shipped installer. To re-cut
+  a tag, delete the release first; uploading a genuinely new asset
+  to an existing release still works.
+- **Digests + provenance.** The publish job writes `SHA256SUMS.txt`
+  over exactly the files that ship and uploads it alongside them,
+  then attests every asset with `actions/attest-build-provenance`
+  (GitHub OIDC identity — no external certificate needed). The
+  release notes record the tag and the exact commit. Verification
+  steps are in `docs/RELEASE.md`.
+
+### What this does NOT do
+
+The installers are still **unsigned**: no Apple Developer ID or
+Windows code-signing certificate is available to this repo, so
+Gatekeeper / SmartScreen still warn. The digests and the attestation
+prove which build a file came from; they are not a signature, and
+the docs say so explicitly instead of claiming signing. What signing
+needs (certificate, notarization credentials, bundle config,
+rotation plan) is listed as a checklist in `docs/RELEASE.md`.
