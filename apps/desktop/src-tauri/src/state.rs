@@ -688,8 +688,12 @@ impl AppState {
         );
         record_history_entry(&mut history, entry);
         let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+        // Round 2, #39: the lock is held across the save — a
+        // concurrent clear_history must not slip in between the
+        // snapshot and the write and resurrect entries on disk.
+        let saved = self.store.save_history(&snapshot);
         drop(history);
-        if let Err(e) = self.store.save_history(&snapshot) {
+        if let Err(e) = saved {
             self.push_log("warn", format!("failed to save clipboard history: {e}"));
         }
     }

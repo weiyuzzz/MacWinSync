@@ -146,6 +146,20 @@ pub struct SyncSettings {
     /// behaviour, so retention is opt-in; set 24 for a day.
     #[serde(default)]
     pub history_retention_hours: u64,
+    /// Persist the offline clipboard item for re-send after a restart
+    /// (Phase 3, #11) — Round 2, #39 splits this off from history:
+    /// turning it off means a copy made while no peer is reachable is
+    /// simply lost on restart, and any stored pending item is
+    /// discarded. Default true: the pre-#39 behaviour.
+    #[serde(default = "default_true")]
+    pub offline_clipboard_recovery: bool,
+    /// Apply the secret filter to the offline pending item too
+    /// (Round 2, #39): a clip that looks like a password/token is
+    /// not persisted for re-send. History had this filter since #5;
+    /// the pending path did not — a secret copied while offline was
+    /// written to disk unfiltered. Default true.
+    #[serde(default = "default_true")]
+    pub pending_filter_secrets: bool,
 }
 
 /// Serde default for a field whose default is true: `#[serde(default)]`
@@ -164,6 +178,8 @@ impl Default for SyncSettings {
             history_paused: false,
             history_filter_secrets: true,
             history_retention_hours: 0,
+            offline_clipboard_recovery: true,
+            pending_filter_secrets: true,
         }
     }
 }
@@ -219,7 +235,7 @@ impl Store {
     /// Unix mode 0600 + a Windows current-user-only ACL (Phase 2,
     /// Issue #5). See `atomic_write_mode` for where the restriction
     /// is applied.
-    fn atomic_write_private(&self, name: &str, bytes: &[u8]) -> Result<()> {
+    pub(crate) fn atomic_write_private(&self, name: &str, bytes: &[u8]) -> Result<()> {
         self.atomic_write_mode(name, bytes, Some(0o600), true)
     }
 
@@ -304,22 +320,87 @@ impl Store {
         }
     }
 
+    /// Read a protected file (Round 2, #39) and return its plaintext
+    /// plus whether it was a legacy plaintext file (needs migration).
+    /// Missing file → None. An encrypted blob that fails to decrypt,
+    /// or bytes that are neither encrypted nor (for the caller's JSON
+    /// parse) usable, also give None — callers treat that as "no
+    /// data", exactly like a corrupt file today.
+    fn load_protected_bytes(&self, name: &str) -> Option<(Vec<u8>, bool)> {
+        let bytes = match self.read(name) {
+            Ok(Some(b)) => b,
+            _ => return None,
+        };
+        if crate::protected::is_encrypted(&bytes) {
+            match crate::protected::decrypt(self, &bytes) {
+                Ok(plain) => Some((plain, false)),
+                Err(e) => {
+                    crate::diag(format!(
+                        "MacWinSync: cannot decrypt {name} ({e}); treating as empty"
+                    ));
+                    None
+                }
+            }
+        } else {
+            // Legacy plaintext (pre-#39): still readable, migrated
+            // by the caller on the next save.
+            Some((bytes, true))
+        }
+    }
+
     /// Load the clipboard history (v0.4); missing or corrupt file
     /// means an empty history, never a startup failure — history is
-    /// a convenience, not state the app depends on.
+    /// a convenience, not state the app depends on. A legacy
+    /// plaintext file is migrated to protected storage on load
+    /// (Round 2, #39).
     pub fn load_history(&self) -> Vec<crate::history::HistoryEntry> {
-        match self.read("history.json") {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            _ => Vec::new(),
+        match self.load_protected_bytes("history.json") {
+            Some((plain, was_legacy)) => {
+                let entries: Vec<crate::history::HistoryEntry> =
+                    serde_json::from_slice(&plain).unwrap_or_default();
+                if was_legacy {
+                    // Best-effort: a failed re-save leaves the
+                    // plaintext file, which still loads next time.
+                    if self.save_history(&entries).is_ok() {
+                        crate::diag(
+                            "MacWinSync: migrated legacy plaintext history.json \
+                             to protected storage",
+                        );
+                    }
+                }
+                entries
+            }
+            None => Vec::new(),
         }
     }
 
     /// Save the clipboard history (Phase 2, Issue #5: a private
     /// write — 0600 on Unix, current-user-only ACL on Windows —
     /// because history holds clipboard contents, passwords included).
+    /// Round 2, #39: the bytes are encrypted first (see
+    /// `protected`), so a stolen data dir no longer yields plaintext
+    /// clips. An encryption failure is an error, never a silent
+    /// plaintext write.
     pub fn save_history(&self, entries: &[crate::history::HistoryEntry]) -> Result<()> {
-        let bytes = serde_json::to_vec(entries)?;
+        let plain = serde_json::to_vec(entries)?;
+        let bytes = crate::protected::encrypt(self, &plain)?;
         self.atomic_write_private("history.json", &bytes)
+    }
+
+    /// Clear the clipboard history (Round 2, #39): write an empty
+    /// history and verify it reads back empty, so the caller gets
+    /// reliable feedback instead of the old fire-and-forget `let _ =`.
+    /// The in-memory list is the caller's job — it holds the history
+    /// lock across the clear + this write, so a concurrent record
+    /// cannot resurrect entries (see `clear_history` in commands).
+    pub fn clear_history(&self) -> Result<()> {
+        self.save_history(&[])?;
+        if !self.load_history().is_empty() {
+            return Err(err(
+                "history clear did not persist: history.json still reads back non-empty",
+            ));
+        }
+        Ok(())
     }
 
     /// Load the last clipboard envelope that was queued for sending
@@ -329,27 +410,45 @@ impl Store {
     /// ("latest wins" — the outbox is not an unbounded queue).
     /// Bounded by the wire caps (text <= 1 MiB, image <= 2 MiB
     /// PNG); images are kept as-is, one at most, never accumulated.
+    /// A legacy plaintext file is migrated to protected storage on
+    /// load (Round 2, #39).
     pub fn load_pending_clipboard(&self) -> Option<crate::protocol::Envelope> {
-        match self.read("pending-clipboard.json") {
-            Ok(Some(bytes)) => serde_json::from_slice(&bytes).ok(),
-            _ => None,
+        let (plain, was_legacy) = self.load_protected_bytes("pending-clipboard.json")?;
+        let env: crate::protocol::Envelope = serde_json::from_slice(&plain).ok()?;
+        if was_legacy {
+            let _ = self.save_pending_clipboard(&env);
         }
+        Some(env)
     }
 
     /// Persist the latest queued clipboard envelope (Phase 3, #11),
     /// overwriting any earlier one. A private write, like history:
     /// the envelope can hold a password or token the user copied.
+    /// Round 2, #39: the bytes are encrypted first (see
+    /// `protected`); an encryption failure is an error, never a
+    /// silent plaintext write.
     pub fn save_pending_clipboard(&self, env: &crate::protocol::Envelope) -> Result<()> {
-        let bytes = serde_json::to_vec(env)?;
+        let plain = serde_json::to_vec(env)?;
+        let bytes = crate::protected::encrypt(self, &plain)?;
         self.atomic_write_private("pending-clipboard.json", &bytes)
     }
 
     /// Forget the persisted pending clipboard item, once no peer
     /// outbox still holds it (delivered, dropped, or pruned).
-    /// Best-effort: a stale file is re-read and re-queued on the
-    /// next start, which the peer dedups — never an error.
-    pub fn clear_pending_clipboard(&self) {
-        let _ = fs::remove_file(self.dir.join("pending-clipboard.json"));
+    /// Returns Err when the file could not be removed or is still
+    /// there afterwards (Round 2, #39) — the sender logs it instead
+    /// of assuming the item is gone. A missing file is already
+    /// forgotten, not an error.
+    pub fn clear_pending_clipboard(&self) -> Result<()> {
+        match fs::remove_file(self.dir.join("pending-clipboard.json")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        if self.dir.join("pending-clipboard.json").exists() {
+            return Err(err("pending clipboard file is still present after clear"));
+        }
+        Ok(())
     }
 
     /// Load the device record, or create + persist a fresh one.
@@ -638,10 +737,10 @@ mod tests {
         let newer = crate::protocol::Envelope::clipboard_text("device-a", 2, 2000, "newer copy");
         s.save_pending_clipboard(&newer).unwrap();
         assert_eq!(s.load_pending_clipboard().as_ref(), Some(&newer));
-        s.clear_pending_clipboard();
+        s.clear_pending_clipboard().unwrap();
         assert!(s.load_pending_clipboard().is_none());
         // Clearing twice is fine.
-        s.clear_pending_clipboard();
+        s.clear_pending_clipboard().unwrap();
     }
 
     #[test]
@@ -854,9 +953,119 @@ mod tests {
             history_paused: true,
             history_filter_secrets: false,
             history_retention_hours: 24,
+            offline_clipboard_recovery: false,
+            pending_filter_secrets: false,
         };
         s.save_settings(&want).unwrap();
         assert_eq!(s.load_settings().unwrap(), want);
+    }
+
+    #[test]
+    fn clipboard_privacy_settings_default_on_and_old_json_loads_them_on() {
+        // Round 2, #39: both new settings default to true (the
+        // pre-#39 behaviour), and a settings.json written before
+        // them loads them as true — not false, which is what
+        // `#[serde(default)]` on a bool would give.
+        let s = SyncSettings::default();
+        assert!(s.offline_clipboard_recovery);
+        assert!(s.pending_filter_secrets);
+        let (dir, s) = tmp_store();
+        std::fs::write(dir.path().join("settings.json"), r#"{"auto_start":true}"#).unwrap();
+        let loaded = s.load_settings().unwrap();
+        assert!(loaded.offline_clipboard_recovery);
+        assert!(loaded.pending_filter_secrets);
+    }
+
+    #[test]
+    fn history_is_encrypted_at_rest_and_migrates_legacy_plaintext() {
+        // Round 2, #39: history.json on disk is ciphertext, never
+        // the plaintext clips — and a pre-#39 plaintext file still
+        // loads, then migrates to ciphertext on the spot.
+        let (dir, s) = tmp_store();
+        let entries = vec![crate::history::HistoryEntry::text(
+            "my password is hunter2, do not steal",
+            crate::history::HistorySource::Local,
+            1000,
+        )];
+        s.save_history(&entries).unwrap();
+        let raw = std::fs::read(dir.path().join("history.json")).unwrap();
+        assert!(crate::protected::is_encrypted(&raw));
+        assert!(!String::from_utf8_lossy(&raw).contains("hunter2"));
+        assert_eq!(s.load_history(), entries);
+
+        // Legacy plaintext file: loads fine, and the file is
+        // rewritten encrypted by the load itself.
+        std::fs::write(
+            dir.path().join("history.json"),
+            serde_json::to_vec(&entries).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s.load_history(), entries);
+        let raw = std::fs::read(dir.path().join("history.json")).unwrap();
+        assert!(crate::protected::is_encrypted(&raw));
+        assert_eq!(s.load_history(), entries);
+    }
+
+    #[test]
+    fn history_with_lost_key_loads_as_empty() {
+        // Round 2, #39: a blob whose key is gone (fresh install, or
+        // a wiped data dir) loads as empty history — never as
+        // garbage, never a startup failure.
+        let (dir, s) = tmp_store();
+        let entries = vec![crate::history::HistoryEntry::text(
+            "hello",
+            crate::history::HistorySource::Local,
+            1000,
+        )];
+        s.save_history(&entries).unwrap();
+        assert_eq!(s.load_history(), entries);
+        std::fs::remove_file(dir.path().join("history.key")).unwrap();
+        assert!(s.load_history().is_empty());
+    }
+
+    #[test]
+    fn pending_is_encrypted_at_rest_and_migrates_legacy_plaintext() {
+        // Round 2, #39: same story as history, for the pending item.
+        let (dir, s) = tmp_store();
+        let env = crate::protocol::Envelope::clipboard_text("device-a", 1, 1000, "unsent copy");
+        s.save_pending_clipboard(&env).unwrap();
+        let raw = std::fs::read(dir.path().join("pending-clipboard.json")).unwrap();
+        assert!(crate::protected::is_encrypted(&raw));
+        assert!(!String::from_utf8_lossy(&raw).contains("unsent copy"));
+        assert_eq!(s.load_pending_clipboard().as_ref(), Some(&env));
+
+        std::fs::write(
+            dir.path().join("pending-clipboard.json"),
+            serde_json::to_vec(&env).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(s.load_pending_clipboard().as_ref(), Some(&env));
+        let raw = std::fs::read(dir.path().join("pending-clipboard.json")).unwrap();
+        assert!(crate::protected::is_encrypted(&raw));
+    }
+
+    #[test]
+    fn history_clear_verifies_on_disk_and_pending_clear_removes_file() {
+        // Round 2, #39: clearing reports success only when the file
+        // really is empty / gone — and clearing twice is fine.
+        let (_d, s) = tmp_store();
+        let entries = vec![crate::history::HistoryEntry::text(
+            "hello",
+            crate::history::HistorySource::Local,
+            1000,
+        )];
+        s.save_history(&entries).unwrap();
+        assert_eq!(s.load_history(), entries);
+        s.clear_history().unwrap();
+        assert!(s.load_history().is_empty());
+        s.clear_history().unwrap();
+
+        let env = crate::protocol::Envelope::clipboard_text("device-a", 1, 1000, "unsent copy");
+        s.save_pending_clipboard(&env).unwrap();
+        assert!(s.load_pending_clipboard().is_some());
+        s.clear_pending_clipboard().unwrap();
+        assert!(s.load_pending_clipboard().is_none());
+        s.clear_pending_clipboard().unwrap();
     }
 
     #[test]

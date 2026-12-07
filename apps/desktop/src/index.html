@@ -210,10 +210,16 @@
   never leaves this machine. Click Copy to put one back on the
   clipboard; it syncs to the peer as a normal copy.</p>
   <p>On Windows, history.json and the identity key are restricted to
-  the current user; on macOS/Linux they are written 0600.</p>
+  the current user; on macOS/Linux they are written 0600. Since the
+  audit round-2 fix, history.json and the offline pending item are
+  also encrypted on disk (AES-256-GCM, per-installation key in the
+  OS key store) — a stolen data folder no longer yields plaintext
+  clips.</p>
   <label><input type="checkbox" id="history_paused"> Pause history recording</label>
   <label><input type="checkbox" id="history_filter_secrets"> Don&rsquo;t record suspected secrets (passwords, tokens)</label>
   <label>Auto-expire history after <input type="number" id="history_retention_hours" min="0" step="1"> hours (0 = never)</label>
+  <label><input type="checkbox" id="offline_clipboard_recovery"> Re-send copies made while no peer is reachable, after a restart (offline recovery)</label>
+  <label><input type="checkbox" id="pending_filter_secrets"> Don&rsquo;t save suspected secrets for offline recovery</label>
   <p id="history_privacy_state" class="muted"></p>
   <p id="history_privacy_result" class="muted"></p>
   <div id="history_list"><p class="muted">No history yet.</p></div>

@@ -47,7 +47,9 @@ use crate::commands::remove_peer;
 use crate::commands::set_history_filter_secrets;
 use crate::commands::set_history_paused;
 use crate::commands::set_history_retention_hours;
+use crate::commands::set_offline_clipboard_recovery;
 use crate::commands::set_paused;
+use crate::commands::set_pending_filter_secrets;
 use crate::commands::set_sync_folder;
 use crate::discovery::probe_all;
 use crate::discovery::spawn_discovery;
@@ -309,8 +311,12 @@ fn main() {
             let pruned = prune_expired(&mut history, macwinsync_core::now_ms(), Some(max_age));
             if pruned > 0 {
                 let snapshot: Vec<HistoryEntry> = history.iter().cloned().collect();
+                // Round 2, #39: hold the lock across the save — the
+                // watcher thread is not running yet at startup, but
+                // the same rule applies everywhere a snapshot is saved.
+                let saved = store.save_history(&snapshot);
                 drop(history);
-                if store.save_history(&snapshot).is_ok() {
+                if saved.is_ok() {
                     state.push_log(
                         "info",
                         format!("pruned {pruned} expired clipboard history entries on startup"),
@@ -436,6 +442,8 @@ fn main() {
             set_history_paused,
             set_history_filter_secrets,
             set_history_retention_hours,
+            set_offline_clipboard_recovery,
+            set_pending_filter_secrets,
             set_auto_start
         ])
         .setup(move |app| {

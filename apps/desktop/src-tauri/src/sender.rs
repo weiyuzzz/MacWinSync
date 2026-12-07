@@ -181,12 +181,47 @@ pub(crate) fn spawn_sender_worker(
                     // paired peers there is nobody to send to: drop
                     // the persisted copy too, so a restart does not
                     // keep re-queueing an undeliverable item.
-                    if is_clipboard && paired.is_empty() {
-                        state.store.clear_pending_clipboard();
-                        persisted_clipboard = None;
-                    } else if is_clipboard {
-                        if let Some(hash) = env.hash.clone() {
-                            if let Err(e) = state.store.save_pending_clipboard(&env) {
+                    //
+                    // Round 2, #39: offline recovery is a separate
+                    // setting from history — when it is off, nothing
+                    // is persisted and any stored item is discarded.
+                    // And the secret filter applies here too: a
+                    // clip that looks like a password/token is never
+                    // written to disk for re-send (history has had
+                    // this filter since #5; the pending path did not).
+                    if is_clipboard {
+                        let settings = state.store.load_settings().unwrap_or_default();
+                        if !settings.offline_clipboard_recovery {
+                            if let Err(e) = state.store.clear_pending_clipboard() {
+                                state.push_log(
+                                    "warn",
+                                    format!("failed to discard pending clipboard: {e}"),
+                                );
+                            }
+                            persisted_clipboard = None;
+                        } else if paired.is_empty() {
+                            if let Err(e) = state.store.clear_pending_clipboard() {
+                                state.push_log(
+                                    "warn",
+                                    format!("failed to clear pending clipboard: {e}"),
+                                );
+                            }
+                            persisted_clipboard = None;
+                        } else if let Some(hash) = env.hash.clone() {
+                            let secret = settings.pending_filter_secrets
+                                && matches!(env.msg_type, MessageType::ClipboardText)
+                                && env
+                                    .text
+                                    .as_deref()
+                                    .is_some_and(macwinsync_core::history::looks_like_secret);
+                            if secret {
+                                state.push_log(
+                                    "info",
+                                    "skipped persisting a suspected secret as the \
+                                     pending clipboard item"
+                                        .to_string(),
+                                );
+                            } else if let Err(e) = state.store.save_pending_clipboard(&env) {
                                 state.push_log(
                                     "warn",
                                     format!("failed to persist pending clipboard: {e}"),
@@ -640,7 +675,9 @@ pub(crate) fn spawn_sender_worker(
                     .values()
                     .any(|q| q.iter().any(|e| e.hash.as_deref() == Some(hash.as_str())));
                 if !still_queued {
-                    state.store.clear_pending_clipboard();
+                    if let Err(e) = state.store.clear_pending_clipboard() {
+                        state.push_log("warn", format!("failed to clear pending clipboard: {e}"));
+                    }
                     persisted_clipboard = None;
                 }
             }

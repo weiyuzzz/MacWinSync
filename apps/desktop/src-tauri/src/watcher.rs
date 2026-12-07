@@ -48,7 +48,20 @@ pub(crate) fn spawn_sync_loop(
     // ahead of any fresh copy. The peer dedups it by hash /
     // last-write-wins if it already received it, and the worker
     // clears the file once no outbox still holds it.
-    if let Some(env) = state.store.load_pending_clipboard() {
+    //
+    // Round 2, #39: when offline recovery is off, a stored pending
+    // item is discarded, not re-sent — and the file is removed so a
+    // later re-enable does not resurrect a stale copy.
+    if !state
+        .store
+        .load_settings()
+        .unwrap_or_default()
+        .offline_clipboard_recovery
+    {
+        if let Err(e) = state.store.clear_pending_clipboard() {
+            state.push_log("warn", format!("failed to discard pending clipboard: {e}"));
+        }
+    } else if let Some(env) = state.store.load_pending_clipboard() {
         if matches!(
             env.msg_type,
             MessageType::ClipboardText | MessageType::ClipboardImage

@@ -10,6 +10,7 @@ pub mod device;
 pub mod discovery;
 pub mod filesync;
 pub mod history;
+pub mod protected;
 pub mod protocol;
 pub mod store;
 pub mod sync;
