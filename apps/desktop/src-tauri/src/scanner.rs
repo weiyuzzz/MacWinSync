@@ -92,7 +92,7 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                 match change {
                     LocalChange::Upsert(entry) => {
                         for peer in &paired {
-                            send_file_to_peer(&state, &peer.id, &entry, 0);
+                            send_file_to_peer(&state, &peer.id, &entry, None);
                         }
                     }
                     LocalChange::Delete {

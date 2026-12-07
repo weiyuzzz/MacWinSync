@@ -1136,8 +1136,11 @@ An interrupted transfer no longer restarts from 0. The receiver
 keeps its temp file (`.macwinsync-tmp/<peer>-<hash>.part`) and its
 received byte count in `FileEngine.incoming`, and reports the offset
 in its `FileRequest` envelope (`offset` field, previously
-FileChunk-only). The sender starts its chunks there
-(`send_file_to_peer(..., resume_from)`, clamped to the file size);
+FileChunk-only). The sender queues a transfer task for the file that
+starts its chunks there (`send_file_to_peer(..., Some(resume_from))`,
+clamped to the file size by the task merge; Round 2, #36 reworked the
+sender to work one task per file instead of queueing one envelope per
+chunk, so a resume rewinds the task rather than re-queueing envelopes);
 the 60 s manifest re-send re-drives the transfer from the retained
 offset, so a disconnect mid-file is a pause, not a restart.
 
@@ -1197,16 +1200,91 @@ When even the 30 s ceiling cannot deliver a 64 KiB frame, the
 sender shrinks the chunk (`protocol::chunk_bytes_for`, ~1 s of
 transfer per frame at the measured rate, floor 8 KiB): the receiver
 accepts any chunk length, so this needs no negotiation. A count
-guard keeps the whole file under ~8000 envelopes so the sender's
-per-peer bulk queue (BULK_CAP 8192) never drops the oldest chunk
-mid-stream. Unmeasured or fast peers get the full 64 KiB, exactly
-as before — LAN throughput is unchanged.
+guard keeps the whole file under ~8000 envelopes. Unmeasured or
+fast peers get the full 64 KiB, exactly as before — LAN throughput
+is unchanged.
 
 The ceiling is deliberate: below ~1 KB/s sustained, even an 8 KiB
 frame cannot complete inside 30 s, and the answer is resume (one
 chunk per reconnect, banking progress each time), not a boundless
 wait. The missed-heartbeat drop (3 unanswered Pings, ~15 s) still
 catches a wedged peer before the ceiling does in practice.
+
+## Round 2 — transfer budget + incremental receive (Issues #36/#37, 2026-12-07)
+
+### Bounded transfer tasks + manifest paging (Issue #36)
+
+The sender no longer queues one envelope per chunk. `send_file_to_peer`
+now queues a single transfer task per file (`FileTransferRequest` ->
+sender worker's per-peer task queue, cap `MAX_TASKS_PER_PEER` = 1024
+tasks, metadata only), and the worker reads chunks from disk as it
+sends them, within the same 256 KiB per-tick budget the bulk queue
+already used. A 256 MiB file is one small task, not ~4100 envelopes:
+the bulk queue can no longer drop a chunk mid-stream, memory stays
+bounded however large the file or the directory is, and a connection
+failure leaves the task at the head with its offset — the receiver
+re-requests from what it holds and the task rewinds to that offset
+(`merge_transfer_task`: same version rewinds + re-sends FileMeta, a
+different version replaces the task, a new path past the cap is
+dropped and re-driven by the manifest cycle). The bulk queue now
+holds only file *control* envelopes (manifest pages, deletes,
+requests). A task is dropped whole — never half-sent — when the file
+is deleted locally (a FileDelete is already queued ahead of it) or
+becomes unreadable mid-send.
+
+A manifest over the 4 MiB single-frame limit used to fail `encode()`
+as a whole and could never be sent, even after a reconnect. It is now
+split into pages by exact encoded size (`protocol::paginate_manifest`,
+64 bytes of headroom for seq/ts digit growth) and sent as several
+FileManifest envelopes carrying the additive optional `page`/`pages`
+fields; the receiver accumulates the pages in
+`FileEngine::on_remote_manifest_page` and only processes the complete
+manifest. A manifest that fits is sent as one plain FileManifest,
+byte-identical to before. An old peer ignores the page fields and
+treats each page as a full manifest, which is safe: a partial manifest
+only under-syncs for that round (downloads and deletes are decided per
+listed entry, and the 60 s cycle re-drives the rest). Out-of-order or
+stale pages drop the accumulation; the next page 0 restarts it.
+
+Sent vs peer-saved are now distinguished: the receiver sends a
+`FileAck` (new message type, `path` + `hash` + `size` of the committed
+version) after `on_remote_done` commits, and the sender tracks files
+whose FileDone went out but whose ack has not arrived
+(`AppState::files_awaiting_save`, counters `files_sent_total` /
+`files_saved_total`, shown in the status window as "sent / saved").
+An old peer parses FileAck as Unknown and ignores it; a missing ack is
+never a failure, only "sent, not yet confirmed saved". FileAck is not
+a file type for the paused gate — an ack is bookkeeping, not file
+content.
+
+Clipboard latency behind file traffic is measurable: the priority
+queue stamps each envelope when it reaches the sender worker, and a
+successful clipboard send records the wait per peer
+(`AppState::clipboard_wait_ms`, last + max, shown per peer in the
+status window); a paste that waited over 1 s behind file traffic is
+also logged.
+
+### Incremental frame receive (Issue #37)
+
+The reader no longer reads frames with `read_exact`, whose local
+buffers vanished on a read timeout: a timeout mid-frame discarded the
+partially-read bytes, and the next call started a fresh frame at the
+wrong offset. Each connection now has a `FrameReceiver`
+(`transport::FrameReceiver`) holding the incremental receive buffer +
+cursor, and the reader polls through `recv_envelope_buffered`, which
+returns one of four distinct outcomes: `Envelope` (a complete frame),
+`Idle` (nothing arrived, nothing buffered — pure idle polling),
+`Incomplete` (bytes arrived but the frame is not whole yet — the
+partial bytes are retained), `Closed` (clean EOF). Errors are fatal
+to the connection: oversize frames, unsupported versions, too many
+undecodable frames, EOF mid-frame, and a whole-frame timeout — a frame
+that cannot complete within `FRAME_RECV_TIMEOUT` (60 s from its first
+byte) is dropped with its partial bytes discarded. A frame already
+fully buffered decodes without touching the socket, so a second frame
+that arrived with the first is returned on the next poll. The old
+blocking `recv_envelope` is unchanged (first-Hello path is now
+buffered too, with Idle still terminal after the 60 s window; tests
+still use the blocking form).
 
 ### Compatibility
 

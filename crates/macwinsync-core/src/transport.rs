@@ -426,6 +426,233 @@ pub fn recv_envelope<S: Read + Write>(stream: &mut S) -> Result<Option<Envelope>
     }
 }
 
+/// How long one frame may take from its first byte to completion
+/// (Round 2, #37): a frame that cannot complete inside this window
+/// is a wedged peer, not a slow one — the connection is dropped and
+/// the partial bytes discarded. 60 s matches SYNC_READ_TIMEOUT (the
+/// desktop's idle timeout on a sync connection) and is far above
+/// what a 64 KiB chunk frame needs even on the slowest link the
+/// adaptive write timeout still serves (~30 s per frame).
+pub const FRAME_RECV_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Outcome of one buffered receive poll (Round 2, #37). The four
+/// cases are deliberately distinct: idle polling, a frame still
+/// arriving, and a closed connection are all normal, while a frame
+/// that never completes (`Err`, whole-frame timeout) and a protocol
+/// violation (`Err`) are fatal to the connection.
+///
+/// The `Envelope` variant makes this enum 240 bytes; boxing it
+/// would buy nothing — the caller needs the envelope by value
+/// anyway (the old `recv_envelope` returned `Option<Envelope>` by
+/// value too), and one return per poll is not a hot path.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+pub enum RecvStatus {
+    /// A complete envelope was decoded.
+    Envelope(Envelope),
+    /// Nothing arrived before the read timeout and no partial frame
+    /// is buffered: pure idle polling — the caller should yield and
+    /// retry.
+    Idle,
+    /// Some bytes arrived but the frame is not complete yet; the
+    /// partial bytes are retained in the receiver, so the next poll
+    /// resumes the same frame instead of losing the boundary.
+    Incomplete,
+    /// Clean EOF with nothing buffered: the peer closed the
+    /// connection.
+    Closed,
+}
+
+/// Incremental frame receiver (Round 2, #37): one per connection,
+/// held by the reader thread. It owns the partially-read bytes of
+/// the frame in progress, so a read timeout mid-frame no longer
+/// discards them — the next poll continues the same frame and the
+/// stream never loses its boundary.
+///
+/// The old `recv_envelope` read the length prefix and the body with
+/// `read_exact`, whose local buffers vanished on a timeout error:
+/// after a timeout the next call started a fresh frame at the wrong
+/// offset, and a frame that arrived in segments could be misread as
+/// garbage (or silently dropped) instead of restored.
+#[derive(Debug, Default)]
+pub struct FrameReceiver {
+    /// Bytes of the frame in progress (header + partial body).
+    buf: Vec<u8>,
+    /// When the first byte of the current frame arrived; None while
+    /// no frame is in progress. Bounds the whole-frame wait (see
+    /// `frame_timed_out`).
+    frame_started: Option<std::time::Instant>,
+}
+
+impl FrameReceiver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bytes held for an incomplete frame (0 when idle).
+    pub fn buffered_bytes(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// True when a partial frame is held.
+    pub fn has_partial_frame(&self) -> bool {
+        !self.buf.is_empty()
+    }
+
+    /// Length of the frame being buffered, once its 4-byte header
+    /// arrived; None while the header is still incomplete.
+    fn frame_len(&self) -> Option<usize> {
+        if self.buf.len() < 4 {
+            return None;
+        }
+        Some(u32::from_be_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]) as usize)
+    }
+
+    /// Drop the partial frame (protocol error, whole-frame timeout,
+    /// or EOF mid-frame): the connection is being dropped anyway, so
+    /// the bytes must not survive into a later connection.
+    fn discard(&mut self) {
+        self.buf.clear();
+        self.frame_started = None;
+    }
+
+    /// Drop `consumed` leading bytes after a frame was decoded or
+    /// skipped. When bytes of the next frame remain, its whole-frame
+    /// clock restarts now: those bytes arrived with this read, so
+    /// their age is measured from here, not from the previous
+    /// frame's first byte.
+    fn drain(&mut self, consumed: usize) {
+        self.buf.drain(..consumed);
+        self.frame_started = if self.buf.is_empty() {
+            None
+        } else {
+            Some(std::time::Instant::now())
+        };
+    }
+}
+
+/// Pure predicate behind the whole-frame timeout (#37): a frame is
+/// timed out once `FRAME_RECV_TIMEOUT` passed since its first byte.
+/// Split out so tests can use fake instants instead of waiting 60 s.
+fn frame_timed_out(started: std::time::Instant, now: std::time::Instant) -> bool {
+    now.duration_since(started) >= FRAME_RECV_TIMEOUT
+}
+
+/// Read one envelope through a `FrameReceiver`, polling once. The
+/// receiver keeps any partial frame across calls, so a frame that
+/// arrives in segments — or that is interrupted by a read timeout —
+/// is restored instead of lost. Returns `Idle` when nothing arrived
+/// and nothing is buffered, `Incomplete` when bytes arrived but the
+/// frame is not whole yet, and `Closed` on clean EOF. Errors are
+/// fatal to the connection: oversize frames, unsupported versions,
+/// too many undecodable frames, EOF mid-frame, and a frame that
+/// makes no progress inside `FRAME_RECV_TIMEOUT` (whole-frame
+/// timeout — the partial bytes are discarded with the error).
+///
+/// A bad-JSON frame is skipped exactly like `recv_envelope` does
+/// (up to `MAX_SKIPPED_FRAMES` consecutive), and a frame already
+/// fully buffered is decoded without touching the socket — so a
+/// second frame that arrived with the first is returned on the next
+/// poll. `Interrupted` reads are retried inside the call; a
+/// `WouldBlock`/`TimedOut` read ends the poll as `Idle` or
+/// `Incomplete`.
+pub fn recv_envelope_buffered<S: Read + Write>(
+    stream: &mut S,
+    rx: &mut FrameReceiver,
+) -> Result<RecvStatus> {
+    use crate::protocol::{DecodeError, MAX_SKIPPED_FRAMES};
+    let mut skipped = 0usize;
+    loop {
+        // A complete frame already buffered decodes without touching
+        // the socket — this is how a second frame that arrived with
+        // the first is returned on the next poll.
+        if let Some(len) = rx.frame_len() {
+            if len > crate::protocol::MAX_FRAME_BYTES {
+                rx.discard();
+                return Err(Error(format!("frame too large: {len}")));
+            }
+            if rx.buf.len() >= 4 + len {
+                match decode(&rx.buf[..4 + len]) {
+                    Ok(Some((env, consumed))) => {
+                        debug_assert_eq!(consumed, 4 + len);
+                        rx.drain(consumed);
+                        return Ok(RecvStatus::Envelope(env));
+                    }
+                    // Unreachable: `decode` returns None only for a
+                    // short buffer, and the frame is whole here.
+                    // Fall through to read more rather than spin.
+                    Ok(None) => {}
+                    Err(DecodeError::InvalidJson(msg)) => {
+                        crate::diag(format!("MacWinSync: skipping undecodable frame: {msg}"));
+                        rx.drain(4 + len);
+                        skipped += 1;
+                        if skipped > MAX_SKIPPED_FRAMES {
+                            rx.discard();
+                            return Err(err(format!(
+                                "too many undecodable frames ({skipped} consecutive)"
+                            )));
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        rx.discard();
+                        return Err(e.into());
+                    }
+                }
+            }
+        }
+        // Need more bytes. The read asks for a full chunk, not just
+        // the bytes this frame still lacks: a peer usually sends
+        // frames back to back, and the extra bytes of the next frame
+        // stay buffered for the next poll instead of costing another
+        // syscall — and, with the 50 ms poll timeout, a read returns
+        // as soon as any data arrives, so asking for more never
+        // waits longer.
+        let mut chunk = [0u8; 8192];
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if rx.buf.is_empty() {
+                    return Ok(RecvStatus::Closed);
+                }
+                let held = rx.buf.len();
+                rx.discard();
+                return Err(err(format!(
+                    "connection closed mid-frame ({held} bytes buffered)"
+                )));
+            }
+            Ok(m) => {
+                if rx.frame_started.is_none() {
+                    rx.frame_started = Some(std::time::Instant::now());
+                }
+                rx.buf.extend_from_slice(&chunk[..m]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                if rx.buf.is_empty() {
+                    return Ok(RecvStatus::Idle);
+                }
+                if rx
+                    .frame_started
+                    .is_some_and(|started| frame_timed_out(started, std::time::Instant::now()))
+                {
+                    let held = rx.buf.len();
+                    rx.discard();
+                    return Err(err(format!(
+                        "frame receive timed out ({} bytes buffered, no complete frame in {}s)",
+                        held,
+                        FRAME_RECV_TIMEOUT.as_secs()
+                    )));
+                }
+                return Ok(RecvStatus::Incomplete);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 /// True when a transport error is just a socket read timeout (no data
 /// yet), not a real failure. `Error` erases `io::ErrorKind`, so this
 /// matches the `(os error N)` suffix: EAGAIN is 11 on Linux, 35 on
@@ -1239,6 +1466,218 @@ mod tests {
             result.is_err(),
             "6 consecutive bad frames must return Err, got {result:?}"
         );
+    }
+
+    #[test]
+    fn recv_envelope_buffered_restores_segmented_message() {
+        // Round 2, #37: a frame that arrives in small pieces, with a
+        // read timeout (WouldBlock) between pieces, is restored whole
+        // — the partial bytes survive each timeout in the receiver
+        // instead of being discarded with the failed read_exact.
+        let env = Envelope::clipboard_text("dev-a", 1, crate::now_ms(), "hello-segmented");
+        let frame = encode(&env).unwrap();
+        let mut reader = FlakyReader {
+            data: frame,
+            pos: 0,
+            chunk: 3,
+            block_every: 2,
+            reads: 0,
+        };
+        let mut rx = FrameReceiver::new();
+        let mut incompletes = 0usize;
+        let got = loop {
+            match recv_envelope_buffered(&mut reader, &mut rx).unwrap() {
+                RecvStatus::Envelope(env) => break env,
+                RecvStatus::Incomplete => {
+                    incompletes += 1;
+                    // A partial frame is held across the timeout.
+                    assert!(rx.has_partial_frame());
+                    assert!(rx.buffered_bytes() > 0);
+                }
+                other => panic!("expected Incomplete or Envelope, got {other:?}"),
+            }
+        };
+        assert!(
+            incompletes >= 1,
+            "the test must observe a mid-frame timeout"
+        );
+        assert_eq!(got.msg_type, MessageType::ClipboardText);
+        assert_eq!(got.text.as_deref(), Some("hello-segmented"));
+        assert!(!rx.has_partial_frame());
+    }
+
+    #[test]
+    fn recv_envelope_buffered_returns_idle_when_nothing_arrives() {
+        // A reader that always blocks: pure idle polling, nothing
+        // buffered — the caller yields and retries.
+        let mut reader = BlockingReader;
+        let mut rx = FrameReceiver::new();
+        assert!(matches!(
+            recv_envelope_buffered(&mut reader, &mut rx).unwrap(),
+            RecvStatus::Idle
+        ));
+        assert_eq!(rx.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn recv_envelope_buffered_returns_second_buffered_frame_without_reading() {
+        // Two frames arrive together: the first poll returns the
+        // first envelope and keeps the second buffered; the next poll
+        // returns it without touching the (now exhausted) socket.
+        let first = Envelope::ping("dev-a", 1, crate::now_ms());
+        let second = Envelope::clipboard_text("dev-a", 2, crate::now_ms(), "second");
+        let mut bytes = encode(&first).unwrap();
+        bytes.extend_from_slice(&encode(&second).unwrap());
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut rx = FrameReceiver::new();
+        let got_first = recv_envelope_buffered(&mut cursor, &mut rx).unwrap();
+        assert!(
+            matches!(got_first, RecvStatus::Envelope(ref e) if e.msg_type == MessageType::Ping)
+        );
+        assert!(rx.has_partial_frame(), "second frame stays buffered");
+        let got_second = recv_envelope_buffered(&mut cursor, &mut rx).unwrap();
+        assert!(
+            matches!(got_second, RecvStatus::Envelope(ref e) if e.text.as_deref() == Some("second"))
+        );
+        assert!(!rx.has_partial_frame());
+        // Clean EOF after the last frame.
+        assert!(matches!(
+            recv_envelope_buffered(&mut cursor, &mut rx).unwrap(),
+            RecvStatus::Closed
+        ));
+    }
+
+    #[test]
+    fn recv_envelope_buffered_eof_mid_frame_is_an_error() {
+        // A truncated frame is a protocol error, not a clean EOF:
+        // the partial bytes are discarded, not kept for a later
+        // connection.
+        let env = Envelope::ping("dev-a", 1, crate::now_ms());
+        let frame = encode(&env).unwrap();
+        let mut cursor = std::io::Cursor::new(frame[..frame.len() - 3].to_vec());
+        let mut rx = FrameReceiver::new();
+        let result = recv_envelope_buffered(&mut cursor, &mut rx);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().0.contains("mid-frame"));
+        assert_eq!(rx.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn recv_envelope_buffered_skips_bad_json_frame_then_reads_good_one() {
+        // The skip rule survives segmentation: a bad frame followed
+        // by a good one, delivered in 4-byte pieces.
+        let good = Envelope::clipboard_text("dev-a", 1, crate::now_ms(), "hello");
+        let mut bytes = Vec::new();
+        let bad_json = b"{not json";
+        bytes.extend_from_slice(&(bad_json.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(bad_json);
+        bytes.extend_from_slice(&encode(&good).unwrap());
+        let mut reader = FlakyReader {
+            data: bytes,
+            pos: 0,
+            chunk: 4,
+            block_every: 0,
+            reads: 0,
+        };
+        let mut rx = FrameReceiver::new();
+        let got = loop {
+            match recv_envelope_buffered(&mut reader, &mut rx).unwrap() {
+                RecvStatus::Envelope(env) => break env,
+                RecvStatus::Incomplete => continue,
+                other => panic!("expected Incomplete or Envelope, got {other:?}"),
+            }
+        };
+        assert_eq!(got.msg_type, MessageType::ClipboardText);
+        assert_eq!(got.text.as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn recv_envelope_buffered_rejects_oversize_frame_and_clears_buffer() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&((crate::protocol::MAX_FRAME_BYTES + 1) as u32).to_be_bytes());
+        bytes.extend_from_slice(&[0u8; 16]);
+        let mut cursor = std::io::Cursor::new(bytes);
+        let mut rx = FrameReceiver::new();
+        let result = recv_envelope_buffered(&mut cursor, &mut rx);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().0.contains("frame too large"));
+        assert_eq!(rx.buffered_bytes(), 0);
+    }
+
+    #[test]
+    fn frame_timed_out_uses_the_whole_frame_window() {
+        // Pure predicate, fake instants: inside the 60 s window the
+        // frame is still alive, past it the frame is timed out.
+        let started = std::time::Instant::now();
+        assert!(!frame_timed_out(started, started + Duration::from_secs(59)));
+        assert!(frame_timed_out(
+            started,
+            started + FRAME_RECV_TIMEOUT + Duration::from_secs(1)
+        ));
+        assert_eq!(FRAME_RECV_TIMEOUT, Duration::from_secs(60));
+    }
+
+    /// A Read that yields its bytes in small chunks and returns
+    /// WouldBlock every `block_every`-th read (#37): a slow peer
+    /// whose frame arrives segmented. `block_every == 0` disables
+    /// the blocking.
+    struct FlakyReader {
+        data: Vec<u8>,
+        pos: usize,
+        chunk: usize,
+        block_every: usize,
+        reads: usize,
+    }
+
+    impl Read for FlakyReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            if self.block_every > 0 && self.reads % self.block_every == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "would block",
+                ));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = (self.data.len() - self.pos).min(buf.len()).min(self.chunk);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+
+    impl Write for FlakyReader {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A Read that never has data: every read times out.
+    struct BlockingReader;
+
+    impl Read for BlockingReader {
+        fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "would block",
+            ))
+        }
+    }
+
+    impl Write for BlockingReader {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
 
     #[test]

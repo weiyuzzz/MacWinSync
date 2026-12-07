@@ -79,6 +79,12 @@ function renderPaired(list, reconnecting) {
     sync.textContent = d.last_sync_ms
       ? 'last sync: ' + d.last_sync_kind + ' ' + relTime(d.last_sync_ms)
       : 'last sync: never';
+    // Clipboard queue wait (Round 2, #36): how long a paste sat in
+    // the outbox behind file traffic before it was written. Only
+    // shown once a clipboard item was actually sent to this peer.
+    if (d.clipboard_wait_ms) {
+      sync.textContent += ' · clipboard wait ' + d.clipboard_wait_ms + ' ms';
+    }
     left.appendChild(name);
     left.appendChild(meta);
     left.appendChild(sync);
@@ -194,6 +200,11 @@ async function refresh() {
     el('linked_peers').textContent = online + ' / ' + (s.paired || []).length + ' · ' + (s.connections ?? 0) + ' live';
     el('file_count').textContent = String(s.file_count ?? 0);
     el('files_synced').textContent = String(s.files_synced ?? 0);
+    // Files sent vs saved by the peer (Round 2, #36): "sent" is a
+    // FileDone written, "saved" is the peer's FileAck confirming the
+    // commit — a file that only left this machine reads sent > saved.
+    el('files_sent_saved').textContent =
+      String(s.files_sent ?? 0) + ' / ' + String(s.files_saved ?? 0);
     // File conflicts (Phase 2, #4): count + latest conflict file,
     // so a simultaneous edit is visible without reading the log.
     el('file_conflicts').textContent =

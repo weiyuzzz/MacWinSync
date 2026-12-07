@@ -37,11 +37,12 @@ use std::sync::Arc;
 pub(crate) fn spawn_sync_loop(
     state: Arc<AppState>,
     file_rx: std::sync::mpsc::Receiver<(String, Envelope)>,
+    file_task_rx: std::sync::mpsc::Receiver<crate::sender::FileTransferRequest>,
     sync_listener: TcpListener,
 ) {
     let (tx, rx) = std::sync::mpsc::channel::<Envelope>();
     *lock_or_recover(&state.send_tx, "send_tx", &state.file_logger) = Some(tx.clone());
-    spawn_sender_worker(state.clone(), rx, file_rx);
+    spawn_sender_worker(state.clone(), rx, file_rx, file_task_rx);
     // Phase 3, #11: resend the last clipboard item that was queued
     // when a previous run ended (an offline queue used to vanish on
     // restart). Queued before the watcher starts, so it goes out

@@ -23,7 +23,8 @@ use macwinsync_core::protocol::{
 };
 use macwinsync_core::sync::AppliedClipboard;
 use macwinsync_core::transport::{
-    accept_tls, build_server_config, peer_fingerprint, recv_envelope,
+    accept_tls, build_server_config, peer_fingerprint, recv_envelope_buffered, FrameReceiver,
+    RecvStatus,
 };
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
@@ -103,16 +104,26 @@ fn handle_sync_connection(
     state: &Arc<AppState>,
     mut stream: macwinsync_core::transport::TlsServerStream,
 ) -> bool {
-    // First envelope drives the TLS handshake.
-    let first = match recv_envelope(&mut stream) {
-        Ok(Some(env)) => env,
-        Ok(None) => return false,
-        Err(e) => {
-            state.push_log(
-                "warn",
-                format!("failed to read Hello on sync connection: {e}"),
-            );
-            return false;
+    // First envelope drives the TLS handshake. Read it through a
+    // FrameReceiver (Round 2, #37): a Hello that arrives segmented,
+    // or is interrupted by the 60 s read timeout mid-frame, is
+    // restored instead of lost. Idle (nothing in 60 s) still drops
+    // the connection, exactly as the old blocking read did on
+    // timeout; a frame that never completes is a whole-frame timeout
+    // error, also terminal.
+    let mut rx = FrameReceiver::new();
+    let first = loop {
+        match recv_envelope_buffered(&mut stream, &mut rx) {
+            Ok(RecvStatus::Envelope(env)) => break env,
+            Ok(RecvStatus::Incomplete) => continue,
+            Ok(RecvStatus::Idle) | Ok(RecvStatus::Closed) => return false,
+            Err(e) => {
+                state.push_log(
+                    "warn",
+                    format!("failed to read Hello on sync connection: {e}"),
+                );
+                return false;
+            }
         }
     };
     let peer_fp = match peer_fingerprint(stream.conn.peer_certificates()) {
@@ -186,7 +197,7 @@ fn handle_sync_connection(
 /// Applies every envelope the peer sends on this connection — this is
 /// what makes a single connection bidirectional: the dialling side no
 /// longer has to wait for the peer to dial back. Reuses the same
-/// `recv_envelope` + engine logic the old inbound handler used.
+/// `recv_envelope_buffered` + engine logic the old inbound handler used.
 /// Every registered connection — inbound or outbound — has exactly
 /// one reader thread, and that thread owns one `sync_connections`
 /// decrement when it exits (v0.2.1: the count covers both directions,
@@ -204,13 +215,18 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                 return;
             }
         };
+        // One FrameReceiver per connection (Round 2, #37): it holds
+        // the partially-read bytes of the frame in progress, so a
+        // read timeout mid-frame no longer discards them and the
+        // stream never loses its boundary.
+        let mut rx = FrameReceiver::new();
         loop {
-            let env = {
+            let outcome = {
                 let mut guard = lock_or_recover(&conn, "connection", &state.file_logger);
-                recv_envelope(&mut *guard)
+                recv_envelope_buffered(&mut *guard, &mut rx)
             };
-            match env {
-                Ok(Some(env)) => {
+            match outcome {
+                Ok(RecvStatus::Envelope(env)) => {
                     if env.origin != peer_id {
                         state.push_log("warn", "envelope origin mismatch; dropping".to_string());
                         continue;
@@ -337,11 +353,33 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                         // cycle re-drives them after resume.
                         MessageType::FileManifest if !file_blocked => {
                             let files = env.files.clone().unwrap_or_default();
-                            let actions = state
-                                .file_engine
-                                .lock()
-                                .unwrap()
-                                .on_remote_manifest(&peer_id, files);
+                            // Paged manifests (Round 2, #36): accumulate
+                            // the pages and only act once the manifest
+                            // is complete — a single page is never
+                            // processed as the peer's whole manifest.
+                            // A manifest with no page fields is a
+                            // complete one-page manifest, as before.
+                            let actions = match (env.page, env.pages) {
+                                (Some(page), Some(pages)) => lock_or_recover(
+                                    &state.file_engine,
+                                    "file_engine",
+                                    &state.file_logger,
+                                )
+                                .on_remote_manifest_page(&peer_id, files, page, pages),
+                                _ => Some(
+                                    lock_or_recover(
+                                        &state.file_engine,
+                                        "file_engine",
+                                        &state.file_logger,
+                                    )
+                                    .on_remote_manifest(&peer_id, files),
+                                ),
+                            };
+                            let Some(actions) = actions else {
+                                // More pages still expected: wait for
+                                // the next envelope on this connection.
+                                continue;
+                            };
                             for action in actions {
                                 match action {
                                     RemoteAction::Download(path) => {
@@ -390,9 +428,9 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                         MessageType::FileRequest if !file_blocked => {
                             // Resume (Phase 2, #10): the requester
                             // carries its already-received offset;
-                            // an old peer sends None (0), and
-                            // send_file_to_peer clamps it to the
-                            // file size on its side.
+                            // an old peer sends None (0), and the
+                            // sender's task rewinds to it (Round 2,
+                            // #36) instead of restarting from 0.
                             let resume_from = env.offset.unwrap_or(0);
                             if let Some(path) = &env.path {
                                 let entry = lock_or_recover(
@@ -402,7 +440,7 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                 )
                                 .on_file_request(path);
                                 if let Some(entry) = entry {
-                                    send_file_to_peer(&state, &peer_id, &entry, resume_from);
+                                    send_file_to_peer(&state, &peer_id, &entry, Some(resume_from));
                                 }
                             }
                         }
@@ -473,12 +511,22 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                     hash,
                                     mtime_ms: mtime,
                                 };
-                                match state
+                                let decision = state
                                     .file_engine
                                     .lock()
                                     .unwrap()
-                                    .on_remote_done(&peer_id, &entry)
-                                {
+                                    .on_remote_done(&peer_id, &entry);
+                                // The file is committed when the
+                                // decision says so — acknowledge it
+                                // (Round 2, #36), so the sender can
+                                // tell "saved by the peer" from merely
+                                // "FileDone written".
+                                let committed = matches!(
+                                    decision,
+                                    DoneDecision::Committed
+                                        | DoneDecision::CommittedWithConflict { .. }
+                                );
+                                match decision {
                                     DoneDecision::Committed => {
                                         state.push_log(
                                             "info",
@@ -513,6 +561,37 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                         );
                                     }
                                     DoneDecision::Unknown => {}
+                                }
+                                if committed {
+                                    // Sent directly on the connection,
+                                    // like the Pong: a tiny frame, and
+                                    // a failed ack is only a log line —
+                                    // the file IS committed here, and
+                                    // the sender re-sends it harmlessly
+                                    // on the next manifest cycle if it
+                                    // never learns it was saved. An old
+                                    // peer parses the ack as Unknown
+                                    // and ignores it.
+                                    let ack = Envelope::file_ack(
+                                        &state.identity.id,
+                                        state.next_file_seq(),
+                                        macwinsync_core::now_ms(),
+                                        &entry.path,
+                                        &entry.hash,
+                                        entry.size,
+                                    );
+                                    let mut guard =
+                                        lock_or_recover(&conn, "connection", &state.file_logger);
+                                    if let Err(e) = send_envelope_timed(&mut guard, &ack, None).0 {
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "failed to send FileAck for {} to peer {}: {e}",
+                                                entry.path,
+                                                short_id(&peer_id)
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -571,6 +650,22 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                         );
                                     }
                                     DeleteOutcome::NotFound => {}
+                                }
+                            }
+                        }
+                        MessageType::FileAck => {
+                            // The peer confirmed it saved a file we
+                            // sent (Round 2, #36): "sent" becomes
+                            // "saved by the peer". A duplicate or
+                            // unexpected ack is still counted, just not
+                            // awaited — `note_file_saved` returns
+                            // false for it and nothing is logged.
+                            if let Some(path) = env.path.clone() {
+                                if state.note_file_saved(&peer_id, &path) {
+                                    state.push_log(
+                                        "info",
+                                        format!("peer {} saved file {}", short_id(&peer_id), path),
+                                    );
                                 }
                             }
                         }
@@ -646,17 +741,21 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                         _ => {}
                     }
                 }
-                Ok(None) => break, // clean EOF: peer closed the connection
-                Err(e) if macwinsync_core::transport::is_read_timeout(&e) => {
-                    // Yield the connection mutex to the sender worker
-                    // (see `READ_YIELD`). Without this the reader
-                    // re-locks before the woken sender can run and
-                    // clipboard writes stall for seconds at a time.
+                Ok(RecvStatus::Idle) | Ok(RecvStatus::Incomplete) => {
+                    // Idle polling, or a frame still arriving with
+                    // its partial bytes retained in the receiver
+                    // (Round 2, #37): yield the connection mutex to
+                    // the sender worker (see `READ_YIELD`). Without
+                    // this the reader re-locks before the woken
+                    // sender can run and clipboard writes stall for
+                    // seconds at a time.
                     std::thread::sleep(READ_YIELD);
                     continue;
                 }
+                Ok(RecvStatus::Closed) => break, // clean EOF: peer closed the connection
                 Err(e) => {
-                    // Reset / TLS failure: log why, then drop the
+                    // Reset / TLS failure / whole-frame timeout /
+                    // protocol error: log why, then drop the
                     // connection (the disconnect itself is already
                     // logged by drop_conn via unmark_peer_live).
                     state.push_log(

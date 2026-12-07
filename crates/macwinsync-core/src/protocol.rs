@@ -125,6 +125,56 @@ pub fn write_timeout_for(frame_bytes: usize, measured_bps: Option<u64>) -> Durat
     (needed + Duration::from_millis(500)).clamp(WRITE_TIMEOUT_MIN, WRITE_TIMEOUT_MAX)
 }
 
+/// Exact encoded frame length of a manifest envelope carrying these
+/// entries (4-byte length prefix + JSON), measured with the real
+/// origin so the sender's budget check is exact, not estimated.
+fn manifest_frame_len(origin: &str, files: &[FileEntry]) -> usize {
+    let probe = Envelope::file_manifest(origin, 0, 0, files.to_vec());
+    serde_json::to_vec(&probe)
+        .map(|v| v.len() + 4)
+        .unwrap_or(usize::MAX)
+}
+
+/// Split a manifest into pages whose encoded frames fit within
+/// `max_frame_bytes` (Round 2, #36): a manifest over the single-frame
+/// limit used to fail `encode()` as a whole and could never be sent,
+/// even after a reconnect. Pages are measured exactly (see
+/// `manifest_frame_len`), with 64 bytes of headroom for the seq/ts
+/// digit growth between the probe (seq 0, ts 0) and the real send.
+/// A manifest that fits in one frame returns a single page, and the
+/// sender sends it as a plain (unpaged) FileManifest. A single entry
+/// that cannot fit even alone (an absurdly long path) still gets its
+/// own page — its send fails loudly like today's whole-manifest
+/// failure, but the other pages go through instead of the whole
+/// manifest being lost. Entry order is preserved across pages.
+pub fn paginate_manifest(
+    origin: &str,
+    files: &[FileEntry],
+    max_frame_bytes: usize,
+) -> Vec<Vec<FileEntry>> {
+    let budget = max_frame_bytes.saturating_sub(64);
+    let mut pages: Vec<Vec<FileEntry>> = Vec::new();
+    let mut current: Vec<FileEntry> = Vec::new();
+    // Encoded length of the page so far: the empty-manifest probe,
+    // plus each entry's JSON, plus one comma per entry after the
+    // first (the probe already carries the `[]` brackets).
+    let mut current_len = manifest_frame_len(origin, &[]);
+    for entry in files {
+        let entry_len = serde_json::to_vec(entry)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let add = entry_len + usize::from(!current.is_empty());
+        if current_len + add > budget && !current.is_empty() {
+            pages.push(std::mem::take(&mut current));
+            current_len = manifest_frame_len(origin, &[]);
+        }
+        current_len += entry_len + usize::from(!current.is_empty());
+        current.push(entry.clone());
+    }
+    pages.push(current);
+    pages
+}
+
 /// Estimated encoded frame size of an envelope, for the adaptive
 /// write timeout: the timeout scales with the frame, so it needs
 /// the size without serializing twice (`send_envelope` encodes
@@ -169,9 +219,11 @@ pub fn update_send_ewma(current_bps: Option<u64>, bytes: usize, elapsed: Duratio
 /// ceiling. Unmeasured (or fast) peers get the full
 /// [`FILE_CHUNK_BYTES`], exactly as before. The floor is
 /// [`FILE_CHUNK_MIN_BYTES`]; the count guard keeps the whole file
-/// under ~8000 envelopes, so the sender's per-peer bulk queue
-/// (BULK_CAP 8192) never drops the oldest chunk mid-stream — a
-/// dropped chunk aborts the transfer at the receiver.
+/// under ~8000 envelopes, so a slow peer's transfer stays
+/// manageable — and since Round 2, #36 the sender works one
+/// transfer task per file instead of queueing one envelope per
+/// chunk, a long file can no longer be cut short by a queue drop
+/// mid-stream at all.
 pub fn chunk_bytes_for(measured_bps: Option<u64>, file_size: u64) -> usize {
     let by_bandwidth = match measured_bps.filter(|b| *b > 0) {
         Some(bps) => (bps as usize).clamp(FILE_CHUNK_MIN_BYTES, FILE_CHUNK_BYTES),
@@ -207,6 +259,16 @@ pub enum MessageType {
     FileChunk,
     /// All chunks sent; receiver verifies the hash and commits (v0.2).
     FileDone,
+    /// The receiver committed a file we sent (Round 2, #36). It
+    /// carries the committed version's `path`, `hash`, and `size`,
+    /// so the sender can distinguish "sent" (FileDone written) from
+    /// "saved by the peer" (FileAck received). A peer that does not
+    /// know this type parses it as Unknown and ignores it — a
+    /// missing ack is never a failure, only "sent, not yet confirmed
+    /// saved". Not a file type for the paused gate: an ack is
+    /// bookkeeping, not file content, and must still apply while
+    /// paused.
+    FileAck,
     /// A file was deleted on the sender (v0.2).
     FileDelete,
     /// Fallback for message types this build does not know (e.g. a newer
@@ -300,6 +362,21 @@ pub struct Envelope {
     /// Absent on envelopes from older builds, which advertise nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caps: Option<u32>,
+    /// 0-based page index of this FileManifest within a paged
+    /// manifest (Round 2, #36). Absent means the manifest is
+    /// complete in this one envelope, exactly as before — a
+    /// single-page manifest is byte-identical to the pre-#36 form.
+    /// An old peer ignores these fields and treats each page as a
+    /// full manifest, which is safe: a partial manifest only
+    /// under-syncs for that round (downloads and deletes are decided
+    /// per listed entry, and the 60 s cycle re-drives the rest), so
+    /// no page can delete or overwrite anything the full manifest
+    /// would not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<u32>,
+    /// Total page count of a paged manifest. Present only with `page`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pages: Option<u32>,
 }
 
 impl Envelope {
@@ -319,6 +396,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -361,6 +440,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -381,6 +462,8 @@ impl Envelope {
             data: Some(B64.encode(png)),
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -400,6 +483,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -422,6 +507,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -441,6 +528,53 @@ impl Envelope {
             data: None,
             files: Some(files),
             caps: None,
+            page: None,
+            pages: None,
+        }
+    }
+
+    /// One page of a paged manifest (Round 2, #36): `page` is the
+    /// 0-based page index, `pages` the total page count. Only used
+    /// when the manifest does not fit in one frame — a manifest that
+    /// fits is sent as a plain `file_manifest`, byte-identical to
+    /// before, so an old peer never sees these fields at all.
+    pub fn file_manifest_paged(
+        origin: &str,
+        seq: u64,
+        ts_ms: u64,
+        files: Vec<FileEntry>,
+        page: u32,
+        pages: u32,
+    ) -> Self {
+        let mut env = Self::file_manifest(origin, seq, ts_ms, files);
+        env.page = Some(page);
+        env.pages = Some(pages);
+        env
+    }
+
+    /// Tell the sender we committed the file it sent (Round 2,
+    /// #36): `path` + `hash` of the committed version, `size` its
+    /// size. The sender treats the ack as "saved by the peer", as
+    /// opposed to merely "FileDone written". An old peer parses this
+    /// as Unknown and ignores it.
+    pub fn file_ack(origin: &str, seq: u64, ts_ms: u64, path: &str, hash: &str, size: u64) -> Self {
+        Self {
+            v: PROTOCOL_VERSION,
+            msg_type: MessageType::FileAck,
+            origin: origin.to_string(),
+            seq,
+            ts_ms,
+            text: None,
+            hash: Some(hash.to_string()),
+            path: Some(path.to_string()),
+            size: Some(size),
+            mtime_ms: None,
+            offset: None,
+            data: None,
+            files: None,
+            caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -470,6 +604,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -489,6 +625,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -515,6 +653,8 @@ impl Envelope {
             data: Some(data_base64.to_string()),
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -534,6 +674,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 
@@ -574,6 +716,8 @@ impl Envelope {
             data: None,
             files: None,
             caps: None,
+            page: None,
+            pages: None,
         }
     }
 }
@@ -1076,6 +1220,9 @@ mod tests {
         assert!(MessageType::FileChunk.is_file_type());
         assert!(MessageType::FileDone.is_file_type());
         assert!(MessageType::FileDelete.is_file_type());
+        // FileAck is bookkeeping about a committed file, not file
+        // content: it must still apply while paused (Round 2, #36).
+        assert!(!MessageType::FileAck.is_file_type());
     }
 
     #[test]
@@ -1085,7 +1232,124 @@ mod tests {
         assert!(!MessageType::Hello.is_image_type());
         assert!(!MessageType::Pong.is_image_type());
         assert!(!MessageType::FileChunk.is_image_type());
+        assert!(!MessageType::FileAck.is_image_type());
         assert!(!MessageType::Unknown.is_image_type());
+    }
+
+    #[test]
+    fn file_ack_round_trips_and_carries_committed_version() {
+        // Round 2, #36: the ack names the committed path + hash, so
+        // the sender can tell "saved by the peer" from merely sent.
+        let env = Envelope::file_ack("dev-a", 7, 1_700_000_000_000, "a/b.txt", "deadbeef", 1234);
+        assert_eq!(env.msg_type, MessageType::FileAck);
+        assert!(!env.is_file_type());
+        let frame = encode(&env).unwrap();
+        let (decoded, consumed) = decode(&frame).unwrap().unwrap();
+        assert_eq!(consumed, frame.len());
+        assert_eq!(decoded.msg_type, MessageType::FileAck);
+        assert_eq!(decoded.path.as_deref(), Some("a/b.txt"));
+        assert_eq!(decoded.hash.as_deref(), Some("deadbeef"));
+        assert_eq!(decoded.size, Some(1234));
+    }
+
+    #[test]
+    fn manifest_page_fields_are_absent_on_a_plain_manifest() {
+        // A manifest that fits in one frame is byte-identical to the
+        // pre-#36 form: no `page`/`pages` keys on the wire, and an
+        // old-style manifest (no such keys) parses with None.
+        let manifest = Envelope::file_manifest("dev", 1, 100, vec![]);
+        let json = serde_json::to_string(&manifest).unwrap();
+        assert!(!json.contains("\"page\""));
+        assert!(!json.contains("\"pages\""));
+        let old_style: Envelope = serde_json::from_str(
+            r#"{"v":1,"type":"file_manifest","origin":"dev","seq":1,"ts_ms":100,"files":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(old_style.page, None);
+        assert_eq!(old_style.pages, None);
+        // A paged manifest carries both fields, and they round-trip.
+        let paged = Envelope::file_manifest_paged(
+            "dev",
+            2,
+            100,
+            vec![FileEntry {
+                path: "a.txt".to_string(),
+                size: 3,
+                hash: "abc".to_string(),
+                mtime_ms: 1,
+            }],
+            1,
+            3,
+        );
+        assert_eq!(paged.page, Some(1));
+        assert_eq!(paged.pages, Some(3));
+        let frame = encode(&paged).unwrap();
+        let (decoded, _) = decode(&frame).unwrap().unwrap();
+        assert_eq!(decoded.page, Some(1));
+        assert_eq!(decoded.pages, Some(3));
+    }
+
+    fn manifest_entry(i: usize) -> FileEntry {
+        FileEntry {
+            path: format!("dir/file-{i:05}.txt"),
+            size: 1000 + i as u64,
+            hash: format!("{i:064x}"),
+            mtime_ms: 1_700_000_000_000 + i as u64,
+        }
+    }
+
+    #[test]
+    fn paginate_manifest_single_page_when_it_fits() {
+        // A small manifest, and an empty one, stay one page — the
+        // sender sends them as a plain FileManifest, as before.
+        assert_eq!(paginate_manifest("dev-a", &[], MAX_FRAME_BYTES).len(), 1);
+        assert!(paginate_manifest("dev-a", &[], MAX_FRAME_BYTES)[0].is_empty());
+        let files: Vec<FileEntry> = (0..10).map(manifest_entry).collect();
+        let pages = paginate_manifest("dev-a", &files, MAX_FRAME_BYTES);
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0], files);
+    }
+
+    #[test]
+    fn paginate_manifest_splits_by_exact_encoded_size() {
+        // Round 2, #36: with a small frame budget a 200-entry
+        // manifest splits into pages that each fit, keep every entry
+        // exactly once, and preserve order.
+        let files: Vec<FileEntry> = (0..200).map(manifest_entry).collect();
+        let budget = 4096;
+        let pages = paginate_manifest("dev-a", &files, budget);
+        assert!(
+            pages.len() > 1,
+            "200 entries must not fit in one 4 KiB page"
+        );
+        let mut seen: Vec<FileEntry> = Vec::new();
+        for page in &pages {
+            // Each page's real envelope fits the budget (64 bytes of
+            // headroom are kept for seq/ts digit growth).
+            let frame = encode(&Envelope::file_manifest("dev-a", 1, 100, page.clone())).unwrap();
+            assert!(frame.len() <= budget);
+            seen.extend(page.iter().cloned());
+        }
+        assert_eq!(seen, files);
+    }
+
+    #[test]
+    fn paginate_manifest_oversize_single_entry_gets_its_own_page() {
+        // One entry that cannot fit even alone still gets its own
+        // page (its send fails loudly, like today's whole-manifest
+        // failure) instead of taking the other entries down with it.
+        let huge = FileEntry {
+            path: "x".repeat(5000),
+            size: 1,
+            hash: "abc".to_string(),
+            mtime_ms: 1,
+        };
+        let files = vec![manifest_entry(0), huge, manifest_entry(1)];
+        let pages = paginate_manifest("dev-a", &files, 4096);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].len(), 1);
+        assert_eq!(pages[1].len(), 1);
+        assert_eq!(pages[2].len(), 1);
     }
 
     #[test]
