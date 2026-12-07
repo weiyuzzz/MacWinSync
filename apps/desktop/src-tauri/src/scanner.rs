@@ -5,7 +5,7 @@
 use crate::logger::lock_or_recover;
 use crate::sender::send_file_to_peer;
 use crate::state::AppState;
-use macwinsync_core::filesync::{scan_dir, LocalChange};
+use macwinsync_core::filesync::{scan_dir, LocalChange, ResumeEntry};
 use macwinsync_core::protocol::{Envelope, FileEntry};
 use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
@@ -24,6 +24,14 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
         let mut last_manifest_sent = 0u64;
         let mut last_tombstones: std::collections::HashMap<String, u64> =
             std::collections::HashMap::new();
+        // Last persisted resume index (Round 2, #38): the baseline
+        // is re-saved when the tombstones or the resume index
+        // changes, so a restart resumes from a checkpoint at most
+        // one scan tick (~2 s) old.
+        let mut last_resume: Vec<ResumeEntry> = Vec::new();
+        // Sync-folder generation (Round 2, #38): the scanner's
+        // caches belong to one folder — a switch invalidates them.
+        let mut last_gen = state.sync_root_gen.load(Ordering::SeqCst);
         loop {
             // Phase 1, #1: a wake sets `scan_now`, so the scan runs
             // immediately instead of waiting out the 2 s tick — and
@@ -37,6 +45,21 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                 continue;
             }
             let now = macwinsync_core::now_ms();
+            // Root switch (Round 2, #38): the cached manifest is the
+            // old folder's hash-reuse baseline (re-hashing is
+            // required, not optional — the new folder's files are
+            // different files), the tombstone/resume snapshots are
+            // the old folder's, and the manifest must go out
+            // immediately so the peer learns the new folder instead
+            // of waiting out the 60 s cycle.
+            let gen = state.sync_root_gen.load(Ordering::SeqCst);
+            if gen != last_gen {
+                last_gen = gen;
+                last_manifest = BTreeMap::new();
+                last_manifest_sent = 0;
+                last_tombstones = std::collections::HashMap::new();
+                last_resume = Vec::new();
+            }
             let root =
                 lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger).clone();
             let mut report = match scan_dir(&root, Some(&last_manifest)) {
@@ -117,12 +140,23 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                     }
                 }
             }
-            // Persist tombstones when they changed.
-            let tombs = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
-                .tombstones()
-                .clone();
-            if tombs != last_tombstones && state.store.save_tombstones(&tombs).is_ok() {
-                last_tombstones = tombs;
+            // Persist the baseline when it changed (Round 2, #38):
+            // tombstones and the resume index, snapshotted together
+            // so a restart never sees a tombstone without its
+            // matching resume entry or vice versa. Saving only on
+            // change keeps this to one small atomic write per scan
+            // tick at most, even mid-transfer.
+            let (tombs, resume) = {
+                let eng = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger);
+                (eng.tombstones().clone(), eng.resume_entries())
+            };
+            if tombs != last_tombstones || resume != last_resume {
+                let snap = lock_or_recover(&state.file_engine, "file_engine", &state.file_logger)
+                    .snapshot();
+                if state.store.save_filesync_state(&root, &snap).is_ok() {
+                    last_tombstones = tombs;
+                    last_resume = resume;
+                }
             }
             // Convergence: re-send the manifest every 60 s — or
             // immediately after a wake (Phase 1, #1).

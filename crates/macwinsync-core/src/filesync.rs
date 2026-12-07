@@ -80,9 +80,9 @@
 use crate::protocol::{FileEntry, FILE_CHUNK_BYTES, FILE_TMP_DIR, MAX_FILE_BYTES};
 use crate::{err, Result};
 use chrono::{Local, TimeZone};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -966,6 +966,74 @@ pub struct FileEngine {
     manifest_pages: HashMap<String, ManifestPages>,
 }
 
+/// Version of the persisted file-sync baseline (Round 2, #38). A
+/// file with any other version is ignored on load — never trusted
+/// on a guess.
+pub const FILESYNC_STATE_VERSION: u32 = 1;
+
+/// One in-progress incoming transfer, as persisted in the resume
+/// index (Round 2, #38): enough to re-create the `IncomingFile`
+/// after a restart. `tmp_name` is the file name under
+/// `.macwinsync-tmp/` (the deterministic `{peer}-{hash}.part`
+/// name); the bytes on disk are the checkpoint — `received` is
+/// clamped to the tmp file's actual length on restore, like
+/// `on_remote_meta` does, so a stale counter can never claim bytes
+/// that are not there. `mtime_ms` is deliberately not stored: the
+/// FileMeta that re-drives the transfer carries the sender's mtime,
+/// and the commit stamps from the FileDone envelope, never from
+/// this entry.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResumeEntry {
+    pub peer_id: String,
+    pub path: String,
+    pub hash: String,
+    pub size: u64,
+    pub received: u64,
+    pub tmp_name: String,
+}
+
+/// The persisted per-directory file-sync baseline (Round 2, #38):
+/// delete confirmations, agreement history, and the resume index,
+/// all for one sync folder. Stored in `filesync-state.json`, keyed
+/// by the canonical root path string, so each folder keeps its own
+/// baseline and a root switch can never apply the old folder's
+/// tombstones to the new one.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileSyncState {
+    pub version: u32,
+    pub root: String,
+    pub tombstones: HashMap<String, u64>,
+    pub agreed: HashMap<String, Vec<FileEntry>>,
+    pub resume: Vec<ResumeEntry>,
+}
+
+/// What `restore` recovered from a persisted baseline (Round 2,
+/// #38). `tmp_names` is the set of temp file names the restored
+/// resume index still needs — the startup cleanup must not delete
+/// those `.part` files as orphans.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub tombstones: usize,
+    pub agreed: usize,
+    pub resumed: usize,
+    pub skipped: usize,
+    pub tmp_names: HashSet<String>,
+}
+
+/// A SHA-256 hex digest: 64 hex chars. File hashes are always
+/// produced by `hash_file`, so anything else in a persisted
+/// baseline is corruption, not a version worth restoring.
+fn is_valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A plain file name: no separators, no parent references. A resume
+/// entry's tmp name must be one, so a crafted baseline can never
+/// make `restore` open a path outside the tmp dir.
+fn is_plain_file_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && name != "." && name != ".."
+}
+
 /// Accumulation state for one peer's paged manifest (Round 2, #36).
 #[derive(Debug, Default)]
 struct ManifestPages {
@@ -1011,14 +1079,17 @@ impl FileEngine {
     }
 
     /// Point the engine at a new sync folder (the user changed the
-    /// setting). Local/remote manifests and in-progress transfers are
-    /// dropped — the next scan rebuilds the manifest from scratch and
-    /// the next manifest exchange re-syncs. Tombstones survive: a file
-    /// deleted in the old folder stays deleted. Agreement history is
-    /// dropped with the manifests: it describes the old folder's
-    /// contents, and the next exchange re-establishes it (a path
-    /// both sides created independently in the new folder is then
-    /// correctly treated as a divergence).
+    /// setting). Local/remote manifests, in-progress transfers,
+    /// agreement history, and tombstones are dropped — the next scan
+    /// rebuilds the manifest from scratch and the next manifest
+    /// exchange re-syncs. Tombstones belong to the old folder: a file
+    /// deleted there must not be deleted in the new one (Round 2,
+    /// #38 — the caller snapshots the old root's baseline to disk
+    /// before this call, and restores it if the user switches back).
+    /// Agreement history is dropped with the manifests: it describes
+    /// the old folder's contents, and the next exchange
+    /// re-establishes it (a path both sides created independently in
+    /// the new folder is then correctly treated as a divergence).
     pub fn set_root(&mut self, root: PathBuf) {
         self.root = canonical_root(&root);
         self.local.clear();
@@ -1026,10 +1097,141 @@ impl FileEngine {
         self.incoming.clear();
         self.agreed.clear();
         self.recreated.clear();
+        // Round 2, #38: the old folder's tombstones die with the
+        // switch — they were snapshotted to disk by the caller.
+        self.tombstones.clear();
         // A half-received paged manifest belongs to the old folder
         // too (Round 2, #36): its entries must never complete
         // against the new folder's manifest.
         self.manifest_pages.clear();
+    }
+
+    /// Snapshot the current baseline for persistence (Round 2, #38):
+    /// tombstones, agreement history, and the resume index, all for
+    /// this root. The caller writes it under the canonical root key.
+    pub fn snapshot(&self) -> FileSyncState {
+        FileSyncState {
+            version: FILESYNC_STATE_VERSION,
+            root: self.root.to_string_lossy().into_owned(),
+            tombstones: self.tombstones.clone(),
+            agreed: self.agreed.clone(),
+            resume: self.resume_entries(),
+        }
+    }
+
+    /// The current in-progress incoming transfers as a resume index
+    /// (Round 2, #38). Used by `snapshot` and by the scanner, which
+    /// persists the baseline when this changes.
+    pub fn resume_entries(&self) -> Vec<ResumeEntry> {
+        let mut out = Vec::with_capacity(self.incoming.len());
+        for ((peer_id, _), inc) in &self.incoming {
+            let Some(tmp_name) = inc
+                .tmp_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+            else {
+                continue;
+            };
+            out.push(ResumeEntry {
+                peer_id: peer_id.clone(),
+                path: inc.entry.path.clone(),
+                hash: inc.entry.hash.clone(),
+                size: inc.entry.size,
+                received: inc.received,
+                tmp_name,
+            });
+        }
+        // Deterministic order: the same engine state always snapshots
+        // the same bytes, so the scanner's change check never fires
+        // on HashMap iteration noise.
+        out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id).then_with(|| a.path.cmp(&b.path)));
+        out
+    }
+
+    /// Restore a persisted baseline for THIS root (Round 2, #38).
+    /// Returns None — restoring nothing — when the version is
+    /// unknown or the state belongs to a different root: a baseline
+    /// from another folder must never apply here. Otherwise replaces
+    /// the tombstones, agreement history, and incoming transfers with
+    /// the saved ones. A resume entry is re-created only when its
+    /// temp file still exists under this root's tmp dir; `received`
+    /// is clamped to the file's actual length on disk (and the file
+    /// truncated back to it when longer), exactly like
+    /// `on_remote_meta` — a stale counter can never claim bytes that
+    /// are not there, and a missing temp file means the transfer
+    /// restarts from 0 on the next manifest cycle. Entries that fail
+    /// validation (bad path, bad hash, oversize, a temp name that is
+    /// not a plain file name) are skipped and counted.
+    pub fn restore(&mut self, state: FileSyncState) -> Option<RestoreReport> {
+        if state.version != FILESYNC_STATE_VERSION {
+            return None;
+        }
+        if state.root != self.root.to_string_lossy() {
+            return None;
+        }
+        let mut report = RestoreReport::default();
+        self.tombstones = state
+            .tombstones
+            .into_iter()
+            .filter(|(p, _)| validate_rel_path(p))
+            .collect();
+        report.tombstones = self.tombstones.len();
+        let mut agreed: HashMap<String, Vec<FileEntry>> = HashMap::new();
+        for (path, mut history) in state.agreed {
+            if !validate_rel_path(&path) {
+                continue;
+            }
+            history.retain(|e| e.path == path && is_valid_hash(&e.hash));
+            if history.is_empty() {
+                continue;
+            }
+            // Keep the newest AGREED_HISTORY entries (newest last).
+            if history.len() > AGREED_HISTORY {
+                history.drain(..history.len() - AGREED_HISTORY);
+            }
+            agreed.insert(path, history);
+        }
+        report.agreed = agreed.len();
+        self.agreed = agreed;
+        self.incoming.clear();
+        for r in state.resume {
+            if !validate_rel_path(&r.path)
+                || !is_valid_hash(&r.hash)
+                || r.size > MAX_FILE_BYTES
+                || !is_plain_file_name(&r.tmp_name)
+            {
+                report.skipped += 1;
+                continue;
+            }
+            let tmp_path = self.root.join(FILE_TMP_DIR).join(&r.tmp_name);
+            let Ok(actual) = std::fs::metadata(&tmp_path).map(|m| m.len()) else {
+                // Temp file gone: the transfer restarts from 0.
+                report.skipped += 1;
+                continue;
+            };
+            let received = r.received.min(actual).min(r.size);
+            if actual > received {
+                if let Ok(f) = std::fs::OpenOptions::new().write(true).open(&tmp_path) {
+                    let _ = f.set_len(received);
+                }
+            }
+            self.incoming.insert(
+                (r.peer_id.clone(), r.path.clone()),
+                IncomingFile {
+                    entry: FileEntry {
+                        path: r.path.clone(),
+                        size: r.size,
+                        hash: r.hash.clone(),
+                        mtime_ms: 0,
+                    },
+                    received,
+                    tmp_path,
+                },
+            );
+            report.tmp_names.insert(r.tmp_name);
+            report.resumed += 1;
+        }
+        Some(report)
     }
 
     /// Record that both sides now hold `entry` for its path (same
@@ -1998,8 +2200,10 @@ impl FileEngine {
 /// any transfer thread runs: a live transfer's `.part` is
 /// indistinguishable from an orphaned one. Files that are not
 /// `*.part`, and a missing tmp dir, are left alone; errors are
-/// swallowed per file.
-pub fn cleanup_stale_parts(root: &Path) -> usize {
+/// swallowed per file. `keep` is the set of temp file names the
+/// restored resume index still needs (Round 2, #38): those are
+/// checkpoints, not orphans, and must survive startup cleanup.
+pub fn cleanup_stale_parts(root: &Path, keep: &HashSet<String>) -> usize {
     let dir = root.join(FILE_TMP_DIR);
     // Round 2, #34: a symlinked tmp dir would redirect the deletes
     // below outside the root — leave it alone. A fresh tmp dir is
@@ -2014,7 +2218,12 @@ pub fn cleanup_stale_parts(root: &Path) -> usize {
     let mut removed = 0;
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "part") && std::fs::remove_file(&path).is_ok()
+        // Round 2, #38: a temp file the restored resume index still
+        // needs is a checkpoint, not an orphan.
+        let keep_it = entry.file_name().to_str().is_some_and(|n| keep.contains(n));
+        if path.extension().is_some_and(|ext| ext == "part")
+            && !keep_it
+            && std::fs::remove_file(&path).is_ok()
         {
             removed += 1;
         }
@@ -2631,18 +2840,286 @@ mod tests {
         std::fs::write(tmp.join("peer-0123456789abcdef.part"), b"partial").unwrap();
         std::fs::write(tmp.join("peer-fedcba9876543210.part"), b"partial").unwrap();
         std::fs::write(tmp.join("keep.txt"), b"not a transfer").unwrap();
-        assert_eq!(cleanup_stale_parts(&root), 2);
+        assert_eq!(cleanup_stale_parts(&root, &HashSet::new()), 2);
         assert!(!tmp.join("peer-0123456789abcdef.part").exists());
         assert!(!tmp.join("peer-fedcba9876543210.part").exists());
         assert!(tmp.join("keep.txt").exists());
         // Second run: nothing left to remove.
-        assert_eq!(cleanup_stale_parts(&root), 0);
+        assert_eq!(cleanup_stale_parts(&root, &HashSet::new()), 0);
     }
 
     #[test]
     fn cleanup_stale_parts_missing_tmp_dir_is_zero() {
         let root = tmp_root();
-        assert_eq!(cleanup_stale_parts(&root), 0);
+        assert_eq!(cleanup_stale_parts(&root, &HashSet::new()), 0);
+    }
+
+    #[test]
+    fn cleanup_stale_parts_keeps_restored_tmp_files() {
+        // Round 2, #38: a `.part` the restored resume index still
+        // needs is a checkpoint, not an orphan.
+        let root = tmp_root();
+        let tmp = root.join(FILE_TMP_DIR);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("peer-0123456789abcdef.part"), b"checkpoint").unwrap();
+        std::fs::write(tmp.join("peer-fedcba9876543210.part"), b"orphan").unwrap();
+        let keep: HashSet<String> = ["peer-0123456789abcdef.part".to_string()]
+            .into_iter()
+            .collect();
+        assert_eq!(cleanup_stale_parts(&root, &keep), 1);
+        assert!(tmp.join("peer-0123456789abcdef.part").exists());
+        assert!(!tmp.join("peer-fedcba9876543210.part").exists());
+    }
+
+    /// Start an incoming transfer and feed it `content` bytes, so the
+    /// engine holds a resume checkpoint for `entry`.
+    fn start_incoming(eng: &mut FileEngine, peer: &str, entry: &FileEntry, content: &[u8]) {
+        assert_eq!(
+            eng.on_remote_meta(peer, entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk(peer, &entry.path, 0, content),
+            ChunkDecision::Appended
+        );
+    }
+
+    #[test]
+    fn snapshot_restore_round_trip() {
+        // Round 2, #38: tombstones + agreement history + the resume
+        // index survive a snapshot/restore across engines on the
+        // same root, including a serde round-trip of the stored JSON.
+        let root = tmp_root();
+        let local = write_file(&root, "kept.txt", "agreed content");
+        let mut eng = FileEngine::new(root.clone());
+        eng.tombstones.insert("gone.txt".to_string(), 1000);
+        eng.record_agreed(&local);
+        let remote = FileEntry {
+            path: "big.bin".to_string(),
+            size: 100,
+            hash: "a".repeat(64),
+            mtime_ms: 2000,
+        };
+        start_incoming(&mut eng, "peer", &remote, b"hello");
+        let snap = eng.snapshot();
+        assert_eq!(snap.version, FILESYNC_STATE_VERSION);
+        assert_eq!(snap.tombstones.len(), 1);
+        assert_eq!(snap.agreed.len(), 1);
+        assert_eq!(snap.resume.len(), 1);
+        assert_eq!(snap.resume[0].received, 5);
+        // The stored form is JSON: prove it round-trips.
+        let bytes = serde_json::to_vec(&snap).unwrap();
+        let snap: FileSyncState = serde_json::from_slice(&bytes).unwrap();
+
+        let mut eng2 = FileEngine::new(root.clone());
+        let report = eng2.restore(snap).expect("same root, version 1 restores");
+        assert_eq!(report.tombstones, 1);
+        assert_eq!(report.agreed, 1);
+        assert_eq!(report.resumed, 1);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.tmp_names.len(), 1);
+        assert_eq!(eng2.tombstones().get("gone.txt"), Some(&1000));
+        assert_eq!(eng2.resume_entries().len(), 1);
+        assert_eq!(eng2.resume_entries()[0].received, 5);
+        // The checkpoint is live: the engine would offer it as the
+        // resume offset once the peer's manifest lists the version.
+        eng2.remote.insert(
+            "peer".to_string(),
+            [("big.bin".to_string(), remote)].into_iter().collect(),
+        );
+        assert_eq!(eng2.resume_offset("peer", "big.bin"), 5);
+    }
+
+    #[test]
+    fn restore_skips_missing_tmp_file() {
+        // Round 2, #38: the resume index says a transfer is in
+        // progress, but its temp file is gone — the entry is dropped
+        // and the transfer restarts from 0 on the next cycle.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        let remote = FileEntry {
+            path: "big.bin".to_string(),
+            size: 100,
+            hash: "a".repeat(64),
+            mtime_ms: 2000,
+        };
+        start_incoming(&mut eng, "peer", &remote, b"hello");
+        let snap = eng.snapshot();
+        let tmp_name = snap.resume[0].tmp_name.clone();
+        std::fs::remove_file(root.join(FILE_TMP_DIR).join(&tmp_name)).unwrap();
+        let mut eng2 = FileEngine::new(root);
+        let report = eng2.restore(snap).expect("restore");
+        assert_eq!(report.resumed, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(eng2.resume_entries().is_empty());
+    }
+
+    #[test]
+    fn restore_clamps_received_to_disk() {
+        // Round 2, #38: `received` is clamped to the tmp file's
+        // actual length, both ways — a counter ahead of the disk
+        // truncates the file back, and a counter behind the disk is
+        // not trusted over what is provably there.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        let a = FileEntry {
+            path: "a.bin".to_string(),
+            size: 100,
+            hash: "a".repeat(64),
+            mtime_ms: 2000,
+        };
+        let b = FileEntry {
+            path: "b.bin".to_string(),
+            size: 100,
+            hash: "b".repeat(64),
+            mtime_ms: 2000,
+        };
+        start_incoming(&mut eng, "peer", &a, &[b'x'; 50]);
+        start_incoming(&mut eng, "peer", &b, &[b'y'; 60]);
+        let mut snap = eng.snapshot();
+        // Resume entries sort by (peer, path): [a.bin, b.bin].
+        assert_eq!(snap.resume[0].path, "a.bin");
+        assert_eq!(snap.resume[1].path, "b.bin");
+        // A: disk shorter than the counter (50 bytes claimed, 20 on
+        // disk) — restore keeps 20.
+        std::fs::write(
+            root.join(FILE_TMP_DIR).join(&snap.resume[0].tmp_name),
+            [b'x'; 20],
+        )
+        .unwrap();
+        // B: disk longer than the counter (stale 50 vs 60 on disk) —
+        // restore truncates the file back to 50.
+        snap.resume[1].received = 50;
+        let mut eng2 = FileEngine::new(root.clone());
+        let report = eng2.restore(snap).expect("restore");
+        assert_eq!(report.resumed, 2);
+        assert_eq!(report.skipped, 0);
+        let incoming = &eng2.incoming;
+        assert_eq!(
+            incoming
+                .get(&("peer".to_string(), "a.bin".to_string()))
+                .unwrap()
+                .received,
+            20
+        );
+        assert_eq!(
+            incoming
+                .get(&("peer".to_string(), "b.bin".to_string()))
+                .unwrap()
+                .received,
+            50
+        );
+        assert_eq!(
+            std::fs::metadata(
+                root.join(FILE_TMP_DIR)
+                    .join(&eng2.resume_entries()[0].tmp_name)
+            )
+            .unwrap()
+            .len(),
+            20
+        );
+        assert_eq!(
+            std::fs::metadata(
+                root.join(FILE_TMP_DIR)
+                    .join(&eng2.resume_entries()[1].tmp_name)
+            )
+            .unwrap()
+            .len(),
+            50
+        );
+    }
+
+    #[test]
+    fn restore_rejects_bad_version_and_root() {
+        // Round 2, #38: an unknown version or a baseline from
+        // another folder restores nothing — never trusted on a guess.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        eng.tombstones.insert("kept.txt".to_string(), 1000);
+        let good = eng.snapshot();
+        let mut bad_version = good.clone();
+        bad_version.version = 99;
+        assert!(eng.restore(bad_version).is_none());
+        let mut bad_root = good.clone();
+        bad_root.root = "/some/other/folder".to_string();
+        assert!(eng.restore(bad_root).is_none());
+        // Nothing was applied.
+        assert_eq!(eng.tombstones().get("kept.txt"), Some(&1000));
+        assert!(eng.resume_entries().is_empty());
+    }
+
+    #[test]
+    fn restore_rejects_invalid_entries() {
+        // Round 2, #38: a corrupt baseline cannot smuggle a bad
+        // path, a bad hash, an oversize file, or a tmp name that
+        // escapes the tmp dir into the engine — each bad entry is
+        // skipped, the valid one still restores.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        let good_entry = FileEntry {
+            path: "good.bin".to_string(),
+            size: 100,
+            hash: "c".repeat(64),
+            mtime_ms: 2000,
+        };
+        start_incoming(&mut eng, "peer", &good_entry, b"hello");
+        let mut snap = eng.snapshot();
+        let good = snap.resume.pop().unwrap();
+        let bad_path = ResumeEntry {
+            path: "../evil.txt".to_string(),
+            ..good.clone()
+        };
+        let bad_hash = ResumeEntry {
+            hash: "xyz".to_string(),
+            ..good.clone()
+        };
+        let bad_size = ResumeEntry {
+            size: MAX_FILE_BYTES + 1,
+            ..good.clone()
+        };
+        let bad_tmp = ResumeEntry {
+            tmp_name: "../evil.part".to_string(),
+            ..good.clone()
+        };
+        snap.resume = vec![bad_path, bad_hash, bad_size, bad_tmp, good];
+        // A bad agreed entry (path mismatch) is dropped too.
+        snap.agreed.insert(
+            "kept.txt".to_string(),
+            vec![FileEntry {
+                path: "other.txt".to_string(),
+                size: 1,
+                hash: "d".repeat(64),
+                mtime_ms: 1,
+            }],
+        );
+        snap.tombstones.insert("../evil.txt".to_string(), 1000);
+        let mut eng2 = FileEngine::new(root);
+        let report = eng2.restore(snap).expect("restore");
+        assert_eq!(report.resumed, 1);
+        assert_eq!(report.skipped, 4);
+        assert_eq!(report.tombstones, 0);
+        assert_eq!(report.agreed, 0);
+        assert_eq!(eng2.resume_entries()[0].path, "good.bin");
+    }
+
+    #[test]
+    fn set_root_clears_tombstones() {
+        // Round 2, #38: the old folder's tombstones die with the
+        // switch — they were snapshotted to disk by the caller.
+        let root = tmp_root();
+        let other = tmp_root();
+        let mut eng = FileEngine::new(root);
+        eng.tombstones.insert("gone.txt".to_string(), 1000);
+        eng.record_agreed(&FileEntry {
+            path: "kept.txt".to_string(),
+            size: 1,
+            hash: "e".repeat(64),
+            mtime_ms: 1,
+        });
+        eng.set_root(other);
+        assert!(eng.tombstones().is_empty());
+        assert!(eng.agreed.is_empty());
+        assert!(eng.incoming.is_empty());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Local persistence: device id + paired devices, stored as JSON with
 //! atomic writes (temp file + rename).
 
+use crate::filesync::FileSyncState;
 use crate::{err, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -663,18 +664,60 @@ impl Store {
     }
 
     /// Delete tombstones (v0.2 file sync): path -> deletion ms.
-    /// Persisted so a delete survives restarts and the peer being
-    /// offline when it happened.
-    pub fn save_tombstones(&self, tombstones: &HashMap<String, u64>) -> Result<()> {
-        let bytes = serde_json::to_vec(tombstones).map_err(|e| err(e.to_string()))?;
-        self.atomic_write("tombstones.json", &bytes)
-    }
-
+    /// Legacy (Round 2, #38): tombstones now live inside the
+    /// per-directory `FileSyncState` (`save_filesync_state`), and
+    /// `tombstones.json` is only read once, to migrate an old
+    /// install's deletes into the current root's baseline. There is
+    /// deliberately no `save_tombstones` anymore — a second writer
+    /// for the same data would split the source of truth.
     pub fn load_tombstones(&self) -> Result<HashMap<String, u64>> {
         match self.read("tombstones.json")? {
             Some(b) => serde_json::from_slice(&b).map_err(|e| err(e.to_string())),
             None => Ok(HashMap::new()),
         }
+    }
+
+    /// The per-directory file-sync baselines (Round 2, #38), one
+    /// `FileSyncState` per sync folder, keyed by the canonical root
+    /// path string in a single `filesync-state.json`. Each folder
+    /// keeps its own tombstones, agreement history, and resume index,
+    /// so a root switch can never apply the old folder's deletes to
+    /// the new one.
+    pub fn save_filesync_state(&self, root: &Path, state: &FileSyncState) -> Result<()> {
+        let mut all = self.load_all_filesync_states()?;
+        all.insert(Self::filesync_state_key(root), state.clone());
+        let bytes = serde_json::to_vec(&all).map_err(|e| err(e.to_string()))?;
+        self.atomic_write("filesync-state.json", &bytes)
+    }
+
+    /// Load the baseline for one sync folder (Round 2, #38). None
+    /// when no baseline was ever saved for this root — the caller
+    /// falls back to the legacy `tombstones.json` migration. A
+    /// corrupt `filesync-state.json` is an error, never a silent
+    /// empty baseline: the caller logs it and treats the folder as
+    /// having no baseline.
+    pub fn load_filesync_state(&self, root: &Path) -> Result<Option<FileSyncState>> {
+        Ok(self
+            .load_all_filesync_states()?
+            .remove(&Self::filesync_state_key(root)))
+    }
+
+    fn load_all_filesync_states(&self) -> Result<HashMap<String, FileSyncState>> {
+        match self.read("filesync-state.json")? {
+            Some(b) => serde_json::from_slice(&b).map_err(|e| err(e.to_string())),
+            None => Ok(HashMap::new()),
+        }
+    }
+
+    /// The map key for one root: its canonical path when the folder
+    /// exists, the path as given otherwise. Canonicalising keeps one
+    /// folder from accumulating two baselines under different
+    /// spellings (`~/MacWinSync` vs `/Users/x/MacWinSync`).
+    fn filesync_state_key(root: &Path) -> String {
+        std::fs::canonicalize(root)
+            .unwrap_or_else(|_| root.to_path_buf())
+            .to_string_lossy()
+            .into_owned()
     }
 
     /// All pinned peer cert PEMs, for building TLS configs. A paired peer
@@ -1126,5 +1169,49 @@ mod tests {
             serde_json::from_slice(&std::fs::read(s.dir().join("device.json")).unwrap()).unwrap();
         assert_eq!(stored.id, a.id);
         assert_eq!(stored.name, "MacBook-Air");
+    }
+
+    #[test]
+    fn filesync_state_round_trips_per_root() {
+        // Round 2, #38: two folders keep independent baselines in
+        // one file, keyed by root; an unknown root loads as None.
+        use crate::filesync::{FileSyncState, FILESYNC_STATE_VERSION};
+        let (_d, s) = tmp_store();
+        let dir = _d.path();
+        let root_a = dir.join("a");
+        let root_b = dir.join("b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let state_a = FileSyncState {
+            version: FILESYNC_STATE_VERSION,
+            root: root_a.to_string_lossy().into_owned(),
+            tombstones: [("gone.txt".to_string(), 1000u64)].into_iter().collect(),
+            agreed: HashMap::new(),
+            resume: Vec::new(),
+        };
+        let state_b = FileSyncState {
+            version: FILESYNC_STATE_VERSION,
+            root: root_b.to_string_lossy().into_owned(),
+            tombstones: HashMap::new(),
+            agreed: HashMap::new(),
+            resume: Vec::new(),
+        };
+        assert_eq!(s.load_filesync_state(&root_a).unwrap(), None);
+        s.save_filesync_state(&root_a, &state_a).unwrap();
+        s.save_filesync_state(&root_b, &state_b).unwrap();
+        assert_eq!(s.load_filesync_state(&root_a).unwrap(), Some(state_a));
+        assert_eq!(
+            s.load_filesync_state(&root_b).unwrap(),
+            Some(state_b.clone())
+        );
+        assert_eq!(s.load_filesync_state(&dir.join("c")).unwrap(), None);
+        // Overwriting one root leaves the other intact.
+        let mut state_a2 = s.load_filesync_state(&root_a).unwrap().unwrap();
+        state_a2
+            .tombstones
+            .insert("also-gone.txt".to_string(), 2000);
+        s.save_filesync_state(&root_a, &state_a2).unwrap();
+        assert_eq!(s.load_filesync_state(&root_a).unwrap().unwrap(), state_a2);
+        assert_eq!(s.load_filesync_state(&root_b).unwrap(), Some(state_b));
     }
 }

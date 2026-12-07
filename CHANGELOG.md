@@ -26,9 +26,13 @@ Changes on `main` after v0.4.2, not yet released.
 - Simultaneous edits to the same file no longer silently lose data: the
   losing side is kept as a `*.conflict-*` file and the status window
   reports it (Issue #4).
-- File transfers on slow links no longer loop forever, and an interrupted
-  transfer resumes across restarts instead of starting over
-  (Issues #9, #10).
+- File transfers on slow links no longer loop forever (Issue #9).
+  An interrupted transfer resumes from its retained offset, and the
+  per-directory baseline — delete confirmations plus the resume
+  index — is now persisted across restarts, so a restart resumes
+  from a valid checkpoint instead of starting over (Issues #10, #38).
+  (Correction: the earlier wording claimed cross-restart resume was
+  already done in Phase 2 — it was in-memory only until #38.)
 - File transfers are budgeted per task instead of per queued chunk: a
   large directory or a large file to a slow peer no longer drops
   chunks mid-stream, a manifest over the 4 MiB frame limit is sent in
@@ -40,6 +44,10 @@ Changes on `main` after v0.4.2, not yet released.
   an incremental receive buffer, and idle polling, incomplete receive,
   whole-frame timeout, and protocol errors are distinct outcomes
   (Issue #37).
+- Switching sync folders no longer lets the old folder's deletes,
+  tasks, or cached manifests affect the new folder: each folder keeps
+  its own persisted baseline, and old tasks and caches are discarded
+  on switch (Issue #38).
 - Simultaneous dials no longer race: dials use a deterministic tie-break,
   Tailscale addresses are detected, and dial candidates are ranked by
   interface (Issues #12, #13, #14).

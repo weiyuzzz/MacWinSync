@@ -198,6 +198,12 @@ pub(crate) struct AppState {
     pub(crate) files_sent_total: AtomicU64,
     /// Files the peer confirmed saved (FileAck) since start.
     pub(crate) files_saved_total: AtomicU64,
+    /// Sync-folder generation (Round 2, #38): bumped every time the
+    /// sync folder changes. The scanner and the sender worker watch
+    /// it — a change means the old folder's cached manifests and
+    /// queued file tasks/envelopes must be discarded, never applied
+    /// to the new folder.
+    pub(crate) sync_root_gen: AtomicU64,
     /// Clipboard queue wait per peer id, ms (Round 2, #36): (last
     /// observed wait, max observed wait). The wait is measured from
     /// the envelope reaching the sender worker to the send — a paste
