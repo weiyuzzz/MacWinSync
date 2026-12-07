@@ -63,6 +63,19 @@
 //! - Paths are validated on receipt: no `..`, no absolute paths, no
 //!   backslashes — a malicious or buggy peer cannot write outside
 //!   the sync folder.
+//! - Root confinement (Round 2, #34): every file operation goes
+//!   through `join_under`, which resolves the path under a
+//!   canonicalised root handle and refuses any component that is a
+//!   symlink — a symlinked directory inside the folder can never
+//!   redirect a read, write, delete or conflict-preserve outside
+//!   it. The scanner never follows symlinks either (a symlink is
+//!   skipped, its former children kept uncertain, #31). Names that
+//!   would collide on the receiving end are detected, not merged:
+//!   two files differing only by case or Unicode normalisation
+//!   (macOS NFD vs Windows/Linux NFC), and Windows reserved device
+//!   names (CON, PRN, AUX, NUL, COM1–9, LPT1–9), are skipped at
+//!   scan time and refused at receive time — the existing file is
+//!   kept and the conflict is logged, never silently overwritten.
 
 use crate::protocol::{FileEntry, FILE_CHUNK_BYTES, FILE_TMP_DIR, MAX_FILE_BYTES};
 use crate::{err, Result};
@@ -258,6 +271,12 @@ pub enum SkipKind {
     /// locked by another app or permission denied): its absence
     /// from this scan proves nothing.
     Unreadable,
+    /// A name that would collide on the receiving end (Round 2,
+    /// #34): another file in the same directory differs only by
+    /// case or Unicode normalisation, or the name is a Windows
+    /// reserved device name. The first spelling wins; this one is
+    /// never synced, and the existing file is kept.
+    NameConflict,
     /// Inside a directory whose listing failed.
     DirUnavailable,
 }
@@ -369,6 +388,56 @@ pub fn validate_rel_path(path: &str) -> bool {
     saw_name
 }
 
+/// Normalised key for comparing two file names for conflicts:
+/// NFC-normalised, then lowercased (Round 2, #34). macOS stores
+/// names NFD while Windows/Linux use NFC, and the filesystems in
+/// practice are case-insensitive, so two names differing only by
+/// normalisation or case are the same file on the receiving end —
+/// syncing both would silently overwrite one with the other.
+pub fn name_conflict_key(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.nfc().collect::<String>().to_lowercase()
+}
+
+/// True when `rel_path` names a file Windows cannot create (Round 2,
+/// #34): any component whose stem (up to the first `.`) is a reserved
+/// device name — CON, PRN, AUX, NUL, COM1–COM9, LPT1–LPT9 — matched
+/// case-insensitively. A macOS peer can hold such a file; it is
+/// skipped at scan time and refused at receive time, never synced,
+/// so a Windows peer never receives a file it cannot write.
+pub fn is_windows_reserved_name(rel_path: &str) -> bool {
+    rel_path.split('/').any(|component| {
+        let stem = component.split('.').next().unwrap_or(component);
+        let upper = stem.to_ascii_uppercase();
+        matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+            || (upper.len() == 4
+                && (upper.starts_with("COM") || upper.starts_with("LPT"))
+                && upper.as_bytes()[3].is_ascii_digit()
+                && upper.as_bytes()[3] != b'0')
+    })
+}
+
+/// A file already on disk in `dest`'s directory whose name is the
+/// same file under a different case or Unicode normalisation
+/// (Round 2, #34). On a case-insensitive filesystem the rename in
+/// `on_remote_done` would silently overwrite it; the commit is
+/// refused and the existing file kept instead. Returns the
+/// on-disk spelling, or None when no such file exists. An
+/// identical spelling is not a conflict.
+fn case_conflict_on_disk(dest: &Path) -> Option<String> {
+    let parent = dest.parent()?;
+    let name = dest.file_name()?.to_string_lossy();
+    let key = name_conflict_key(&name);
+    let entries = std::fs::read_dir(parent).ok()?;
+    for e in entries.flatten() {
+        let s = e.file_name().to_string_lossy().into_owned();
+        if s != name && name_conflict_key(&s) == key {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// True when the scanner should skip this relative path entirely.
 pub fn is_ignored(rel_path: &str) -> bool {
     // Our own temp directory, never synced.
@@ -415,8 +484,27 @@ pub fn hash_file(path: &Path) -> Result<String> {
 /// succeeded for a path may tombstone it.
 pub fn scan_dir(root: &Path, prev: Option<&BTreeMap<String, FileEntry>>) -> Result<ScanReport> {
     let mut report = ScanReport::default();
-    scan_rec(root, Path::new(""), prev, &mut report);
+    // Round 2, #34: work under the canonicalised root (see
+    // `canonical_root`) so a symlinked sync folder cannot redirect
+    // the scan outside it. The manifest's rel paths are unaffected.
+    let root = canonical_root(root);
+    // Names already seen in this scan, keyed by the normalised
+    // conflict key (Round 2, #34): the first spelling of a
+    // case/normalisation-colliding pair wins, the rest are skipped.
+    let mut seen: HashMap<String, String> = HashMap::new();
+    scan_rec(&root, Path::new(""), prev, &mut report, &mut seen);
     Ok(report)
+}
+
+/// Canonicalise the sync root (Round 2, #34): the engine's trusted
+/// root handle. A root reached through a symlink (e.g. a symlinked
+/// folder the user picked) is resolved once, so every `join_under`
+/// below it starts from a real directory. Falls back to the path as
+/// given when it cannot be canonicalised yet (a folder that does
+/// not exist until the first scan creates it) — the join checks
+/// still apply to whatever it resolves to.
+fn canonical_root(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 fn scan_rec(
@@ -424,6 +512,7 @@ fn scan_rec(
     rel: &Path,
     prev: Option<&BTreeMap<String, FileEntry>>,
     report: &mut ScanReport,
+    seen: &mut HashMap<String, String>,
 ) {
     let dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
@@ -511,7 +600,7 @@ fn scan_rec(
                 // old paths are gone from the listing entirely.
                 continue;
             }
-            scan_rec(root, &child_rel, prev, report);
+            scan_rec(root, &child_rel, prev, report, seen);
             continue;
         }
         if !ft.is_file() {
@@ -528,6 +617,37 @@ fn scan_rec(
         if is_ignored(&rel_str) {
             continue;
         }
+        // Round 2, #34: a Windows reserved device name can never be
+        // created on the receiving end — skip it (uncertain, so a
+        // file renamed to one is not tombstoned on the peer) and log
+        // it with the other skipped files.
+        if is_windows_reserved_name(&rel_str) {
+            report.uncertain.insert(rel_str.clone());
+            report.skipped.push(SkippedFile {
+                path: rel_str.clone(),
+                reason: "Windows reserved file name".to_string(),
+                kind: SkipKind::NameConflict,
+            });
+            continue;
+        }
+        // Round 2, #34: two files differing only by case or Unicode
+        // normalisation are one file on the receiving end — syncing
+        // both would silently overwrite one with the other. The
+        // first spelling seen wins; this one is skipped (uncertain,
+        // so it is not tombstoned either). Which spelling wins
+        // follows read_dir order; the skipped path is logged, so the
+        // user can rename it and sync it properly.
+        let conflict_key = name_conflict_key(&rel_str);
+        if let Some(first) = seen.get(&conflict_key) {
+            report.uncertain.insert(rel_str.clone());
+            report.skipped.push(SkippedFile {
+                path: rel_str.clone(),
+                reason: format!("name conflicts with {first} (case or Unicode normalisation)"),
+                kind: SkipKind::NameConflict,
+            });
+            continue;
+        }
+        seen.insert(conflict_key, rel_str.clone());
         let meta = match item.metadata() {
             Ok(m) => m,
             Err(_) => {
@@ -626,6 +746,17 @@ pub fn read_chunk_sized(
 
 /// Join a validated relative path under the root, verifying the result
 /// stays inside the root (defence in depth against `..`).
+///
+/// Round 2, #34: no component below the root may be a symlink — a
+/// symlinked directory inside the folder would otherwise redirect
+/// the read, write, delete or conflict-preserve that follows this
+/// join outside the root. Only components that exist are checked
+/// (a commit destination may not exist yet); the root itself is
+/// canonicalised at engine construction, so it is never checked
+/// here — on macOS the temp dir itself sits under a symlinked
+/// `/var`, and the root spelling is the canonical one. A symlink
+/// swapped in between this check and the I/O (TOCTOU) is accepted:
+/// a local writer with that access could already do worse.
 pub fn join_under(root: &Path, rel_path: &str) -> Result<PathBuf> {
     if !validate_rel_path(rel_path) {
         return Err(err(format!("unsafe file path: {rel_path}")));
@@ -638,6 +769,19 @@ pub fn join_under(root: &Path, rel_path: &str) -> Result<PathBuf> {
             Component::ParentDir => return Err(err(format!("unsafe file path: {rel_path}"))),
             Component::CurDir => {}
             other => normal.push(other.as_os_str()),
+        }
+    }
+    let mut probe = root.to_path_buf();
+    for part in rel_path.split('/') {
+        probe.push(part);
+        match std::fs::symlink_metadata(&probe) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(err(format!("refusing path through symlink: {rel_path}")));
+            }
+            Ok(_) => {}
+            // Missing (or unreadable): nothing below it can exist
+            // either, so there is nothing further to follow.
+            Err(_) => break,
         }
     }
     Ok(normal)
@@ -820,7 +964,10 @@ pub struct FileEngine {
 impl FileEngine {
     pub fn new(root: PathBuf) -> Self {
         Self {
-            root,
+            // Round 2, #34: the trusted root handle — canonicalised
+            // once, so a symlinked sync folder cannot redirect any
+            // operation below it.
+            root: canonical_root(&root),
             local: BTreeMap::new(),
             remote: HashMap::new(),
             tombstones: HashMap::new(),
@@ -855,7 +1002,7 @@ impl FileEngine {
     /// both sides created independently in the new folder is then
     /// correctly treated as a divergence).
     pub fn set_root(&mut self, root: PathBuf) {
-        self.root = root;
+        self.root = canonical_root(&root);
         self.local.clear();
         self.remote.clear();
         self.incoming.clear();
@@ -885,9 +1032,27 @@ impl FileEngine {
     /// instead of being treated as absent — its content is unknown,
     /// so no delete or overwrite may be decided on its behalf.
     fn disk_state(&self, path: &str) -> DiskState {
+        if !validate_rel_path(path) {
+            return DiskState::Absent;
+        }
+        // Round 2, #34: a symlink where the file was, or anywhere
+        // above it, is present-but-unreadable, never absent — Absent
+        // would let a remote delete drop the manifest entry for a
+        // path that is still there as a link, or let a manifest
+        // treat linked content as a fresh download. The target may
+        // live anywhere, so its content is unverifiable from inside
+        // the root. (`symlink_metadata` only reports the final
+        // component, so a linked parent is caught by the `join_under`
+        // failure below instead.)
+        let direct = self
+            .root
+            .join(path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if std::fs::symlink_metadata(&direct).is_ok_and(|m| m.file_type().is_symlink()) {
+            return DiskState::Unreadable;
+        }
         let full = match join_under(&self.root, path) {
             Ok(p) => p,
-            Err(_) => return DiskState::Absent,
+            Err(_) => return DiskState::Unreadable,
         };
         let meta = match std::fs::metadata(&full) {
             Ok(m) => m,
@@ -944,21 +1109,34 @@ impl FileEngine {
     /// First free conflict path for `rel_path`: the base name, then
     /// ` (2)`, ` (3)`, … when a conflict file from the same second
     /// already exists, so a repeated conflict never overwrites an
-    /// earlier one.
+    /// earlier one. "Exists" is case/normalisation-aware (Round 2,
+    /// #34): on a case-insensitive filesystem a conflict file whose
+    /// name differs only by case would overwrite the earlier one.
     fn unique_conflict_path(&self, rel_path: &str, now_ms: u64) -> Result<String> {
         let base = conflict_file_name(rel_path, &self.device_name, now_ms, None);
-        if !self.root.join(&base).exists() {
+        if !self.conflict_name_taken(&base) {
             return Ok(base);
         }
         for n in 2..=1000u32 {
             let candidate = conflict_file_name(rel_path, &self.device_name, now_ms, Some(n));
-            if !self.root.join(&candidate).exists() {
+            if !self.conflict_name_taken(&candidate) {
                 return Ok(candidate);
             }
         }
         Err(err(format!(
             "too many conflict files for {rel_path} at the same second"
         )))
+    }
+
+    /// True when a conflict file at `rel_path` would clobber an
+    /// existing file: the exact path exists, or a file in the same
+    /// directory differs only by case or Unicode normalisation.
+    fn conflict_name_taken(&self, rel_path: &str) -> bool {
+        let full = self.root.join(rel_path);
+        if full.exists() {
+            return true;
+        }
+        case_conflict_on_disk(&full).is_some()
     }
 
     /// Preserve the current local file at `rel_path` as a conflict
@@ -1035,7 +1213,12 @@ impl FileEngine {
         let before = self.tombstones.len();
         let mut pruned = Vec::new();
         self.tombstones.retain(|path, _| {
-            let keep = !validate_rel_path(path) || !self.root.join(path).is_file();
+            // Round 2, #34: resolve through `join_under`, not a bare
+            // `root.join` — a symlinked path is kept tombstoned
+            // (its target is outside the root, so "the file is back"
+            // cannot be verified from inside it).
+            let keep = !validate_rel_path(path)
+                || !join_under(&self.root, path).is_ok_and(|p| p.is_file());
             if !keep {
                 pruned.push(path.clone());
             }
@@ -1237,6 +1420,16 @@ impl FileEngine {
         if !validate_rel_path(&entry.path) {
             return MetaDecision::Ignore;
         }
+        // Round 2, #34: a Windows reserved device name can never be
+        // created on the receiving end — refuse the transfer before
+        // any bytes arrive, and say so in the log.
+        if is_windows_reserved_name(&entry.path) {
+            crate::diag(format!(
+                "refusing reserved file name from peer {}: {}",
+                peer_id, entry.path
+            ));
+            return MetaDecision::Ignore;
+        }
         if entry.size > MAX_FILE_BYTES {
             return MetaDecision::Ignore;
         }
@@ -1266,6 +1459,14 @@ impl FileEngine {
                 DiskState::Unreadable => return MetaDecision::Ignore,
                 DiskState::Absent => {}
             }
+        }
+        // Round 2, #34: a symlinked local file must fail closed here
+        // too — the scanned entry above says the file exists, but the
+        // disk copy is a link whose target sits outside the root.
+        // Starting the transfer would only waste it: `on_remote_done`
+        // refuses the commit anyway (DiskState::Unreadable).
+        if matches!(self.disk_state(&entry.path), DiskState::Unreadable) {
+            return MetaDecision::Ignore;
         }
         let key = (peer_id.to_string(), entry.path.clone());
         if let Some(inc) = self.incoming.get(&key) {
@@ -1497,6 +1698,18 @@ impl FileEngine {
                 },
             },
         }
+        // Round 2, #34: on a case-insensitive filesystem this rename
+        // would silently overwrite a file whose name differs only by
+        // case or Unicode normalisation. Refuse the commit and keep
+        // the existing file; the next manifest exchange re-drives it.
+        if let Some(existing) = case_conflict_on_disk(&dest) {
+            crate::diag(format!(
+                "refusing commit for {}: name conflicts with existing file {existing} (case or Unicode normalisation); keeping the existing file",
+                entry.path
+            ));
+            let _ = std::fs::remove_file(&inc.tmp_path);
+            return DoneDecision::Mismatch;
+        }
         if let Some(parent) = dest.parent() {
             if std::fs::create_dir_all(parent).is_err() {
                 let _ = std::fs::remove_file(&inc.tmp_path);
@@ -1701,6 +1914,13 @@ impl FileEngine {
 /// swallowed per file.
 pub fn cleanup_stale_parts(root: &Path) -> usize {
     let dir = root.join(FILE_TMP_DIR);
+    // Round 2, #34: a symlinked tmp dir would redirect the deletes
+    // below outside the root — leave it alone. A fresh tmp dir is
+    // created by the first transfer; the scan treats a symlinked
+    // directory as uncertain, so nothing under it is synced anyway.
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
@@ -1812,6 +2032,238 @@ mod tests {
         assert!(is_ignored(".macwinsync-tmp/abc.part"));
         assert!(!is_ignored("notes.txt"));
         assert!(!is_ignored("tmp.txt"));
+    }
+
+    #[test]
+    fn name_conflict_key_matches_case_and_nfc_nfd() {
+        // Round 2, #34: case and Unicode normalisation are both
+        // folded — "é" precomposed (NFC, as Windows/Linux store it)
+        // and "e" + combining acute (NFD, as macOS stores it) are
+        // the same file, as are two spellings differing only by case.
+        assert_eq!(
+            name_conflict_key("Notes.txt"),
+            name_conflict_key("notes.txt")
+        );
+        assert_eq!(
+            name_conflict_key("NOTES.TXT"),
+            name_conflict_key("notes.txt")
+        );
+        assert_eq!(
+            name_conflict_key("café.txt"),
+            name_conflict_key("cafe\u{301}.txt")
+        );
+        assert_ne!(
+            name_conflict_key("notes.txt"),
+            name_conflict_key("notes2.txt")
+        );
+        assert_ne!(name_conflict_key("a/b.txt"), name_conflict_key("a/c.txt"));
+    }
+
+    #[test]
+    fn windows_reserved_names_detected() {
+        // Round 2, #34: the stem (up to the first dot) decides, any
+        // component, case-insensitively. COM0/LPT0 and COM10 are not
+        // reserved; ordinary names containing the letters are fine.
+        assert!(is_windows_reserved_name("CON"));
+        assert!(is_windows_reserved_name("CON.txt"));
+        assert!(is_windows_reserved_name("sub/AUX.md"));
+        assert!(is_windows_reserved_name("NUL"));
+        assert!(is_windows_reserved_name("com1"));
+        assert!(is_windows_reserved_name("LPT9.dat"));
+        assert!(is_windows_reserved_name("prn.txt"));
+        assert!(!is_windows_reserved_name("COM0"));
+        assert!(!is_windows_reserved_name("LPT0"));
+        assert!(!is_windows_reserved_name("COM10.txt"));
+        assert!(!is_windows_reserved_name("concert.txt"));
+        assert!(!is_windows_reserved_name("my-con.txt"));
+        assert!(!is_windows_reserved_name("notes.txt"));
+    }
+
+    #[test]
+    fn scan_skips_case_conflicting_and_reserved_files() {
+        // Round 2, #34: on this (case-sensitive) filesystem both
+        // spellings exist on disk, but only one may sync — the first
+        // seen wins, the other is skipped as a name conflict and
+        // marked uncertain, so it is never tombstoned on the peer
+        // either. Reserved names are skipped the same way.
+        let root = tmp_root();
+        write_file(&root, "Notes.txt", "upper spelling");
+        write_file(&root, "notes.txt", "lower spelling");
+        write_file(&root, "CON.txt", "reserved");
+        write_file(&root, "aux.md", "reserved too");
+        write_file(&root, "ok.txt", "fine");
+        let report = scan_dir(&root, None).unwrap();
+        assert_eq!(report.manifest.len(), 2);
+        assert!(report.manifest.contains_key("ok.txt"));
+        assert!(
+            report.manifest.contains_key("Notes.txt") ^ report.manifest.contains_key("notes.txt"),
+            "exactly one spelling of the pair syncs"
+        );
+        let conflicts: Vec<&SkippedFile> = report
+            .skipped
+            .iter()
+            .filter(|s| s.kind == SkipKind::NameConflict)
+            .collect();
+        assert_eq!(conflicts.len(), 3, "{conflicts:?}");
+        for s in &conflicts {
+            assert!(
+                report.is_uncertain(&s.path),
+                "{} should be uncertain",
+                s.path
+            );
+        }
+        // The skipped pair member is not a deletion: feeding the
+        // scan to the engine tombstones nothing.
+        let mut eng = FileEngine::new(root.clone());
+        let changes = eng.on_local_scan(report, 1000);
+        assert!(changes.iter().all(|c| matches!(c, LocalChange::Upsert(_))));
+        assert!(eng.tombstones().is_empty());
+    }
+
+    #[test]
+    fn scan_skips_nfd_nfc_conflict() {
+        // Round 2, #34: the same logical name in NFD (macOS) and NFC
+        // (Windows/Linux) spellings collides exactly like a case
+        // collision — one syncs, the other is skipped.
+        let root = tmp_root();
+        write_file(&root, "café.txt", "nfc spelling");
+        write_file(&root, "cafe\u{301}.txt", "nfd spelling");
+        write_file(&root, "ok.txt", "fine");
+        let report = scan_dir(&root, None).unwrap();
+        assert_eq!(report.manifest.len(), 2);
+        assert!(report.manifest.contains_key("ok.txt"));
+        assert_eq!(
+            report
+                .skipped
+                .iter()
+                .filter(|s| s.kind == SkipKind::NameConflict)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn commit_refuses_case_conflicting_name() {
+        // Round 2, #34: the peer sends "notes.txt" while "Notes.txt"
+        // is on disk. The commit is refused (Mismatch), the existing
+        // file is kept byte-for-byte, and no second file appears.
+        let root = tmp_root();
+        write_file(&root, "Notes.txt", "local notes");
+        let mut eng = FileEngine::new(root.clone());
+        let m = scan_dir(&root, None).unwrap().manifest;
+        eng.on_local_scan(report(m), 1000);
+        let entry = entry_for("notes.txt", b"peer notes", 2000);
+        assert_eq!(
+            eng.on_remote_meta("peer", &entry),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "notes.txt", 0, b"peer notes"),
+            ChunkDecision::Appended
+        );
+        assert_eq!(eng.on_remote_done("peer", &entry), DoneDecision::Mismatch);
+        assert_eq!(
+            std::fs::read(root.join("Notes.txt")).unwrap(),
+            b"local notes"
+        );
+        assert!(!root.join("notes.txt").exists());
+    }
+
+    #[test]
+    fn receive_refuses_reserved_name() {
+        // Round 2, #34: a FileMeta for a Windows reserved name is
+        // ignored before any bytes arrive.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        let entry = entry_for("CON.txt", b"data", 1000);
+        assert_eq!(eng.on_remote_meta("peer", &entry), MetaDecision::Ignore);
+        let entry = entry_for("sub/com1", b"data", 1000);
+        assert_eq!(eng.on_remote_meta("peer", &entry), MetaDecision::Ignore);
+    }
+
+    #[test]
+    fn case_conflict_on_disk_spots_variants() {
+        let root = tmp_root();
+        write_file(&root, "Notes.txt", "x");
+        assert_eq!(
+            case_conflict_on_disk(&root.join("notes.txt")).as_deref(),
+            Some("Notes.txt")
+        );
+        assert_eq!(case_conflict_on_disk(&root.join("Notes.txt")), None);
+        assert_eq!(case_conflict_on_disk(&root.join("other.txt")), None);
+        // NFC/NFD variants count too.
+        write_file(&root, "café.txt", "x");
+        assert_eq!(
+            case_conflict_on_disk(&root.join("cafe\u{301}.txt")).as_deref(),
+            Some("café.txt")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn join_under_refuses_symlink_escape() {
+        // Round 2, #34: a symlinked directory inside the root must
+        // not redirect a file operation outside it — not through a
+        // linked directory, and not through a linked file itself.
+        use std::os::unix::fs::symlink;
+        let root = tmp_root();
+        let outside = tmp_root();
+        write_file(&outside, "secret.txt", "outside");
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        symlink(outside.clone(), root.join("link")).unwrap();
+        assert!(join_under(&root, "link/secret.txt").is_err());
+        assert!(join_under(&root, "real/file.txt").is_ok());
+        symlink(outside.join("secret.txt"), root.join("shortcut.txt")).unwrap();
+        assert!(join_under(&root, "shortcut.txt").is_err());
+        // Reading through the link is refused the same way.
+        assert!(read_chunk(&root, "link/secret.txt", 0).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_local_file_is_unreadable_not_absent() {
+        // Round 2, #34: a local file replaced by a symlink fails
+        // closed everywhere — a new remote version is not received
+        // over content that cannot be verified, and a remote delete
+        // fails instead of dropping the manifest entry as if the
+        // file were gone.
+        use std::os::unix::fs::symlink;
+        let root = tmp_root();
+        let outside = tmp_root();
+        write_file(&outside, "target.txt", "v1");
+        let entry = write_file(&root, "k.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(entry.path.clone(), entry.clone())].into()), 1000);
+        assert!(eng
+            .on_remote_manifest("peer", vec![entry.clone()])
+            .is_empty());
+        std::fs::remove_file(root.join("k.txt")).unwrap();
+        symlink(outside.join("target.txt"), root.join("k.txt")).unwrap();
+        let remote = entry_for("k.txt", b"v2", entry.mtime_ms + 1000);
+        assert_eq!(eng.on_remote_meta("peer", &remote), MetaDecision::Ignore);
+        assert_eq!(
+            eng.on_remote_delete("k.txt", entry.mtime_ms + 2000, None),
+            DeleteOutcome::DeleteFailed
+        );
+        assert!(eng.local_entry("k.txt").is_some());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn canonical_root_resolves_symlinked_root() {
+        // Round 2, #34: the engine's trusted root is the canonical
+        // directory, not the symlink the user picked.
+        use std::os::unix::fs::symlink;
+        let real = tmp_root();
+        write_file(&real, "a.txt", "hi");
+        let link_parent = tmp_root();
+        let link = link_parent.join("folder-link");
+        symlink(real.clone(), &link).unwrap();
+        let eng = FileEngine::new(link);
+        assert_eq!(eng.root(), std::fs::canonicalize(&real).unwrap().as_path());
+        let m = scan_dir(eng.root(), None).unwrap().manifest;
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("a.txt"));
     }
 
     #[test]

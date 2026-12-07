@@ -131,6 +131,15 @@ pub(crate) struct AppState {
     pub(crate) pairing_open_until: Mutex<u64>,
     /// Failed pairing attempts in the current window (finding 4).
     pub(crate) pairing_failures: Mutex<u32>,
+    /// Single-use gate for the pairing window (Round 2, #35): held
+    /// from the code/window check through the pinning and the
+    /// code rotation/close, so one code authorises exactly one
+    /// pairing — two simultaneous requests with the same code cannot
+    /// both pass the check before either consumes it. `allow_pairing`
+    /// does not take it: re-opening the window is a fresh user
+    /// authorisation, and a request already past the check under the
+    /// old window is still that window's single use.
+    pub(crate) pairing_gate: Mutex<()>,
     /// Channel to the sender worker thread (finding 3).
     pub(crate) send_tx: Mutex<Option<std::sync::mpsc::Sender<Envelope>>>,
     /// The tray "Pause sync" item, so its label can flip (nit 18).

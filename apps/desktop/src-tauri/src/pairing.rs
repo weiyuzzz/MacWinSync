@@ -11,8 +11,10 @@ use crate::util::short_id;
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::transport::{
     accept_tls, build_tofu_server_config, handle_pair_request, peer_fingerprint,
-    pin_peer_from_response, send_pair_request_tls, PairingRequest, PAIRING_PORT, SYNC_PORT,
+    pin_peer_from_response, send_pair_request_tls, PairingRequest, PairingResponse, PAIRING_PORT,
+    SYNC_PORT,
 };
+use serde::Serialize;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
@@ -59,6 +61,30 @@ pub(crate) fn show_pairing_code(state: State<'_, Arc<AppState>>) -> String {
         .to_string()
 }
 
+/// This device's own certificate fingerprint (Round 2, #35): the
+/// status window shows it next to the pairing code, so the *other*
+/// device can compare it with the fingerprint its pairing attempt
+/// reports. The fingerprint is public by design — it is already
+/// advertised in the mDNS TXT record — so displaying it leaks
+/// nothing new.
+#[tauri::command]
+pub(crate) fn get_own_fingerprint(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    state.identity.fingerprint().map_err(|e| e.to_string())
+}
+
+/// What a pairing attempt reports back (Round 2, #35): whether the
+/// peer accepted, the peer's certificate fingerprint authenticated
+/// by the TLS handshake, and the peer's rejection reason when it
+/// refused (e.g. a fingerprint change). The user compares the
+/// fingerprint with the one shown on the target device's screen
+/// before trusting the pairing — TOFU with a human check.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct PairingResult {
+    accepted: bool,
+    fingerprint: String,
+    reason: Option<String>,
+}
+
 /// Initiate pairing with a peer: send the code shown on the peer's
 /// status window to its pairing port over TOFU-TLS (finding 5). On
 /// accept, the peer is pinned using the fingerprint and certificate
@@ -68,7 +94,7 @@ pub(crate) fn request_pairing(
     state: State<'_, Arc<AppState>>,
     ip: String,
     code: String,
-) -> Result<bool, String> {
+) -> Result<PairingResult, String> {
     let code = PairingCode::parse(&code).ok_or("code must be 6 digits")?;
     // IPv6-safe: "ip:port" parsing fails for bare IPv6 (nit 20).
     let ip_addr: IpAddr = ip.parse().map_err(|e| format!("bad IP address: {e}"))?;
@@ -80,8 +106,21 @@ pub(crate) fn request_pairing(
             e.to_string()
         })?;
     if !resp.accepted {
-        state.push_log("warn", format!("pairing rejected by {ip}"));
-        return Ok(false);
+        state.push_log(
+            "warn",
+            format!(
+                "pairing rejected by {ip}{}",
+                resp.reason
+                    .as_ref()
+                    .map(|r| format!(": {r}"))
+                    .unwrap_or_default()
+            ),
+        );
+        return Ok(PairingResult {
+            accepted: false,
+            fingerprint,
+            reason: resp.reason,
+        });
     }
     pin_peer_from_response(&state.store, &resp, &fingerprint, &der).map_err(|e| e.to_string())?;
     // v0.4.2: the address the user typed is known-good — seed the
@@ -100,7 +139,11 @@ pub(crate) fn request_pairing(
         "info",
         format!("paired with {} ({})", resp.name, short_id(&resp.device_id)),
     );
-    Ok(true)
+    Ok(PairingResult {
+        accepted: true,
+        fingerprint,
+        reason: None,
+    })
 }
 
 /// Pairing listener: TOFU-TLS on PAIRING_PORT (finding 5 — the code
@@ -172,70 +215,94 @@ fn handle_pairing_connection(
         }
         _ => return,
     };
-    let accept = {
-        let code_ok = req.code
-            == lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger).as_str();
-        let window_open = macwinsync_core::now_ms()
-            < *lock_or_recover(
-                &state.pairing_open_until,
-                "pairing_open_until",
+    // Round 2, #35: the accept decision and its consumption are one
+    // atomic step under `pairing_gate` — the code/window check, the
+    // pinning, and the code rotation/close. Without the gate, two
+    // simultaneous requests with the same code could both pass the
+    // check before either consumed it, and the window would
+    // authorise two pairings. The gate is dropped before the reply
+    // is written: a peer that never reads must not wedge the window
+    // for everyone else.
+    let resp = {
+        let _gate = lock_or_recover(&state.pairing_gate, "pairing_gate", &state.file_logger);
+        let accept = {
+            let code_ok = req.code
+                == lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger)
+                    .as_str();
+            let window_open = macwinsync_core::now_ms()
+                < *lock_or_recover(
+                    &state.pairing_open_until,
+                    "pairing_open_until",
+                    &state.file_logger,
+                );
+            window_open && code_ok
+        };
+        if !accept {
+            let mut failures = lock_or_recover(
+                &state.pairing_failures,
+                "pairing_failures",
                 &state.file_logger,
             );
-        window_open && code_ok
-    };
-    if !accept {
-        let mut failures = lock_or_recover(
-            &state.pairing_failures,
-            "pairing_failures",
-            &state.file_logger,
-        );
-        *failures += 1;
-        if *failures >= MAX_PAIRING_FAILURES {
-            // Too many guesses: close the window (finding 4).
-            *lock_or_recover(
-                &state.pairing_open_until,
-                "pairing_open_until",
-                &state.file_logger,
-            ) = 0;
+            *failures += 1;
+            if *failures >= MAX_PAIRING_FAILURES {
+                // Too many guesses: close the window (finding 4).
+                *lock_or_recover(
+                    &state.pairing_open_until,
+                    "pairing_open_until",
+                    &state.file_logger,
+                ) = 0;
+            }
         }
-    }
-    let resp = match handle_pair_request(
-        &state.store,
-        &state.identity,
-        &req,
-        peer_fp.as_deref().unwrap_or(""),
-        &peer_der,
-        accept,
-    ) {
-        Ok(r) => r,
-        Err(e) => {
-            state.push_log("warn", format!("pairing request failed: {e}"));
-            return;
+        match handle_pair_request(
+            &state.store,
+            &state.identity,
+            &req,
+            peer_fp.as_deref().unwrap_or(""),
+            &peer_der,
+            accept,
+        ) {
+            Ok(r) => {
+                if accept {
+                    // Rotate the code after a successful pairing
+                    // (finding 4) and close the window.
+                    *lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger) =
+                        PairingCode::generate();
+                    *lock_or_recover(
+                        &state.pairing_open_until,
+                        "pairing_open_until",
+                        &state.file_logger,
+                    ) = 0;
+                    *lock_or_recover(
+                        &state.pairing_failures,
+                        "pairing_failures",
+                        &state.file_logger,
+                    ) = 0;
+                    // v0.3.2: a successful pairing used to leave no
+                    // log line at all, so a completed pairing was
+                    // indistinguishable from "nothing ever connected".
+                    state.push_log(
+                        "info",
+                        format!("paired with {} ({})", req.name, req.device_id),
+                    );
+                }
+                r
+            }
+            Err(e) => {
+                state.push_log("warn", format!("pairing request failed: {e}"));
+                // Reply with an explicit rejection carrying the
+                // reason, instead of closing the connection bare:
+                // the initiator then reports "rejected" with the
+                // cause (e.g. a fingerprint change) instead of a
+                // bare connection error.
+                PairingResponse {
+                    accepted: false,
+                    device_id: state.identity.id.clone(),
+                    name: state.identity.name.clone(),
+                    reason: Some(e.to_string()),
+                }
+            }
         }
     };
-    if accept {
-        // Rotate the code after a successful pairing (finding 4) and
-        // close the window.
-        *lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger) =
-            PairingCode::generate();
-        *lock_or_recover(
-            &state.pairing_open_until,
-            "pairing_open_until",
-            &state.file_logger,
-        ) = 0;
-        *lock_or_recover(
-            &state.pairing_failures,
-            "pairing_failures",
-            &state.file_logger,
-        ) = 0;
-        // v0.3.2: a successful pairing used to leave no log line at
-        // all, so a completed pairing was indistinguishable from
-        // "nothing ever connected".
-        state.push_log(
-            "info",
-            format!("paired with {} ({})", req.name, req.device_id),
-        );
-    }
     let _ = stream.write_all((serde_json::to_string(&resp).unwrap() + "\n").as_bytes());
     let _ = stream.flush();
 }

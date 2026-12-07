@@ -33,6 +33,12 @@ if-addrs = "0.14"
 # desktop OSes; it adds no dependencies. Already in Cargo.lock
 # (0.6.5) as a transitive dep, so this adds no new crate versions.
 socket2 = { version = "0.6", features = ["all"] }
+# NFC normalisation for file-name conflict detection (Round 2, #34):
+# macOS stores names NFD, Windows/Linux NFC — the same logical name
+# in two normalisations must be recognised as one file, not two.
+# New crates to the tree (unicode-normalization + tinyvec), justified
+# by the issue's explicit Unicode-conflict requirement.
+unicode-normalization = "0.1"
 # PNG encode/decode for clipboard images (v0.4). Default features off:
 # only the PNG codec is needed. Already in Cargo.lock as an arboard
 # transitive dep (0.25.10), so this adds no new crate versions.

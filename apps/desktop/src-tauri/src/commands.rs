@@ -30,6 +30,10 @@ pub(crate) struct PairedDeviceInfo {
     name: String,
     /// Full device id; the UI shows the first 8 chars.
     id: String,
+    /// SHA-256 fingerprint of the peer's certificate (hex, Round 2,
+    /// #35): the UI shows the first 16 chars next to each paired
+    /// device, so a changed identity is visible at a glance.
+    fingerprint: String,
     /// ms since the peer was last seen (pairing or sync connect).
     last_seen_ms: u64,
     /// Socket addresses learned via discovery, IPv4 first.
@@ -241,6 +245,7 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
                     last_sync_kind,
                     name: d.name,
                     id: d.id,
+                    fingerprint: d.fingerprint,
                     last_seen_ms: d.last_seen_ms,
                 }
             })

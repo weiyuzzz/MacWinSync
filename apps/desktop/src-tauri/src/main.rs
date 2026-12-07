@@ -59,6 +59,7 @@ use crate::logger::install_panic_hook;
 use crate::logger::lock_or_recover;
 use crate::logger::FileLogger;
 use crate::pairing::allow_pairing;
+use crate::pairing::get_own_fingerprint;
 use crate::pairing::request_pairing;
 use crate::pairing::show_pairing_code;
 use crate::pairing::spawn_pairing_listener;
@@ -248,6 +249,7 @@ fn main() {
         pairing_code: Mutex::new(PairingCode::generate()),
         pairing_open_until: Mutex::new(0),
         pairing_failures: Mutex::new(0),
+        pairing_gate: Mutex::new(()),
         send_tx: Mutex::new(None),
         pause_item: Mutex::new(None),
         sync_connections: AtomicUsize::new(0),
@@ -419,6 +421,7 @@ fn main() {
             allow_pairing,
             show_pairing_code,
             request_pairing,
+            get_own_fingerprint,
             set_sync_folder,
             pick_sync_folder,
             refresh_peer_status,

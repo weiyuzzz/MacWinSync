@@ -71,8 +71,9 @@ function renderPaired(list, reconnecting) {
     const addr = d.addresses && d.addresses.length
       ? d.addresses.join(', ')
       : 'address unknown';
+    const fp = d.fingerprint ? ' · fp ' + d.fingerprint.slice(0, 16) : '';
     meta.textContent = 'ID ' + d.id + ' · ' + addr +
-      ' · last seen ' + relTime(d.last_seen_ms);
+      ' · last seen ' + relTime(d.last_seen_ms) + fp;
     const sync = document.createElement('div');
     sync.className = 'meta';
     sync.textContent = d.last_sync_ms
@@ -323,13 +324,35 @@ el('pair').onclick = async () => {
   const out = el('result');
   if (!invoke) { out.textContent = 'Tauri API unavailable.'; return; }
   try {
-    const ok = await invoke('request_pairing', { ip, code });
-    out.textContent = ok ? 'Paired. Clipboard sync is now active.'
-                         : 'Pairing rejected (is the 60s window open on the other device?).';
-    if (ok) refresh();
+    // Round 2, #35: the peer's fingerprint, authenticated by the TLS
+    // handshake — the user compares it with the fingerprint shown on
+    // the other device before trusting the pairing (TOFU with a
+    // human check). A rejection carries the peer's reason, e.g. a
+    // fingerprint change.
+    const res = await invoke('request_pairing', { ip, code });
+    if (res.accepted) {
+      out.textContent = 'Paired. Clipboard sync is now active. ' +
+        'Peer fingerprint: ' + res.fingerprint +
+        ' — check it matches the fingerprint shown on the other device.';
+    } else if (res.reason) {
+      out.textContent = 'Pairing rejected: ' + res.reason;
+    } else {
+      out.textContent = 'Pairing rejected (is the 60s window open on the other device?).';
+    }
+    if (res.accepted) refresh();
   } catch (e) { out.textContent = 'Pairing failed: ' + e; }
 };
 refresh();
+// Round 2, #35: this device's certificate fingerprint, shown next to
+// the pairing code — the other device compares it with the fingerprint
+// its pairing attempt reports. Fetched once, not on every poll: it
+// never changes within a run (a regenerated identity restarts the app).
+(async () => {
+  if (!invoke) return;
+  try {
+    el('own_fingerprint').textContent = await invoke('get_own_fingerprint');
+  } catch (e) { /* best-effort: pairing still works without it */ }
+})();
 // Poll by self-scheduling, not setInterval (v0.2.1): if one poll ever
 // stalls, the next tick is scheduled only after it finishes, so
 // invokes can never pile up on the main thread and wedge the UI.
