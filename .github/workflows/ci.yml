@@ -56,6 +56,25 @@ jobs:
       - name: Lint core
         run: cargo clippy -p macwinsync-core --locked -- -D warnings
 
+  # Round 2, #40: fail the build when a locked dependency hits a
+  # RustSec advisory. Runs on the same push/PR triggers as the rest
+  # of CI; `cargo audit` reads Cargo.lock, so it also guards against
+  # a future `cargo update` quietly re-introducing a vulnerable
+  # version. Unmaintained/yanked findings are warnings, not failures:
+  # they are assessed in the PR that touches the dependency, not by
+  # breaking every build on a transitive crate going unmaintained.
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit locked dependencies
+        run: cargo audit
+
   build-macos:
     name: Build macOS app
     runs-on: macos-latest
