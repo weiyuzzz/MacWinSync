@@ -33,6 +33,22 @@
 //!   peer's manifest still lists the file with an older mtime, we
 //!   send it a FileDelete; when the peer's copy is newer than our
 //!   tombstone, the file was recreated and we download it.
+//! - A scan that cannot read a file or a directory never reports it
+//!   as deleted (Round 2, #31): scan results distinguish
+//!   confirmed-missing from temporarily-unreadable / skipped, the
+//!   engine keeps the last valid manifest entry for anything
+//!   uncertain, and only a confirmed absence becomes a tombstone.
+//!   A FileDelete carries the hash of the version being deleted (the
+//!   last content both sides agreed on), so the receiver can tell a
+//!   live delete from a stale one.
+//! - Remote deletes and overwrites are decided against the file as
+//!   it is on disk right now, not the last scan (Round 2, #32): a
+//!   file created or edited since the scan is never silently
+//!   deleted or overwritten, a file deleted locally and recreated
+//!   is not killed by a delete aimed at the old version, and the
+//!   manifest is only updated after the disk operation succeeds.
+//!   A remote delete that conflicts with a local edit still goes
+//!   through the #4 conflict-file route — it never silently wins.
 //! - Incoming files land in `.macwinsync-tmp/` and are only renamed
 //!   into place after the full hash verifies (FileDone).
 //! - Transfers resume (Phase 2, #10): an interrupted transfer keeps
@@ -64,7 +80,15 @@ pub enum LocalChange {
     /// New or modified file; send FileMeta + chunks to every peer.
     Upsert(FileEntry),
     /// File vanished locally; record the tombstone, send FileDelete.
-    Delete { path: String, deleted_ms: u64 },
+    /// `target_hash` is the hash of the version being deleted (the
+    /// last content both sides agreed on, Round 2 #32): the receiver
+    /// only applies the delete while its disk copy still holds that
+    /// version. None when the file was never agreed on.
+    Delete {
+        path: String,
+        deleted_ms: u64,
+        target_hash: Option<String>,
+    },
 }
 
 /// What to do about one entry in a peer's manifest.
@@ -74,7 +98,14 @@ pub enum RemoteAction {
     Download(String),
     /// Our tombstone says we deleted this file after the peer's copy
     /// was written: tell the peer to delete its stale copy.
-    DeleteRemote { path: String, deleted_ms: u64 },
+    /// `target_hash` is the version our tombstone targets (the last
+    /// content both sides agreed on): the peer only applies the
+    /// delete while it still holds that version (Round 2, #32).
+    DeleteRemote {
+        path: String,
+        deleted_ms: u64,
+        target_hash: Option<String>,
+    },
 }
 
 /// Outcome of a FileMeta arriving from a peer.
@@ -135,6 +166,21 @@ pub enum DeleteOutcome {
     /// once the disk problem is fixed. Never silently deletes a
     /// local edit we could not preserve.
     PreserveFailed,
+    /// The delete targets a version this path no longer holds: the
+    /// file was deleted locally and recreated since, with different
+    /// content (Round 2, #32). The delete is stale for the current
+    /// incarnation — the file is kept, the manifest is untouched,
+    /// and no conflict file is created. The peer learns the new
+    /// version from our next manifest.
+    Stale,
+    /// The disk delete failed (file locked, permission denied) or
+    /// the local file could not be read to verify it (Round 2,
+    /// #32): the file is kept and the manifest is unchanged, so the
+    /// delete is re-driven on the next manifest exchange instead of
+    /// the manifest claiming a file is gone while it is still on
+    /// disk. Never silently deletes a local edit we could not
+    /// verify.
+    DeleteFailed,
     /// No such local file.
     NotFound,
 }
@@ -196,11 +242,99 @@ const AGREED_HISTORY: usize = 8;
 /// Marker that identifies a conflict file by name.
 const CONFLICT_MARKER: &str = " (conflict, ";
 
+/// Why the scanner left a file out of the manifest (Round 2, #31).
+/// Only a confirmed absence is a deletion — every other reason
+/// leaves the file's last valid manifest entry in place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipKind {
+    /// Over the size limit (MAX_FILE_BYTES): never synced, but a
+    /// file that grows over the limit is NOT a deletion — the peer
+    /// keeps its copy.
+    Oversize,
+    /// Symlink: never synced. A regular file replaced by a symlink
+    /// is not a confirmed deletion either.
+    Symlink,
+    /// Present but could not be read (metadata or hash failed, e.g.
+    /// locked by another app or permission denied): its absence
+    /// from this scan proves nothing.
+    Unreadable,
+    /// Inside a directory whose listing failed.
+    DirUnavailable,
+}
+
 /// Files the scanner refuses to sync, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedFile {
     pub path: String,
     pub reason: String,
+    pub kind: SkipKind,
+}
+
+/// Result of scanning the sync folder (Round 2, #31). The manifest
+/// only lists files the scan actually saw; `uncertain` paths and
+/// `uncertain_prefixes` say whose absence is NOT evidence of a
+/// deletion, so the engine keeps their last valid manifest entries
+/// instead of tombstoning them. A genuinely deleted file or
+/// directory is confirmed by the next scan — when its parent no
+/// longer lists it, it is not uncertain then — and only then
+/// tombstoned, one scan cycle later, never lost to a transient
+/// read failure.
+#[derive(Debug, Clone, Default)]
+pub struct ScanReport {
+    /// Files the scan saw, with hashes.
+    pub manifest: BTreeMap<String, FileEntry>,
+    /// Files left out, with reasons (for the log).
+    pub skipped: Vec<SkippedFile>,
+    /// Exact paths whose absence from `manifest` proves nothing
+    /// (oversize, unreadable, symlink).
+    pub uncertain: std::collections::HashSet<String>,
+    /// Directory prefixes (rel paths; "" is the whole tree) whose
+    /// listing failed: every previously-known path under one is
+    /// uncertain. The root itself lands here when the sync folder
+    /// is gone (drive unmounted) — the whole manifest is kept.
+    pub uncertain_prefixes: Vec<String>,
+    /// True when any directory listing failed or the root could
+    /// not be read.
+    pub incomplete: bool,
+}
+
+impl ScanReport {
+    /// True when `path`'s absence from the manifest is not evidence
+    /// of a deletion.
+    pub fn is_uncertain(&self, path: &str) -> bool {
+        path_is_uncertain(&self.uncertain, &self.uncertain_prefixes, path)
+    }
+}
+
+/// Shared by `ScanReport::is_uncertain` and `on_local_scan` (which
+/// destructures the report, so it cannot call the method on it).
+fn path_is_uncertain(
+    uncertain: &std::collections::HashSet<String>,
+    uncertain_prefixes: &[String],
+    path: &str,
+) -> bool {
+    if uncertain.contains(path) {
+        return true;
+    }
+    uncertain_prefixes
+        .iter()
+        .any(|p| p.is_empty() || path == p.as_str() || path.starts_with(&format!("{p}/")))
+}
+
+/// What a path holds on disk right now (Round 2, #32). `Absent`
+/// and `Unreadable` are different facts and must never be confused:
+/// an unreadable file may hold a newer edit, so it blocks deletes
+/// and overwrites instead of looking like a deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DiskState {
+    /// No file at this path.
+    Absent,
+    /// The file is there; the entry is freshly hashed when (size,
+    /// mtime) moved since the scan, else the scanned entry.
+    Present(FileEntry),
+    /// A file is there but it cannot be read (metadata or hash
+    /// failed): its content is unknown.
+    Unreadable,
 }
 
 /// A file being received from one peer.
@@ -272,42 +406,95 @@ pub fn hash_file(path: &Path) -> Result<String> {
 
 /// Scan the sync folder into a manifest. Hashes are reused from
 /// `prev` when (size, mtime) are unchanged, so a rescan of a big
-/// settled folder is cheap. Returns the manifest plus skipped files
-/// (oversize, unreadable, symlinks).
-pub fn scan_dir(
-    root: &Path,
-    prev: Option<&BTreeMap<String, FileEntry>>,
-) -> Result<(BTreeMap<String, FileEntry>, Vec<SkippedFile>)> {
-    let mut out = BTreeMap::new();
-    let mut skipped = Vec::new();
-    scan_rec(root, Path::new(""), prev, &mut out, &mut skipped)?;
-    Ok((out, skipped))
+/// settled folder is cheap.
+///
+/// The scan never reports a file as gone unless it is confirmed
+/// missing (Round 2, #31): a file or directory the scan could not
+/// read is recorded in the report as uncertain, and the engine
+/// keeps its last valid entry for it. Only a scan that fully
+/// succeeded for a path may tombstone it.
+pub fn scan_dir(root: &Path, prev: Option<&BTreeMap<String, FileEntry>>) -> Result<ScanReport> {
+    let mut report = ScanReport::default();
+    scan_rec(root, Path::new(""), prev, &mut report);
+    Ok(report)
 }
 
 fn scan_rec(
     root: &Path,
     rel: &Path,
     prev: Option<&BTreeMap<String, FileEntry>>,
-    out: &mut BTreeMap<String, FileEntry>,
-    skipped: &mut Vec<SkippedFile>,
-) -> Result<()> {
+    report: &mut ScanReport,
+) {
     let dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
     } else {
         root.join(rel)
     };
+    let prefix = rel.to_string_lossy().replace('\\', "/");
     let entries = match std::fs::read_dir(&dir) {
         Ok(e) => e,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
+        Err(_) => {
+            // The directory vanished between the parent listing and
+            // this read (NotFound), is permission-denied, or sits on
+            // a drive that is not ready: its contents are
+            // unconfirmed, not deleted. Mark the whole subtree
+            // uncertain and carry on with the siblings — one bad
+            // directory must not abort (and thereby freeze) the
+            // scan of everything else. The root itself lands here
+            // with prefix "" when the sync folder is gone, so the
+            // whole manifest is kept until the drive comes back.
+            if !rel.as_os_str().is_empty() {
+                report.skipped.push(SkippedFile {
+                    path: prefix.clone(),
+                    reason: "directory unreadable".to_string(),
+                    kind: SkipKind::DirUnavailable,
+                });
+            }
+            report.uncertain_prefixes.push(prefix);
+            report.incomplete = true;
+            return;
+        }
     };
     for item in entries {
-        let item = item?;
-        let ft = item.file_type()?;
+        let item = match item {
+            Ok(i) => i,
+            Err(_) => {
+                // One entry could not be read; its name is unknown,
+                // so nothing precise can be marked — record only
+                // that this scan is incomplete.
+                report.incomplete = true;
+                continue;
+            }
+        };
+        let ft = match item.file_type() {
+            Ok(t) => t,
+            Err(_) => {
+                // The entry is there but its type cannot be told:
+                // unconfirmed, not deleted.
+                let p = rel_path_of(root, &item.path());
+                report.uncertain.insert(p.clone());
+                report.skipped.push(SkippedFile {
+                    path: p,
+                    reason: "unreadable".to_string(),
+                    kind: SkipKind::Unreadable,
+                });
+                report.incomplete = true;
+                continue;
+            }
+        };
         if ft.is_symlink() {
-            skipped.push(SkippedFile {
-                path: rel_path_of(root, &item.path()),
+            let p = rel_path_of(root, &item.path());
+            // A symlink is never synced — but a directory replaced
+            // by a symlink must not orphan its former children: the
+            // path acts as a prefix, so everything that used to live
+            // under it stays uncertain (not deleted) until a later
+            // scan confirms it is really gone.
+            report.uncertain.insert(p.clone());
+            report.uncertain_prefixes.push(p.clone());
+            report.skipped.push(SkippedFile {
+                path: p,
                 reason: "symlink".to_string(),
+                kind: SkipKind::Symlink,
             });
             continue;
         }
@@ -315,12 +502,27 @@ fn scan_rec(
         let rel_str = child_rel.to_string_lossy().replace('\\', "/");
         if ft.is_dir() {
             if is_ignored(&rel_str) {
+                // Note: an ignored directory is never descended into,
+                // so its children can never be in the manifest — a
+                // directory *renamed to* an ignored name looks like a
+                // plain rename (delete + create with an invisible
+                // create side), the same as any other rename in this
+                // engine. No uncertain marking is possible here: the
+                // old paths are gone from the listing entirely.
                 continue;
             }
-            scan_rec(root, &child_rel, prev, out, skipped)?;
+            scan_rec(root, &child_rel, prev, report);
             continue;
         }
         if !ft.is_file() {
+            // A socket, fifo or device where a file was: the file
+            // itself is unconfirmed, not deleted.
+            report.uncertain.insert(rel_str.clone());
+            report.skipped.push(SkippedFile {
+                path: rel_str,
+                reason: "not a regular file".to_string(),
+                kind: SkipKind::Unreadable,
+            });
             continue;
         }
         if is_ignored(&rel_str) {
@@ -328,13 +530,29 @@ fn scan_rec(
         }
         let meta = match item.metadata() {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(_) => {
+                // Was in the manifest, now unreadable (locked,
+                // permission denied): keep the last valid entry.
+                report.uncertain.insert(rel_str.clone());
+                report.skipped.push(SkippedFile {
+                    path: rel_str,
+                    reason: "unreadable".to_string(),
+                    kind: SkipKind::Unreadable,
+                });
+                report.incomplete = true;
+                continue;
+            }
         };
         let size = meta.len();
         if size > MAX_FILE_BYTES {
-            skipped.push(SkippedFile {
-                path: rel_str.clone(),
+            // Over the limit: never synced — but a file that grows
+            // over the limit is not a deletion, so the peer keeps
+            // its copy and the last valid entry stays.
+            report.uncertain.insert(rel_str.clone());
+            report.skipped.push(SkippedFile {
+                path: rel_str,
                 reason: format!("larger than {} MiB", MAX_FILE_BYTES / (1024 * 1024)),
+                kind: SkipKind::Oversize,
             });
             continue;
         }
@@ -343,10 +561,21 @@ fn scan_rec(
             Some(old) if old.size == size && old.mtime_ms == mtime => old.hash.clone(),
             _ => match hash_file(&item.path()) {
                 Ok(h) => h,
-                Err(_) => continue,
+                Err(_) => {
+                    // Hashing failed (locked mid-read, permission
+                    // denied): unconfirmed, not deleted.
+                    report.uncertain.insert(rel_str.clone());
+                    report.skipped.push(SkippedFile {
+                        path: rel_str,
+                        reason: "unreadable".to_string(),
+                        kind: SkipKind::Unreadable,
+                    });
+                    report.incomplete = true;
+                    continue;
+                }
             },
         };
-        out.insert(
+        report.manifest.insert(
             rel_str.clone(),
             FileEntry {
                 path: rel_str,
@@ -356,7 +585,6 @@ fn scan_rec(
             },
         );
     }
-    Ok(())
 }
 
 fn rel_path_of(root: &Path, path: &Path) -> String {
@@ -573,6 +801,16 @@ pub struct FileEngine {
     /// manifest listing an ancestor, so a stale copy is never
     /// resurrected over newer content.
     agreed: HashMap<String, Vec<FileEntry>>,
+    /// Paths deleted locally and then recreated (Round 2, #32): the
+    /// current incarnation postdates a local deletion, so a remote
+    /// delete aimed at the old version is stale for it. Set in
+    /// `on_local_scan` when a file reappears after a tombstone,
+    /// cleared when a peer's manifest lists the recreated version
+    /// (the peer has learned it) or the path leaves the manifest.
+    /// In-memory only: after a restart the marker is gone and a
+    /// re-sent stale delete takes the #4 conflict route instead —
+    /// content is still preserved, just as a conflict file.
+    recreated: std::collections::HashSet<String>,
     /// File conflicts recorded since start (both directions).
     pub conflicts: u64,
     /// The most recent conflict, for the status window.
@@ -590,6 +828,7 @@ impl FileEngine {
             files_synced: 0,
             device_name: String::new(),
             agreed: HashMap::new(),
+            recreated: std::collections::HashSet::new(),
             conflicts: 0,
             latest_conflict: None,
         }
@@ -621,6 +860,7 @@ impl FileEngine {
         self.remote.clear();
         self.incoming.clear();
         self.agreed.clear();
+        self.recreated.clear();
     }
 
     /// Record that both sides now hold `entry` for its path (same
@@ -638,26 +878,67 @@ impl FileEngine {
         }
     }
 
-    /// The local file's current state: the scanned entry when the
-    /// disk file still matches it, else a fresh hash when (size,
-    /// mtime) moved (edited mid-transfer), else None when the file
-    /// is gone from disk or unreadable. The (size, mtime) fast path
-    /// keeps the common case free; only a file that actually moved
-    /// during a transfer pays for a re-hash.
-    fn current_local(&self, path: &str) -> Option<FileEntry> {
-        let scanned = self.local.get(path)?;
-        let full = join_under(&self.root, path).ok()?;
-        let meta = std::fs::metadata(&full).ok()?;
-        if meta.len() == scanned.size && mtime_ms(&meta) == scanned.mtime_ms {
-            return Some(scanned.clone());
+    /// The file's state on disk right now, re-read instead of
+    /// trusting the last scan (Round 2, #32): a file created or
+    /// edited since the scanner last ran is invisible to the
+    /// manifest, and a file that cannot be read must fail closed
+    /// instead of being treated as absent — its content is unknown,
+    /// so no delete or overwrite may be decided on its behalf.
+    fn disk_state(&self, path: &str) -> DiskState {
+        let full = match join_under(&self.root, path) {
+            Ok(p) => p,
+            Err(_) => return DiskState::Absent,
+        };
+        let meta = match std::fs::metadata(&full) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return DiskState::Absent,
+            // Permission denied, a path component that is a file
+            // (ENOTDIR), a locked file: present but unreadable.
+            Err(_) => return DiskState::Unreadable,
+        };
+        if !meta.is_file() {
+            // A directory (or something else) sits where the file
+            // was: the file itself is gone.
+            return DiskState::Absent;
         }
-        let hash = hash_file(&full).ok()?;
-        Some(FileEntry {
-            path: path.to_string(),
-            size: meta.len(),
-            hash,
-            mtime_ms: mtime_ms(&meta),
-        })
+        if let Some(scanned) = self.local.get(path) {
+            if meta.len() == scanned.size && mtime_ms(&meta) == scanned.mtime_ms {
+                return DiskState::Present(scanned.clone());
+            }
+        }
+        match hash_file(&full) {
+            Ok(hash) => DiskState::Present(FileEntry {
+                path: path.to_string(),
+                size: meta.len(),
+                hash,
+                mtime_ms: mtime_ms(&meta),
+            }),
+            Err(_) => DiskState::Unreadable,
+        }
+    }
+
+    /// The hash a FileDelete for `path` should target: the last
+    /// content both sides agreed on (Round 2, #32). The receiver
+    /// applies the delete only while its disk copy still holds that
+    /// version; a different hash means the peer's copy is an edit
+    /// or a recreation, not the deleted version. None when the path
+    /// was never agreed on — the sender then omits the target and
+    /// the receiver falls back to the pre-#32 agreement rule.
+    pub fn delete_target_hash(&self, path: &str) -> Option<String> {
+        self.agreed
+            .get(path)
+            .and_then(|h| h.last())
+            .map(|e| e.hash.clone())
+    }
+
+    /// Every tombstone as (path, deleted_ms, target hash), for the
+    /// manifest resend: a FileDelete re-sent from a tombstone
+    /// carries the same target as the original (Round 2, #32).
+    pub fn tombstone_deletes(&self) -> Vec<(String, u64, Option<String>)> {
+        self.tombstones
+            .iter()
+            .map(|(p, ms)| (p.clone(), *ms, self.delete_target_hash(p)))
+            .collect()
     }
 
     /// First free conflict path for `rel_path`: the base name, then
@@ -744,39 +1025,80 @@ impl FileEngine {
     /// file recreated between the last scan and a crash does not
     /// stay tombstoned. Only the safe case is pruned: a tombstone
     /// whose path is not a valid rel path, or whose file is still
-    /// absent, is kept.
+    /// absent, is kept. A pruned path is also marked recreated
+    /// (Round 2, #32): the current incarnation postdates our
+    /// deletion, so a remote delete aimed at the old version is
+    /// stale for it — the peer supplies the target hash, so the
+    /// marker works even though the agreement history itself does
+    /// not survive a restart.
     pub fn prune_stale_tombstones(&mut self) -> usize {
         let before = self.tombstones.len();
-        self.tombstones
-            .retain(|path, _| !validate_rel_path(path) || !self.root.join(path).is_file());
+        let mut pruned = Vec::new();
+        self.tombstones.retain(|path, _| {
+            let keep = !validate_rel_path(path) || !self.root.join(path).is_file();
+            if !keep {
+                pruned.push(path.clone());
+            }
+            keep
+        });
+        for path in pruned {
+            self.recreated.insert(path);
+        }
         before - self.tombstones.len()
     }
 
     /// Feed a fresh scan. Returns local changes: new/modified files
     /// to push, and vanished files to tombstone + delete remotely.
-    /// A vanished file that reappears clears its tombstone.
-    pub fn on_local_scan(
-        &mut self,
-        manifest: BTreeMap<String, FileEntry>,
-        now_ms: u64,
-    ) -> Vec<LocalChange> {
+    /// A vanished file that reappears clears its tombstone — and
+    /// marks the path recreated (Round 2, #32), so a remote delete
+    /// aimed at the old version is stale for the new incarnation.
+    /// A file the scan could not confirm (Round 2, #31: unreadable,
+    /// oversize, in an unreadable directory) is NOT a deletion: its
+    /// last valid manifest entry is kept and no tombstone is
+    /// recorded, so the peer keeps its copy until a later scan
+    /// confirms the file is really gone.
+    pub fn on_local_scan(&mut self, report: ScanReport, now_ms: u64) -> Vec<LocalChange> {
+        let ScanReport {
+            manifest,
+            uncertain,
+            uncertain_prefixes,
+            ..
+        } = report;
         let mut changes = Vec::new();
         for (path, entry) in &manifest {
             if self.local.get(path) != Some(entry) {
-                self.tombstones.remove(path);
+                if self.tombstones.remove(path).is_some() {
+                    self.recreated.insert(path.clone());
+                }
                 changes.push(LocalChange::Upsert(entry.clone()));
             }
         }
         for path in self.local.keys() {
-            if !manifest.contains_key(path) {
+            if !manifest.contains_key(path)
+                && !path_is_uncertain(&uncertain, &uncertain_prefixes, path)
+            {
                 self.tombstones.insert(path.clone(), now_ms);
+                self.recreated.remove(path);
                 changes.push(LocalChange::Delete {
                     path: path.clone(),
                     deleted_ms: now_ms,
+                    target_hash: self.delete_target_hash(path),
                 });
             }
         }
-        self.local = manifest;
+        // Keep the last valid entry for anything the scan could not
+        // confirm: absence from this manifest proves nothing about
+        // it, so it stays synced as before instead of being
+        // tombstoned on a transient read failure.
+        let mut new_local = manifest;
+        for (path, entry) in &self.local {
+            if !new_local.contains_key(path)
+                && path_is_uncertain(&uncertain, &uncertain_prefixes, path)
+            {
+                new_local.insert(path.clone(), entry.clone());
+            }
+        }
+        self.local = new_local;
         changes
     }
 
@@ -788,7 +1110,12 @@ impl FileEngine {
     /// commit time, in on_remote_done) — mtime no longer gates the
     /// download, so a skewed clock cannot silently drop the peer's
     /// edit. A delayed manifest listing an ancestor we already
-    /// agreed on downloads nothing.
+    /// agreed on downloads nothing. A file with no scanned entry is
+    /// checked against the disk first (Round 2, #32): a just-created
+    /// local file is never silently overwritten, and a tombstone
+    /// only deletes the peer's copy while it still holds the
+    /// deleted version — a recreated or edited copy is downloaded
+    /// instead.
     pub fn on_remote_manifest(
         &mut self,
         peer_id: &str,
@@ -803,21 +1130,76 @@ impl FileEngine {
             }
             match self.local.get(path).cloned() {
                 None => {
-                    // No local copy — but if we tombstoned it after
-                    // the peer's copy was written, the peer is stale.
-                    match self.tombstones.get(path) {
-                        Some(&deleted_ms) if deleted_ms > entry.mtime_ms => {
-                            actions.push(RemoteAction::DeleteRemote {
-                                path: path.clone(),
-                                deleted_ms,
-                            });
+                    // No scanned entry — but the file may still be
+                    // on disk, created since the last scan (Round 2,
+                    // #32): check the disk before deciding anything,
+                    // and never act on a stale tombstone for a file
+                    // that is back on disk.
+                    match self.disk_state(path) {
+                        DiskState::Present(disk) => {
+                            if disk.hash == entry.hash {
+                                // We already hold the peer's content
+                                // (unscanned): record the agreement
+                                // and download nothing.
+                                self.record_agreed(&disk);
+                            } else {
+                                // Different content, no agreement: a
+                                // divergence — download it; the
+                                // commit preserves our version as a
+                                // conflict file (Phase 2, #4).
+                                actions.push(RemoteAction::Download(path.clone()));
+                            }
                         }
-                        _ => actions.push(RemoteAction::Download(path.clone())),
+                        DiskState::Unreadable => {
+                            // Cannot verify what is on disk: do
+                            // nothing this round. The next scan
+                            // reports the file uncertain and the
+                            // manifest exchange retries later.
+                        }
+                        DiskState::Absent => {
+                            // Genuinely absent: the tombstone
+                            // decides — by content, not by clock
+                            // (Round 2, #32). When our tombstone's
+                            // target is the version the peer still
+                            // holds, the peer's copy is the deleted
+                            // one: tell it to delete. When the peer
+                            // holds different content, it edited or
+                            // recreated the file after our delete:
+                            // download it instead of deleting a live
+                            // version. A tombstone with no target
+                            // (never agreed on) falls back to the
+                            // old mtime rule.
+                            match self.tombstones.get(path) {
+                                Some(&deleted_ms) => {
+                                    let target = self.delete_target_hash(path);
+                                    let peer_holds_deleted = match &target {
+                                        Some(t) => t == &entry.hash,
+                                        None => deleted_ms > entry.mtime_ms,
+                                    };
+                                    if peer_holds_deleted {
+                                        actions.push(RemoteAction::DeleteRemote {
+                                            path: path.clone(),
+                                            deleted_ms,
+                                            target_hash: target,
+                                        });
+                                    } else {
+                                        actions.push(RemoteAction::Download(path.clone()));
+                                    }
+                                }
+                                None => actions.push(RemoteAction::Download(path.clone())),
+                            }
+                        }
                     }
                 }
                 Some(local) => match classify(&self.agreed, &local, entry) {
                     VersionRelation::Same => {
                         self.record_agreed(&local);
+                        // The peer lists the version we hold: if
+                        // this path was recreated locally, the peer
+                        // has now learned the new incarnation, so a
+                        // stale delete for the old one no longer
+                        // needs ignoring (Round 2, #32).
+                        self.recreated.remove(path);
                     }
                     VersionRelation::RemoteUnchanged | VersionRelation::StaleAncestor => {}
                     VersionRelation::RemoteChanged | VersionRelation::Diverged => {
@@ -866,6 +1248,23 @@ impl FileEngine {
                     return MetaDecision::Ignore;
                 }
                 VersionRelation::RemoteChanged | VersionRelation::Diverged => {}
+            }
+        } else {
+            // No scanned entry — but the file may exist on disk,
+            // created since the last scan (Round 2, #32). If it
+            // already holds the remote content, ignore the transfer;
+            // if it holds different content, start it — the commit
+            // re-checks the disk and preserves the local version as
+            // a conflict file. An unreadable file fails closed: no
+            // transfer is started over content we cannot verify.
+            match self.disk_state(&entry.path) {
+                DiskState::Present(disk) => {
+                    if disk.hash == entry.hash {
+                        return MetaDecision::Ignore;
+                    }
+                }
+                DiskState::Unreadable => return MetaDecision::Ignore,
+                DiskState::Absent => {}
             }
         }
         let key = (peer_id.to_string(), entry.path.clone());
@@ -1049,15 +1448,27 @@ impl FileEngine {
                 return DoneDecision::Mismatch;
             }
         };
-        // Conflict check, against the current disk file (see
-        // current_local): a divergence means the remote version
-        // still wins the main path, but the local version must be
-        // preserved first. Fail closed when the preserve copy
-        // fails — never overwrite a local edit we could not save.
+        // Conflict check, against the current disk file: a divergence
+        // means the remote version still wins the main path, but the
+        // local version must be preserved first. Fail closed when the
+        // preserve copy fails — never overwrite a local edit we could
+        // not save. And fail closed when the disk file cannot be read
+        // at all (Round 2, #32): its content is unknown, so the
+        // transfer is dropped and retried on the next manifest
+        // exchange instead of overwriting something unverifiable.
         let now_ms = crate::now_ms();
         let mut conflict_path: Option<String> = None;
-        if let Some(current) = self.current_local(&entry.path) {
-            match classify(&self.agreed, &current, entry) {
+        match self.disk_state(&entry.path) {
+            DiskState::Absent => {}
+            DiskState::Unreadable => {
+                crate::diag(format!(
+                    "dropping transfer for {}: local file unreadable, cannot verify overwrite",
+                    entry.path
+                ));
+                let _ = std::fs::remove_file(&inc.tmp_path);
+                return DoneDecision::Mismatch;
+            }
+            DiskState::Present(current) => match classify(&self.agreed, &current, entry) {
                 VersionRelation::Same | VersionRelation::RemoteChanged => {}
                 VersionRelation::RemoteUnchanged | VersionRelation::StaleAncestor => {
                     // The transfer started before we agreed on newer
@@ -1084,7 +1495,7 @@ impl FileEngine {
                         return DoneDecision::Mismatch;
                     }
                 },
-            }
+            },
         }
         if let Some(parent) = dest.parent() {
             if std::fs::create_dir_all(parent).is_err() {
@@ -1100,6 +1511,7 @@ impl FileEngine {
         self.local.insert(entry.path.clone(), entry.clone());
         self.record_agreed(entry);
         self.tombstones.remove(&entry.path);
+        self.recreated.remove(&entry.path);
         self.files_synced += 1;
         match conflict_path {
             Some(cp) => {
@@ -1110,36 +1522,107 @@ impl FileEngine {
         }
     }
 
-    /// A FileDelete arrived: delete our copy when it is unchanged
-    /// since both sides agreed on it. When our copy was modified
+    /// A FileDelete arrived: delete our copy when it still holds the
+    /// version the delete targets. `target_hash` is the hash the
+    /// sender's delete carries (the last content both sides agreed
+    /// on, Round 2, #32); None from an older peer, which falls back
+    /// to the agreement rule below.
+    ///
+    /// The decision is made against the file as it is on disk right
+    /// now, not the last scan: a file created or edited since the
+    /// scan is never silently deleted. When our copy was modified
     /// since agreement (or we created it independently — no
     /// agreement exists for the path), the local version is first
-    /// preserved as a conflict file and the delete is then applied:
-    /// a remote delete never silently discards a local edit.
-    /// `deleted_ms` no longer decides the outcome — agreement does,
-    /// so a skewed clock cannot delete a just-edited file — but the
-    /// parameter stays: the peer's delete timestamp is still part
-    /// of the wire message.
-    pub fn on_remote_delete(&mut self, path: &str, _deleted_ms: u64) -> DeleteOutcome {
+    /// preserved as a conflict file and the delete is then applied
+    /// (Phase 2, #4): a remote delete never silently discards a
+    /// local edit. When the file was deleted locally and recreated
+    /// since, and the delete targets the old version, the delete is
+    /// stale for the current incarnation and is ignored outright.
+    /// The manifest is only updated after the disk delete succeeds:
+    /// a locked or permission-denied file stays, and the delete is
+    /// re-driven on the next manifest exchange. `deleted_ms` no
+    /// longer decides the outcome — agreement does, so a skewed
+    /// clock cannot delete a just-edited file — but the parameter
+    /// stays: the peer's delete timestamp is still part of the wire
+    /// message.
+    pub fn on_remote_delete(
+        &mut self,
+        path: &str,
+        _deleted_ms: u64,
+        target_hash: Option<&str>,
+    ) -> DeleteOutcome {
         if !validate_rel_path(path) {
             return DeleteOutcome::NotFound;
         }
-        let Some(local) = self.local.get(path).cloned() else {
-            return DeleteOutcome::NotFound;
+        // Re-check the disk, not the last scan: the file may have
+        // been created or edited since the scanner last ran, and
+        // the scanned manifest is stale for it.
+        let current = match self.disk_state(path) {
+            DiskState::Absent => {
+                // Nothing on disk: the delete is already achieved.
+                // Drop a stale manifest entry if the file vanished
+                // after the scan; a path we never knew stays
+                // NotFound, as before.
+                self.recreated.remove(path);
+                if self.local.remove(path).is_some() {
+                    return DeleteOutcome::Deleted;
+                }
+                return DeleteOutcome::NotFound;
+            }
+            DiskState::Unreadable => {
+                // Cannot verify what is on disk: fail closed. The
+                // file is kept and the manifest is unchanged, so
+                // the delete is re-driven on the next manifest
+                // exchange instead of deleting content we could
+                // not even read.
+                crate::diag(format!(
+                    "remote delete deferred for {path}: local file unreadable"
+                ));
+                return DeleteOutcome::DeleteFailed;
+            }
+            DiskState::Present(e) => e,
         };
-        // Modified since agreement, or created independently with no
-        // agreement at all: divergence, preserve before deleting.
-        let diverged = match self.agreed.get(path).and_then(|h| h.last()) {
-            Some(latest) => local.hash != latest.hash,
-            None => true,
+        // A delete aimed at an old version must not kill a file
+        // that was deleted locally and recreated since: when the
+        // target is known and the disk copy no longer holds it, the
+        // delete is stale for the current incarnation. (With no
+        // target — an older peer — the #4 conflict route below
+        // still preserves the recreated content, so nothing is
+        // silently lost either way.)
+        if self.recreated.contains(path) {
+            if let Some(target) = target_hash {
+                if current.hash != target {
+                    return DeleteOutcome::Stale;
+                }
+            }
+        }
+        // Does the delete target the version we hold? With a target
+        // hash, that is the whole question. Without one, the
+        // agreement history decides, as before.
+        let diverged = match target_hash {
+            Some(target) => current.hash != target,
+            None => match self.agreed.get(path).and_then(|h| h.last()) {
+                Some(latest) => current.hash != latest.hash,
+                None => true,
+            },
         };
         if !diverged {
             let full = match join_under(&self.root, path) {
                 Ok(p) => p,
                 Err(_) => return DeleteOutcome::NotFound,
             };
-            let _ = std::fs::remove_file(&full);
+            match std::fs::remove_file(&full) {
+                Ok(()) => {}
+                // Vanished between the disk check and the remove:
+                // the delete is already achieved.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    crate::diag(format!("remote delete failed for {path}: {e}"));
+                    return DeleteOutcome::DeleteFailed;
+                }
+            }
             self.local.remove(path);
+            self.recreated.remove(path);
             return DeleteOutcome::Deleted;
         }
         let now_ms = crate::now_ms();
@@ -1149,14 +1632,30 @@ impl FileEngine {
                     Ok(p) => p,
                     Err(_) => return DeleteOutcome::NotFound,
                 };
-                let _ = std::fs::remove_file(&full);
+                match std::fs::remove_file(&full) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        // The conflict file already holds our
+                        // version, but the main file could not be
+                        // removed: keep the manifest entry so the
+                        // delete is retried. (The retry preserves
+                        // again, so a persistently locked file can
+                        // accumulate one conflict file per retry —
+                        // data-safe, but noisy; see the PR notes.)
+                        crate::diag(format!("remote delete failed for {path}: {e}"));
+                        return DeleteOutcome::DeleteFailed;
+                    }
+                }
                 self.local.remove(path);
+                self.recreated.remove(path);
                 self.record_conflict(path, cp.clone(), ConflictKind::Delete, now_ms);
                 DeleteOutcome::ConflictDeleted { conflict_path: cp }
             }
             Ok(None) => {
                 // File already gone from disk: just drop the entry.
                 self.local.remove(path);
+                self.recreated.remove(path);
                 DeleteOutcome::Deleted
             }
             Err(e) => {
@@ -1261,6 +1760,15 @@ mod tests {
         }
     }
 
+    /// Build a ScanReport from a hand-made manifest (tests that feed
+    /// the engine a manifest directly instead of scanning a dir).
+    fn report(manifest: BTreeMap<String, FileEntry>) -> ScanReport {
+        ScanReport {
+            manifest,
+            ..Default::default()
+        }
+    }
+
     /// Drive one full incoming transfer (meta + single chunk + done).
     fn receive(
         eng: &mut FileEngine,
@@ -1310,27 +1818,28 @@ mod tests {
     fn scan_diff_detects_upsert_and_delete() {
         let root = tmp_root();
         write_file(&root, "a.txt", "hello");
-        let (m1, skipped) = scan_dir(&root, None).unwrap();
-        assert!(skipped.is_empty());
+        let r1 = scan_dir(&root, None).unwrap();
+        assert!(r1.skipped.is_empty());
+        let m1 = r1.manifest;
         assert_eq!(m1.len(), 1);
         let mut eng = FileEngine::new(root.clone());
-        let changes = eng.on_local_scan(m1.clone(), 1000);
+        let changes = eng.on_local_scan(report(m1.clone()), 1000);
         assert_eq!(changes.len(), 1);
         assert!(matches!(&changes[0], LocalChange::Upsert(e) if e.path == "a.txt"));
 
         // No change on a rescan.
-        let (m2, _) = scan_dir(&root, Some(&m1)).unwrap();
-        assert!(eng.on_local_scan(m2, 2000).is_empty());
+        let m2 = scan_dir(&root, Some(&m1)).unwrap().manifest;
+        assert!(eng.on_local_scan(report(m2), 2000).is_empty());
 
         // Modify, then delete.
         write_file(&root, "a.txt", "hello world, longer");
-        let (m3, _) = scan_dir(&root, Some(&m1)).unwrap();
-        let changes = eng.on_local_scan(m3.clone(), 3000);
+        let m3 = scan_dir(&root, Some(&m1)).unwrap().manifest;
+        let changes = eng.on_local_scan(report(m3.clone()), 3000);
         assert_eq!(changes.len(), 1);
         assert!(matches!(&changes[0], LocalChange::Upsert(e) if e.path == "a.txt"));
         std::fs::remove_file(root.join("a.txt")).unwrap();
-        let (m4, _) = scan_dir(&root, Some(&m3)).unwrap();
-        let changes = eng.on_local_scan(m4, 4000);
+        let m4 = scan_dir(&root, Some(&m3)).unwrap().manifest;
+        let changes = eng.on_local_scan(report(m4), 4000);
         assert_eq!(changes.len(), 1);
         assert!(matches!(&changes[0], LocalChange::Delete { path, .. } if path == "a.txt"));
         assert_eq!(eng.tombstones().get("a.txt"), Some(&4000));
@@ -1357,7 +1866,8 @@ mod tests {
             actions,
             vec![RemoteAction::DeleteRemote {
                 path: "b.txt".to_string(),
-                deleted_ms: 1500
+                deleted_ms: 1500,
+                target_hash: None,
             }]
         );
     }
@@ -1418,8 +1928,8 @@ mod tests {
         let entry = write_file(&root, "k.txt", "v1");
         let mut eng = FileEngine::new(root.clone());
         eng.set_device_name("MacBook".to_string());
-        eng.on_local_scan([(entry.path.clone(), entry.clone())].into(), 1000);
-        match eng.on_remote_delete("k.txt", entry.mtime_ms - 1000) {
+        eng.on_local_scan(report([(entry.path.clone(), entry.clone())].into()), 1000);
+        match eng.on_remote_delete("k.txt", entry.mtime_ms - 1000, None) {
             DeleteOutcome::ConflictDeleted { conflict_path } => {
                 assert!(is_conflict_file(&conflict_path));
                 assert!(conflict_path.contains("MacBook"));
@@ -1447,18 +1957,18 @@ mod tests {
         let root = tmp_root();
         let entry = write_file(&root, "k.txt", "v1");
         let mut eng = FileEngine::new(root.clone());
-        eng.on_local_scan([(entry.path.clone(), entry.clone())].into(), 1000);
+        eng.on_local_scan(report([(entry.path.clone(), entry.clone())].into()), 1000);
         assert!(eng
             .on_remote_manifest("peer", vec![entry.clone()])
             .is_empty());
         assert_eq!(
-            eng.on_remote_delete("k.txt", entry.mtime_ms + 1000),
+            eng.on_remote_delete("k.txt", entry.mtime_ms + 1000, None),
             DeleteOutcome::Deleted
         );
         assert!(!root.join("k.txt").exists());
         assert_eq!(eng.conflicts, 0);
         assert_eq!(
-            eng.on_remote_delete("nope.txt", 9999),
+            eng.on_remote_delete("nope.txt", 9999, None),
             DeleteOutcome::NotFound
         );
     }
@@ -1543,10 +2053,10 @@ mod tests {
         // Both start with the same file.
         write_file(&root_a, "notes.txt", "v0");
         write_file(&root_b, "notes.txt", "v0");
-        let (m_a, _) = scan_dir(&root_a, None).unwrap();
-        let (m_b, _) = scan_dir(&root_b, None).unwrap();
-        eng_a.on_local_scan(m_a.clone(), 1000);
-        eng_b.on_local_scan(m_b.clone(), 1000);
+        let m_a = scan_dir(&root_a, None).unwrap().manifest;
+        let m_b = scan_dir(&root_b, None).unwrap().manifest;
+        eng_a.on_local_scan(report(m_a.clone()), 1000);
+        eng_b.on_local_scan(report(m_b.clone()), 1000);
         // Exchange manifests: identical content -> agreement recorded.
         assert!(eng_a
             .on_remote_manifest("b", m_b.values().cloned().collect())
@@ -1561,10 +2071,10 @@ mod tests {
         // in the same millisecond.
         write_file(&root_a, "notes.txt", "A edit, longer");
         let vb = write_file(&root_b, "notes.txt", "B edit");
-        let (m_a2, _) = scan_dir(&root_a, Some(&m_a)).unwrap();
-        let (m_b2, _) = scan_dir(&root_b, Some(&m_b)).unwrap();
-        eng_a.on_local_scan(m_a2.clone(), 2000);
-        eng_b.on_local_scan(m_b2.clone(), 2000);
+        let m_a2 = scan_dir(&root_a, Some(&m_a)).unwrap().manifest;
+        let m_b2 = scan_dir(&root_b, Some(&m_b)).unwrap().manifest;
+        eng_a.on_local_scan(report(m_a2.clone()), 2000);
+        eng_b.on_local_scan(report(m_b2.clone()), 2000);
 
         // A learns B's version: diverged -> download.
         let actions = eng_a.on_remote_manifest("b", m_b2.values().cloned().collect());
@@ -1595,8 +2105,8 @@ mod tests {
         // A's next scan picks the conflict file up as a new file to
         // sync — that is how the loser's version reaches the other
         // end.
-        let (m_a3, _) = scan_dir(&root_a, Some(&m_a2)).unwrap();
-        let changes = eng_a.on_local_scan(m_a3.clone(), 3000);
+        let m_a3 = scan_dir(&root_a, Some(&m_a2)).unwrap().manifest;
+        let changes = eng_a.on_local_scan(report(m_a3.clone()), 3000);
         assert!(changes
             .iter()
             .any(|c| matches!(c, LocalChange::Upsert(e) if is_conflict_file(&e.path))));
@@ -1617,10 +2127,10 @@ mod tests {
 
         // Converged: another full manifest exchange + rescan is
         // quiet on both sides — the conflict file does not loop.
-        let (m_a4, _) = scan_dir(&root_a, Some(&m_a3)).unwrap();
-        assert!(eng_a.on_local_scan(m_a4.clone(), 4000).is_empty());
-        let (m_b4, _) = scan_dir(&root_b, Some(&m_b2)).unwrap();
-        assert!(eng_b.on_local_scan(m_b4.clone(), 4000).is_empty());
+        let m_a4 = scan_dir(&root_a, Some(&m_a3)).unwrap().manifest;
+        assert!(eng_a.on_local_scan(report(m_a4.clone()), 4000).is_empty());
+        let m_b4 = scan_dir(&root_b, Some(&m_b2)).unwrap().manifest;
+        assert!(eng_b.on_local_scan(report(m_b4.clone()), 4000).is_empty());
         assert!(eng_a
             .on_remote_manifest("b", m_b4.values().cloned().collect())
             .is_empty());
@@ -1640,7 +2150,7 @@ mod tests {
         let root = tmp_root();
         let v0 = write_file(&root, "f.txt", "v0");
         let mut eng = FileEngine::new(root.clone());
-        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        eng.on_local_scan(report([(v0.path.clone(), v0.clone())].into()), 1000);
         // Agreement on v0 via a peer manifest listing the same content.
         assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
         // The peer edits the file, but its clock is 5 minutes behind:
@@ -1667,7 +2177,7 @@ mod tests {
         let root = tmp_root();
         let v0 = write_file(&root, "f.txt", "v0");
         let mut eng = FileEngine::new(root.clone());
-        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        eng.on_local_scan(report([(v0.path.clone(), v0.clone())].into()), 1000);
         assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
         // Peer sends a newer version; we take it.
         let v1_content = b"v1";
@@ -1690,13 +2200,13 @@ mod tests {
         let root = tmp_root();
         let v0 = write_file(&root, "f.txt", "v0");
         let mut eng = FileEngine::new(root.clone());
-        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        eng.on_local_scan(report([(v0.path.clone(), v0.clone())].into()), 1000);
         assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
         write_file(&root, "f.txt", "local edit");
         let mut prev = BTreeMap::new();
         prev.insert(v0.path.clone(), v0.clone());
-        let (m, _) = scan_dir(&root, Some(&prev)).unwrap();
-        eng.on_local_scan(m, 2000);
+        let m = scan_dir(&root, Some(&prev)).unwrap().manifest;
+        eng.on_local_scan(report(m), 2000);
         let remote = entry_for("f.txt", b"peer edit", v0.mtime_ms - 300_000);
         assert_eq!(
             eng.on_remote_meta("peer", &remote),
@@ -1710,7 +2220,7 @@ mod tests {
         let v0 = write_file(&root, "f.txt", "v0");
         let mut eng = FileEngine::new(root.clone());
         eng.set_device_name("MacBook".to_string());
-        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        eng.on_local_scan(report([(v0.path.clone(), v0.clone())].into()), 1000);
         assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
         // Peer sends v1; the transfer starts while local is still v0...
         let v1_content = b"v1 from peer";
@@ -1750,10 +2260,10 @@ mod tests {
         eng_b.set_device_name("WinPC".to_string());
         write_file(&root_a, "f.txt", "v0");
         write_file(&root_b, "f.txt", "v0");
-        let (m_a, _) = scan_dir(&root_a, None).unwrap();
-        let (m_b, _) = scan_dir(&root_b, None).unwrap();
-        eng_a.on_local_scan(m_a.clone(), 1000);
-        eng_b.on_local_scan(m_b.clone(), 1000);
+        let m_a = scan_dir(&root_a, None).unwrap().manifest;
+        let m_b = scan_dir(&root_b, None).unwrap().manifest;
+        eng_a.on_local_scan(report(m_a.clone()), 1000);
+        eng_b.on_local_scan(report(m_b.clone()), 1000);
         assert!(eng_a
             .on_remote_manifest("b", m_b.values().cloned().collect())
             .is_empty());
@@ -1771,10 +2281,10 @@ mod tests {
             let remote_content = format!("B round {}{}", round, "y".repeat(round));
             write_file(&root_a, "f.txt", &local_content);
             let vb = write_file(&root_b, "f.txt", &remote_content);
-            let (m_a2, _) = scan_dir(&root_a, None).unwrap();
-            let (m_b2, _) = scan_dir(&root_b, None).unwrap();
-            eng_a.on_local_scan(m_a2.clone(), 2000 + round as u64 * 1000);
-            eng_b.on_local_scan(m_b2.clone(), 2000 + round as u64 * 1000);
+            let m_a2 = scan_dir(&root_a, None).unwrap().manifest;
+            let m_b2 = scan_dir(&root_b, None).unwrap().manifest;
+            eng_a.on_local_scan(report(m_a2.clone()), 2000 + round as u64 * 1000);
+            eng_b.on_local_scan(report(m_b2.clone()), 2000 + round as u64 * 1000);
             assert_eq!(
                 eng_a.on_remote_manifest("b", m_b2.values().cloned().collect()),
                 vec![RemoteAction::Download("f.txt".to_string())]
@@ -1794,8 +2304,8 @@ mod tests {
             }
             // B learns A's new state (main file + the new conflict
             // file) so the next round starts agreed.
-            let (m_a3, _) = scan_dir(&root_a, None).unwrap();
-            eng_a.on_local_scan(m_a3.clone(), 3000 + round as u64 * 1000);
+            let m_a3 = scan_dir(&root_a, None).unwrap().manifest;
+            eng_a.on_local_scan(report(m_a3.clone()), 3000 + round as u64 * 1000);
             for action in eng_b.on_remote_manifest("a", m_a3.values().cloned().collect()) {
                 let RemoteAction::Download(p) = action else {
                     panic!("expected Download, got {action:?}")
@@ -1838,7 +2348,7 @@ mod tests {
         let mut eng = FileEngine::new(root.clone());
         eng.set_device_name("MacBook".to_string());
         eng.on_local_scan(
-            [(local_entry.path.clone(), local_entry.clone())].into(),
+            report([(local_entry.path.clone(), local_entry.clone())].into()),
             1000,
         );
         assert!(eng
@@ -1848,12 +2358,13 @@ mod tests {
         // mtime, so the rescan re-hashes instead of reusing).
         let local_edit: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 241 + 7) as u8).collect();
         let edited_entry = write_bytes(&root, "big.bin", &local_edit);
-        let (m, _) = scan_dir(
+        let m = scan_dir(
             &root,
             Some(&[(local_entry.path.clone(), local_entry.clone())].into()),
         )
-        .unwrap();
-        eng.on_local_scan(m, 2000);
+        .unwrap()
+        .manifest;
+        eng.on_local_scan(report(m), 2000);
         assert_eq!(edited_entry.hash, eng.local_entry("big.bin").unwrap().hash);
         let peer_big: Vec<u8> = (0..5 * 1024 * 1024)
             .map(|i| (255 - i % 251) as u8)
@@ -2140,15 +2651,15 @@ mod tests {
         let v0 = write_file(&root, "f.txt", "v0");
         let mut eng = FileEngine::new(root.clone());
         eng.set_device_name("MacBook".to_string());
-        eng.on_local_scan([(v0.path.clone(), v0.clone())].into(), 1000);
+        eng.on_local_scan(report([(v0.path.clone(), v0.clone())].into()), 1000);
         assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
         // Local edit after agreement, then the peer's version
         // arrives — interrupted halfway, then resumed.
         write_file(&root, "f.txt", "local edit, longer");
         let mut prev = BTreeMap::new();
         prev.insert(v0.path.clone(), v0.clone());
-        let (m, _) = scan_dir(&root, Some(&prev)).unwrap();
-        eng.on_local_scan(m, 2000);
+        let m = scan_dir(&root, Some(&prev)).unwrap().manifest;
+        eng.on_local_scan(report(m), 2000);
         let remote_content = b"peer edit, longer still";
         let remote = entry_for("f.txt", remote_content, v0.mtime_ms + 1000);
         assert_eq!(
@@ -2243,5 +2754,469 @@ mod tests {
         assert!(read_chunk_sized(&root, "f.bin", 200_000, 8192)
             .unwrap()
             .is_empty());
+    }
+
+    // ---------- Round 2, #31: incomplete scans never delete ----------
+
+    #[test]
+    fn incomplete_scan_never_tombstones() {
+        // A file absent from the manifest but uncertain (unreadable
+        // this round) keeps its last valid entry: no change, no
+        // tombstone. The same absence with no uncertainty is a
+        // confirmed deletion.
+        let root = tmp_root();
+        let entry = write_file(&root, "a.txt", "keep me");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(entry.path.clone(), entry.clone())].into()), 1000);
+
+        let mut uncertain = ScanReport::default();
+        uncertain.uncertain.insert("a.txt".to_string());
+        assert!(eng.on_local_scan(uncertain, 2000).is_empty());
+        assert!(eng.tombstones().get("a.txt").is_none());
+        assert_eq!(eng.local_entry("a.txt"), Some(&entry));
+
+        let changes = eng.on_local_scan(ScanReport::default(), 3000);
+        assert_eq!(changes.len(), 1);
+        assert!(matches!(&changes[0], LocalChange::Delete { path, .. } if path == "a.txt"));
+        assert_eq!(eng.tombstones().get("a.txt"), Some(&3000));
+    }
+
+    #[test]
+    fn uncertain_prefix_protects_only_its_subtree() {
+        // An unreadable directory keeps the last valid entries for
+        // everything under it — and nothing else. "sub" must not
+        // protect "sub2" (prefix match is on a path segment).
+        let root = tmp_root();
+        let a = write_file(&root, "a.txt", "top");
+        let b = write_file(&root, "sub/b.txt", "nested");
+        let c = write_file(&root, "sub2/c.txt", "sibling dir");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(
+            report(
+                [
+                    (a.path.clone(), a.clone()),
+                    (b.path.clone(), b.clone()),
+                    (c.path.clone(), c.clone()),
+                ]
+                .into(),
+            ),
+            1000,
+        );
+        let mut rep = ScanReport::default();
+        rep.uncertain_prefixes.push("sub".to_string());
+        let changes = eng.on_local_scan(rep, 2000);
+        assert_eq!(changes.len(), 2);
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, LocalChange::Delete { path, .. } if path == "a.txt")));
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, LocalChange::Delete { path, .. } if path == "sub2/c.txt")));
+        assert!(!eng.tombstones().contains_key("sub/b.txt"));
+        assert_eq!(eng.local_entry("sub/b.txt"), Some(&b));
+    }
+
+    #[test]
+    fn scan_of_vanished_root_keeps_last_valid_manifest() {
+        // The sync folder itself is gone (drive unmounted): the scan
+        // reports everything uncertain and the engine tombstones
+        // nothing — the peer keeps its copies until the drive
+        // returns.
+        let root = tmp_root();
+        let entry = write_file(&root, "a.txt", "keep me");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(entry.path.clone(), entry.clone())].into()), 1000);
+        std::fs::remove_dir_all(&root).unwrap();
+        let rep = scan_dir(&root, None).unwrap();
+        assert!(rep.incomplete);
+        assert!(rep.manifest.is_empty());
+        assert!(rep.is_uncertain("a.txt"));
+        assert!(eng.on_local_scan(rep, 2000).is_empty());
+        assert!(eng.tombstones().is_empty());
+        assert_eq!(eng.local_entry("a.txt"), Some(&entry));
+    }
+
+    #[test]
+    fn oversize_file_is_not_a_delete() {
+        // A file that grows over the 256 MiB limit is skipped, never
+        // tombstoned: the peer keeps its copy and the last valid
+        // entry stays. (Sparse file: instant, no 257 MiB of real
+        // writes; the scanner checks size before hashing, so it
+        // never reads it.)
+        let root = tmp_root();
+        let small = write_file(&root, "big.bin", "small at first");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(small.path.clone(), small.clone())].into()), 1000);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("big.bin"))
+            .unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let rep = scan_dir(&root, None).unwrap();
+        assert!(rep.manifest.is_empty());
+        assert_eq!(rep.skipped.len(), 1);
+        assert_eq!(rep.skipped[0].kind, SkipKind::Oversize);
+        assert!(rep.is_uncertain("big.bin"));
+        assert!(eng.on_local_scan(rep, 2000).is_empty());
+        assert!(eng.tombstones().is_empty());
+        assert_eq!(eng.local_entry("big.bin"), Some(&small));
+    }
+
+    #[test]
+    fn scan_reports_oversize_and_keeps_other_files() {
+        // An oversize file does not poison the rest of the scan: the
+        // other files still land in the manifest.
+        let root = tmp_root();
+        write_file(&root, "ok.txt", "fine");
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .open(root.join("huge.bin"))
+            .unwrap();
+        f.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let rep = scan_dir(&root, None).unwrap();
+        assert_eq!(rep.manifest.len(), 1);
+        assert!(rep.manifest.contains_key("ok.txt"));
+        assert_eq!(rep.skipped.len(), 1);
+        assert_eq!(rep.skipped[0].path, "huge.bin");
+        assert_eq!(rep.skipped[0].kind, SkipKind::Oversize);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn symlinked_directory_keeps_its_former_children() {
+        // A synced directory replaced by a symlink (e.g. moved to
+        // another drive and linked back) must not orphan its former
+        // children: the symlink's path acts as an uncertain prefix,
+        // so the files under it keep their last valid entries — and
+        // the link is never followed, so the target's files are not
+        // synced either.
+        let root = tmp_root();
+        let b = write_file(&root, "sub/b.txt", "nested");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(b.path.clone(), b.clone())].into()), 1000);
+        // The link target lives OUTSIDE the sync folder: its files
+        // must never be synced (the link is not followed).
+        let target_root = tmp_root();
+        std::fs::write(target_root.join("other.txt"), b"target content").unwrap();
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&target_root, root.join("sub")).unwrap();
+        let rep = scan_dir(&root, None).unwrap();
+        assert!(!rep.manifest.contains_key("sub/b.txt"));
+        assert!(!rep.manifest.contains_key("sub/other.txt"));
+        assert!(rep.manifest.is_empty());
+        assert!(rep.is_uncertain("sub/b.txt"));
+        assert!(eng.on_local_scan(rep, 2000).is_empty());
+        assert!(eng.tombstones().is_empty());
+        assert_eq!(eng.local_entry("sub/b.txt"), Some(&b));
+    }
+
+    // ---------- Round 2, #32: remote ops respect the disk ----------
+
+    #[test]
+    fn just_edited_file_is_not_silently_deleted() {
+        // Agreed v0; the user edits the file on disk WITHOUT a
+        // rescan (the scanner runs every 2 s, so this window is
+        // real). A remote delete targeting the agreed version must
+        // preserve the edit as a conflict file, not plain-delete it
+        // — deciding from the stale scanned entry would lose the
+        // edit. The untouched file still plain-deletes.
+        let root = tmp_root();
+        let v0 = write_file(&root, "f.txt", "v0");
+        let g0 = write_file(&root, "g.txt", "g0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan(
+            report([(v0.path.clone(), v0.clone()), (g0.path.clone(), g0.clone())].into()),
+            1000,
+        );
+        assert!(eng
+            .on_remote_manifest("peer", vec![v0.clone(), g0.clone()])
+            .is_empty());
+        write_file(&root, "f.txt", "just-edited, longer");
+        match eng.on_remote_delete("f.txt", v0.mtime_ms + 1000, Some(&v0.hash)) {
+            DeleteOutcome::ConflictDeleted { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"just-edited, longer"
+                );
+            }
+            other => panic!("expected ConflictDeleted, got {other:?}"),
+        }
+        assert!(!root.join("f.txt").exists());
+        assert_eq!(eng.conflicts, 1);
+        assert_eq!(
+            eng.on_remote_delete("g.txt", g0.mtime_ms + 1000, Some(&g0.hash)),
+            DeleteOutcome::Deleted
+        );
+        assert!(!root.join("g.txt").exists());
+        assert_eq!(eng.conflicts, 1);
+    }
+
+    #[test]
+    fn just_created_file_is_preserved_as_conflict_on_delete() {
+        // The peer had f.txt (v1) and deleted it; we independently
+        // created f.txt with different content after our last scan,
+        // so the engine has no entry for it. The delete must not
+        // silently remove the just-created file: the #4 conflict
+        // route applies and the content survives as a conflict file.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        let peer_v1 = entry_for("f.txt", b"peer v1", 1000);
+        write_file(&root, "f.txt", "our fresh file");
+        match eng.on_remote_delete("f.txt", 2000, Some(&peer_v1.hash)) {
+            DeleteOutcome::ConflictDeleted { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"our fresh file"
+                );
+            }
+            other => panic!("expected ConflictDeleted, got {other:?}"),
+        }
+        assert!(!root.join("f.txt").exists());
+        assert_eq!(eng.conflicts, 1);
+    }
+
+    #[test]
+    fn recreated_file_survives_stale_delete() {
+        // Agree v1; delete locally (tombstone); recreate with
+        // different content; the peer's delete for v1 is stale for
+        // the new incarnation: ignored outright, file kept. Once the
+        // peer learns the recreated version, the marker clears and a
+        // later delete for the old version takes the #4 conflict
+        // route instead — the content is still preserved, just under
+        // a conflict name.
+        let root = tmp_root();
+        let v1 = write_file(&root, "f.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        eng.on_local_scan(report([(v1.path.clone(), v1.clone())].into()), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v1.clone()]).is_empty());
+        std::fs::remove_file(root.join("f.txt")).unwrap();
+        let rep = scan_dir(&root, None).unwrap();
+        let changes = eng.on_local_scan(rep, 2000);
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, LocalChange::Delete { .. })));
+        assert!(eng.tombstones().contains_key("f.txt"));
+        let v2 = write_file(&root, "f.txt", "v2 recreated, longer");
+        let rep = scan_dir(&root, None).unwrap();
+        let changes = eng.on_local_scan(rep, 3000);
+        assert!(changes
+            .iter()
+            .any(|c| matches!(c, LocalChange::Upsert(e) if e.path == "f.txt")));
+        assert!(!eng.tombstones().contains_key("f.txt"));
+        assert_eq!(
+            eng.on_remote_delete("f.txt", 4000, Some(&v1.hash)),
+            DeleteOutcome::Stale
+        );
+        assert_eq!(
+            std::fs::read(root.join("f.txt")).unwrap(),
+            b"v2 recreated, longer"
+        );
+        assert_eq!(eng.local_entry("f.txt"), Some(&v2));
+        assert_eq!(eng.conflicts, 0);
+        assert!(eng.on_remote_manifest("peer", vec![v2.clone()]).is_empty());
+        match eng.on_remote_delete("f.txt", 5000, Some(&v1.hash)) {
+            DeleteOutcome::ConflictDeleted { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"v2 recreated, longer"
+                );
+            }
+            other => panic!("expected ConflictDeleted after peer learned v2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prune_stale_tombstones_marks_recreated() {
+        // A file deleted (tombstone recorded) and recreated before a
+        // restart: startup pruning clears the tombstone AND marks
+        // the path recreated, so a delete for the old version
+        // re-sent by the peer is still recognised as stale for the
+        // new incarnation.
+        let root = tmp_root();
+        let v1 = write_file(&root, "f.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.tombstones.insert("f.txt".to_string(), 1000);
+        write_file(&root, "f.txt", "v2 recreated, longer");
+        assert_eq!(eng.prune_stale_tombstones(), 1);
+        assert!(!eng.tombstones().contains_key("f.txt"));
+        assert_eq!(
+            eng.on_remote_delete("f.txt", 2000, Some(&v1.hash)),
+            DeleteOutcome::Stale
+        );
+        assert_eq!(
+            std::fs::read(root.join("f.txt")).unwrap(),
+            b"v2 recreated, longer"
+        );
+    }
+
+    #[test]
+    fn identical_recreate_still_deletes() {
+        // Same flow as above, but the recreated file is byte-identical
+        // to the deleted version: the delete targets exactly what is
+        // on disk, so it applies (plain delete, no conflict file) and
+        // the two sides converge instead of disagreeing forever.
+        let root = tmp_root();
+        let v1 = write_file(&root, "f.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(v1.path.clone(), v1.clone())].into()), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v1.clone()]).is_empty());
+        std::fs::remove_file(root.join("f.txt")).unwrap();
+        let rep = scan_dir(&root, None).unwrap();
+        eng.on_local_scan(rep, 2000);
+        write_file(&root, "f.txt", "v1");
+        let rep = scan_dir(&root, None).unwrap();
+        eng.on_local_scan(rep, 3000);
+        assert_eq!(
+            eng.on_remote_delete("f.txt", 4000, Some(&v1.hash)),
+            DeleteOutcome::Deleted
+        );
+        assert!(!root.join("f.txt").exists());
+        assert_eq!(eng.conflicts, 0);
+    }
+
+    #[test]
+    fn tombstone_only_deletes_the_version_it_targets() {
+        // We deleted f.txt (agreed v1, tombstone). The peer's manifest
+        // still lists v1 -> DeleteRemote with the target hash. But
+        // when the peer's copy is a different version (edited or
+        // recreated after our delete), we download it instead of
+        // deleting a live file.
+        let root = tmp_root();
+        let v1 = write_file(&root, "f.txt", "v1");
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report([(v1.path.clone(), v1.clone())].into()), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v1.clone()]).is_empty());
+        std::fs::remove_file(root.join("f.txt")).unwrap();
+        let rep = scan_dir(&root, None).unwrap();
+        eng.on_local_scan(rep, 2000);
+        assert!(eng.tombstones().contains_key("f.txt"));
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![v1.clone()]),
+            vec![RemoteAction::DeleteRemote {
+                path: "f.txt".to_string(),
+                deleted_ms: 2000,
+                target_hash: Some(v1.hash.clone()),
+            }]
+        );
+        let v2 = entry_for("f.txt", b"v2 peer edit", v1.mtime_ms + 5000);
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![v2]),
+            vec![RemoteAction::Download("f.txt".to_string())]
+        );
+    }
+
+    #[test]
+    fn tombstone_without_target_falls_back_to_mtime() {
+        // A tombstone for a never-agreed path has no target hash: the
+        // old mtime comparison still decides (back-compat for
+        // tombstones recorded before #32, and for deletes from older
+        // peers).
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root);
+        eng.tombstones.insert("x.txt".to_string(), 5000);
+        let old = entry_for("x.txt", b"old", 4000);
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![old]),
+            vec![RemoteAction::DeleteRemote {
+                path: "x.txt".to_string(),
+                deleted_ms: 5000,
+                target_hash: None,
+            }]
+        );
+        let new = entry_for("x.txt", b"newer copy here", 6000);
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![new]),
+            vec![RemoteAction::Download("x.txt".to_string())]
+        );
+    }
+
+    #[test]
+    fn remote_manifest_same_content_as_unscanned_file_downloads_nothing() {
+        // We created f.txt after the last scan; the peer's manifest
+        // lists the same content. Nothing to download — and a
+        // FileMeta for that content is ignored too.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        let ours = write_file(&root, "f.txt", "same content");
+        let peer_same = entry_for("f.txt", b"same content", ours.mtime_ms + 1000);
+        assert!(eng.on_remote_manifest("peer", vec![peer_same]).is_empty());
+        let peer_entry = entry_for("f.txt", b"same content", ours.mtime_ms + 1000);
+        assert_eq!(
+            eng.on_remote_meta("peer", &peer_entry),
+            MetaDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn remote_manifest_does_not_clobber_just_created_file() {
+        // No scan since we created f.txt; the peer's manifest lists a
+        // different version of the same path. The manifest drives a
+        // download — and the commit preserves our just-created file
+        // as a conflict file instead of overwriting it.
+        let root = tmp_root();
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        write_file(&root, "f.txt", "our fresh file");
+        let peer_other = entry_for("f.txt", b"peer's version", 1000);
+        assert_eq!(
+            eng.on_remote_manifest("peer", vec![peer_other.clone()]),
+            vec![RemoteAction::Download("f.txt".to_string())]
+        );
+        match receive(&mut eng, "peer", &peer_other, b"peer's version") {
+            DoneDecision::CommittedWithConflict { conflict_path } => {
+                assert_eq!(
+                    std::fs::read(root.join(&conflict_path)).unwrap(),
+                    b"our fresh file"
+                );
+            }
+            other => panic!("expected CommittedWithConflict, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(root.join("f.txt")).unwrap(),
+            b"peer's version"
+        );
+    }
+
+    #[test]
+    fn unreadable_local_file_blocks_remote_delete_and_overwrite() {
+        // The local file's parent directory is replaced by a regular
+        // file mid-transfer (ENOTDIR on every access — the
+        // deterministic stand-in for a locked / permission-denied
+        // file, which cannot be produced reliably as root): both a
+        // remote overwrite and a remote delete must fail closed,
+        // keeping the manifest untouched, instead of deciding on
+        // content they cannot read.
+        let root = tmp_root();
+        let v0 = write_file(&root, "sub/f.txt", "v0");
+        let mut eng = FileEngine::new(root.clone());
+        eng.set_device_name("MacBook".to_string());
+        let m = scan_dir(&root, None).unwrap().manifest;
+        eng.on_local_scan(report(m), 1000);
+        assert!(eng.on_remote_manifest("peer", vec![v0.clone()]).is_empty());
+        let v1_content = b"v1 from peer";
+        let v1 = entry_for("sub/f.txt", v1_content, v0.mtime_ms + 1000);
+        assert_eq!(
+            eng.on_remote_meta("peer", &v1),
+            MetaDecision::Start { resume_from: 0 }
+        );
+        assert_eq!(
+            eng.on_remote_chunk("peer", "sub/f.txt", 0, v1_content),
+            ChunkDecision::Appended
+        );
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub"), b"not a directory").unwrap();
+        assert_eq!(eng.on_remote_done("peer", &v1), DoneDecision::Mismatch);
+        assert_eq!(eng.local_entry("sub/f.txt"), Some(&v0));
+        assert_eq!(
+            eng.on_remote_delete("sub/f.txt", v0.mtime_ms + 2000, Some(&v0.hash)),
+            DeleteOutcome::DeleteFailed
+        );
+        assert_eq!(eng.local_entry("sub/f.txt"), Some(&v0));
     }
 }

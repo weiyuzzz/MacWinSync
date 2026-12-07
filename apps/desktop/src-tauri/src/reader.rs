@@ -367,15 +367,20 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                             ),
                                         );
                                     }
-                                    RemoteAction::DeleteRemote { path, deleted_ms } => {
+                                    RemoteAction::DeleteRemote {
+                                        path,
+                                        deleted_ms,
+                                        target_hash,
+                                    } => {
                                         state.send_file_envelope(
                                             &peer_id,
-                                            Envelope::file_delete(
+                                            Envelope::file_delete_with_target(
                                                 &state.identity.id,
                                                 state.next_file_seq(),
                                                 now,
                                                 &path,
                                                 deleted_ms,
+                                                target_hash.as_deref(),
                                             ),
                                         );
                                     }
@@ -514,12 +519,11 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                         MessageType::FileDelete if !file_blocked => {
                             if let (Some(path), Some(deleted_ms)) = (env.path.clone(), env.mtime_ms)
                             {
-                                match state
-                                    .file_engine
-                                    .lock()
-                                    .unwrap()
-                                    .on_remote_delete(&path, deleted_ms)
-                                {
+                                match state.file_engine.lock().unwrap().on_remote_delete(
+                                    &path,
+                                    deleted_ms,
+                                    env.hash.as_deref(),
+                                ) {
                                     DeleteOutcome::Deleted => {
                                         state.push_log("info", format!("deleted file {path}"));
                                     }
@@ -541,6 +545,28 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                             "warn",
                                             format!(
                                                 "file conflict on {path}: could not preserve our edited version (disk error), file kept, delete deferred"
+                                            ),
+                                        );
+                                    }
+                                    DeleteOutcome::Stale => {
+                                        // Round 2, #32: the peer
+                                        // deleted an old version of a
+                                        // file we deleted and
+                                        // recreated since — the
+                                        // delete is stale for the
+                                        // current file, which is kept.
+                                        state.push_log(
+                                            "info",
+                                            format!(
+                                                "ignored stale delete for {path}: file was recreated after the deleted version"
+                                            ),
+                                        );
+                                    }
+                                    DeleteOutcome::DeleteFailed => {
+                                        state.push_log(
+                                            "warn",
+                                            format!(
+                                                "file delete deferred for {path}: local file locked or unreadable, will retry on next manifest exchange"
                                             ),
                                         );
                                     }

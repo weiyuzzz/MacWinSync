@@ -264,7 +264,10 @@ pub struct Envelope {
     /// Payload for ClipboardText (None for other types).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// SHA-256 hex of the text payload (None for other types).
+    /// SHA-256 hex: of the text payload (ClipboardText), of the
+    /// file (FileMeta / FileDone), or the version a FileDelete
+    /// targets (Round 2, #32). None for other types, and None on a
+    /// FileDelete from an older peer (no target known).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,
     /// File path relative to the sync folder, forward slashes
@@ -535,6 +538,27 @@ impl Envelope {
     }
 
     pub fn file_delete(origin: &str, seq: u64, ts_ms: u64, path: &str, deleted_ms: u64) -> Self {
+        Self::file_delete_with_target(origin, seq, ts_ms, path, deleted_ms, None)
+    }
+
+    /// Like `file_delete`, but carries the hash of the version being
+    /// deleted (the last content both sides agreed on, Round 2,
+    /// #32) in the existing optional `hash` field: the receiver
+    /// only applies the delete while its disk copy still holds that
+    /// version. No wire version bump: the field is `#[serde(default)]`
+    /// and an older peer ignores `hash` on a FileDelete (its reader
+    /// only reads `path` + `mtime_ms`), while a newer peer treats a
+    /// missing target as "unknown" and falls back to the agreement
+    /// rule — the same additive-optional-field compat rule as the
+    /// heartbeat-ACK capability.
+    pub fn file_delete_with_target(
+        origin: &str,
+        seq: u64,
+        ts_ms: u64,
+        path: &str,
+        deleted_ms: u64,
+        target_hash: Option<&str>,
+    ) -> Self {
         Self {
             v: PROTOCOL_VERSION,
             msg_type: MessageType::FileDelete,
@@ -542,7 +566,7 @@ impl Envelope {
             seq,
             ts_ms,
             text: None,
-            hash: None,
+            hash: target_hash.map(|h| h.to_string()),
             path: Some(path.to_string()),
             size: None,
             mtime_ms: Some(deleted_ms),

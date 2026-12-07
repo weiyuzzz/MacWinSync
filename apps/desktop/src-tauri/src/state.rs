@@ -743,22 +743,23 @@ impl AppState {
         }
         let (entries, tombs) = {
             let eng = lock_or_recover(&self.file_engine, "file_engine", &self.file_logger);
-            (eng.local_manifest(), eng.tombstones().clone())
+            (eng.local_manifest(), eng.tombstone_deletes())
         };
         let now = macwinsync_core::now_ms();
         let _ = self.file_tx.send((
             peer_id.to_string(),
             Envelope::file_manifest(&self.identity.id, self.next_file_seq(), now, entries),
         ));
-        for (path, deleted_ms) in &tombs {
+        for (path, deleted_ms, target_hash) in &tombs {
             let _ = self.file_tx.send((
                 peer_id.to_string(),
-                Envelope::file_delete(
+                Envelope::file_delete_with_target(
                     &self.identity.id,
                     self.next_file_seq(),
                     now,
                     path,
                     *deleted_ms,
+                    target_hash.as_deref(),
                 ),
             ));
         }
