@@ -24,6 +24,12 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 # Native folder picker for the sync-folder setting (Browse button).
 tauri-plugin-dialog = "2"
+# Filesystem watcher for the incremental file scanner (Round 2,
+# Issue #43): inotify on Linux, FSEvents on macOS,
+# ReadDirectoryChanges on Windows — all from notify's default
+# features. The watcher only delivers changed paths; the scan
+# itself stays in macwinsync-core (`scan_changed`).
+notify = "8"
 
 # macOS only: App Nap exemption for the clipboard watcher (main.rs,
 # `prevent_app_nap`). Without it macOS coalesces the 300 ms poll to

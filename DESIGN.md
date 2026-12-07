@@ -1597,3 +1597,71 @@ network switch, sleep/wake, old-version interop, file locks — are
 documented as checklists with a results table in
 `docs/ACCEPTANCE.md`. They are records to fill in on real machines,
 not claims of automated coverage.
+
+## Round 2 — incremental file scan (Issue #43, 2026-12-07)
+
+### The problem
+
+The scanner walked the whole sync folder every 2 s. A settled
+folder was cheap per file (hashes reused from the (size, mtime)
+cache), but the walk itself — readdir + stat of every file — grew
+with the file count even when nothing changed. And the cache had a
+hole: an edit that keeps the file's size and mtime (an editor that
+preserves the timestamp, a restore that re-stamps it) is invisible
+to a (size, mtime) comparison, so it never synced.
+
+### What changed
+
+- **Event-driven fast path.** The scanner thread owns a `notify`
+  watcher (inotify on Linux, FSEvents on macOS,
+  ReadDirectoryChanges on Windows — all from `notify`'s default
+  features) and waits on its channel with a 2 s timeout. Changed
+  paths go to `scan_changed` in the core, which re-scans only those
+  paths against the previous manifest and returns the full manifest,
+  so `on_local_scan` diffs it exactly like a full scan's report.
+  A changed file is re-hashed unconditionally — the event is the
+  evidence of change, so a same-size/same-mtime edit is caught
+  here. A changed directory re-scans its whole subtree (one event
+  covers its children); a vanished path is confirmed against its
+  parent's listing before it becomes a delete, so the #31 rule
+  (uncertain, not deleted) holds on the incremental path too.
+- **Full scan as the safety net, not the tick.** A full scan still
+  runs every 60 s (the manifest cycle), after a wake (events may
+  have been missed while asleep), on resume after a pause (paused
+  ticks drain and drop their events), and whenever the watcher is
+  unavailable — in that case every tick is a full scan, the pre-#43
+  behaviour. A burst of more than 200 changed paths also falls
+  back to a full scan instead of 200 subtree walks.
+- **Forced rehash.** Every 10 minutes the full scan re-hashes
+  everything (`scan_dir_with(force_rehash = true)`), which catches
+  a same-size/same-mtime edit whose event was lost. That is the
+  answer to the cache hole: the cache is still used on the fast
+  paths, but nothing relies on it forever.
+- **Benchmark harness.** `crates/macwinsync-core/examples/scan_bench.rs`
+  builds a 2000-file tree and measures cold / warm / incremental /
+  forced-rehash scans plus the engine diff; reference numbers are in
+  `docs/PERF_BASELINE.md` (incremental ~2–3 ms vs warm full scan
+  ~8–11 ms at 2000 files, 2.7–3.9×).
+
+### What this does NOT do
+
+- **No lost-event guarantee from the watcher alone.** The watcher
+  can miss a file created in a directory it had not yet started
+  watching (verified in a probe: a file created in a brand-new
+  subdirectory before the watch was added produced no event). The
+  60 s full reconciliation is what makes a lost event a delay, not
+  a loss — the tests pin this (`lost_events_reconverge_on_full_scan`).
+- **No true OS event subscription for the clipboard watcher.**
+  That is still the counter-assisted poll from #15; this PR only
+  covers the file scanner.
+- **No per-platform numbers yet.** The baseline was measured on
+  Linux (inotify). The scan code is shared, but the watcher
+  backends differ; re-run the harness on macOS / Windows before
+  quoting numbers for those platforms.
+
+### Compatibility
+
+No wire change, no TLS change. The engine sees the same
+`ScanReport` shape from a different producer; `on_local_scan`,
+tombstones, and the #31/#32/#38 rules are untouched. A peer
+running the old build interoperates exactly as before.

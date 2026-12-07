@@ -503,6 +503,21 @@ pub fn hash_file(path: &Path) -> Result<String> {
 /// keeps its last valid entry for it. Only a scan that fully
 /// succeeded for a path may tombstone it.
 pub fn scan_dir(root: &Path, prev: Option<&BTreeMap<String, FileEntry>>) -> Result<ScanReport> {
+    scan_dir_with(root, prev, false)
+}
+
+/// Like `scan_dir`, but `force_rehash` re-hashes every file instead
+/// of reusing the (size, mtime) cache (Round 2, #43). The cache
+/// misses an edit that keeps the file's size and mtime — an editor
+/// that preserves the timestamp, or a restore that re-stamps it —
+/// so the periodic full reconciliation runs with `force_rehash` to
+/// catch what the event-driven fast path never saw. Slower (every
+/// byte is read), so it runs on a long cycle, not every tick.
+pub fn scan_dir_with(
+    root: &Path,
+    prev: Option<&BTreeMap<String, FileEntry>>,
+    force_rehash: bool,
+) -> Result<ScanReport> {
     let mut report = ScanReport::default();
     // Round 2, #34: work under the canonicalised root (see
     // `canonical_root`) so a symlinked sync folder cannot redirect
@@ -512,8 +527,325 @@ pub fn scan_dir(root: &Path, prev: Option<&BTreeMap<String, FileEntry>>) -> Resu
     // conflict key (Round 2, #34): the first spelling of a
     // case/normalisation-colliding pair wins, the rest are skipped.
     let mut seen: HashMap<String, String> = HashMap::new();
-    scan_rec(&root, Path::new(""), prev, &mut report, &mut seen);
+    scan_rec(
+        &root,
+        Path::new(""),
+        prev,
+        &mut report,
+        &mut seen,
+        force_rehash,
+    );
     Ok(report)
+}
+
+/// True when `path` is `prefix` itself or lives under it.
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix || path.starts_with(&format!("{prefix}/"))
+}
+
+/// Drop every manifest entry at or under `prefix`, and the
+/// name-conflict keys that pointed at them (Round 2, #34): a
+/// removed file's key must not keep blocking a later file with the
+/// same normalised name.
+fn remove_prefix(report: &mut ScanReport, seen: &mut HashMap<String, String>, prefix: &str) {
+    let removed: Vec<String> = report
+        .manifest
+        .keys()
+        .filter(|p| under_prefix(p, prefix))
+        .cloned()
+        .collect();
+    for p in removed {
+        report.manifest.remove(&p);
+        let key = name_conflict_key(&p);
+        if seen.get(&key).is_some_and(|v| v == &p) {
+            seen.remove(&key);
+        }
+    }
+}
+
+/// Incremental scan (Round 2, #43): re-scan only the `changed`
+/// paths against the previous manifest, instead of walking the
+/// whole tree. The report's manifest is the FULL manifest (previous
+/// entries plus the deltas), so `on_local_scan` diffs it exactly
+/// like a full scan's report — a changed file is an Upsert, a
+/// confirmed-missing path is a Delete, and anything the incremental
+/// pass could not confirm stays uncertain and keeps its last valid
+/// entry (#31).
+///
+/// A path the filesystem watcher reported is re-hashed
+/// unconditionally: the event is the evidence of change, so a
+/// same-size edit that kept its mtime — invisible to the (size,
+/// mtime) cache — is caught here. The periodic forced-rehash full
+/// scan (`scan_dir_with(force_rehash = true)`) catches the same
+/// edit when its event was lost, and the periodic plain full scan
+/// re-converges everything else a lost event could hide.
+pub fn scan_changed(
+    root: &Path,
+    prev: &BTreeMap<String, FileEntry>,
+    changed: &[String],
+) -> Result<ScanReport> {
+    let root = canonical_root(root);
+    let mut report = ScanReport {
+        manifest: prev.clone(),
+        ..Default::default()
+    };
+    // Name-conflict keys already in the manifest (Round 2, #34):
+    // the first spelling wins, so a changed path that collides with
+    // an existing entry is skipped, never synced over it.
+    let mut seen: HashMap<String, String> = HashMap::new();
+    for path in prev.keys() {
+        seen.insert(name_conflict_key(path), path.clone());
+    }
+    // Sorted + deduped: a burst of events for one path (an editor
+    // save is create + several modifies) scans it once. A directory
+    // sorts before its children, so a subtree re-scan covers the
+    // children too — `scanned_dirs` skips them below instead of
+    // re-hashing each one.
+    let mut paths: Vec<&str> = changed.iter().map(String::as_str).collect();
+    paths.sort_unstable();
+    paths.dedup();
+    let mut scanned_dirs: Vec<&str> = Vec::new();
+    for rel_str in paths {
+        if !validate_rel_path(rel_str) || is_ignored(rel_str) {
+            continue;
+        }
+        if scanned_dirs.iter().any(|d| under_prefix(rel_str, d)) {
+            continue;
+        }
+        if scan_changed_path(&root, rel_str, prev, &mut report, &mut seen) {
+            scanned_dirs.push(rel_str);
+        }
+    }
+    Ok(report)
+}
+
+/// Re-scan one changed path. Returns true when the path was a
+/// directory whose subtree was re-scanned (so the caller can skip
+/// its children).
+fn scan_changed_path(
+    root: &Path,
+    rel_str: &str,
+    prev: &BTreeMap<String, FileEntry>,
+    report: &mut ScanReport,
+    seen: &mut HashMap<String, String>,
+) -> bool {
+    let full = root.join(rel_str.replace('/', std::path::MAIN_SEPARATOR_STR));
+    match std::fs::symlink_metadata(&full) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Gone. Confirmed only when the parent listing succeeds
+            // without it; otherwise uncertain (#31).
+            confirm_missing(root, rel_str, prev, report, seen);
+            false
+        }
+        Err(_) => {
+            // The entry is there but its type cannot be told:
+            // unconfirmed, not deleted.
+            report.uncertain.insert(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: "unreadable".to_string(),
+                kind: SkipKind::Unreadable,
+            });
+            report.incomplete = true;
+            false
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            // A symlink is never synced — but a file replaced by one
+            // is not a confirmed deletion (#31): the path and
+            // everything that used to live under it stay uncertain.
+            report.uncertain.insert(rel_str.to_string());
+            report.uncertain_prefixes.push(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: "symlink".to_string(),
+                kind: SkipKind::Symlink,
+            });
+            false
+        }
+        Ok(m) if m.is_dir() => {
+            // Re-scan the subtree with the full-scan logic (same
+            // rules, same uncertain marking); the merge replaces
+            // everything under this prefix, so a file deleted from
+            // the directory vanishes from the manifest while an
+            // unreadable one stays uncertain.
+            let mut sub = ScanReport::default();
+            scan_rec(root, Path::new(rel_str), Some(prev), &mut sub, seen, false);
+            remove_prefix(report, seen, rel_str);
+            report.manifest.extend(sub.manifest);
+            report.skipped.extend(sub.skipped);
+            report.uncertain.extend(sub.uncertain);
+            report.uncertain_prefixes.extend(sub.uncertain_prefixes);
+            report.incomplete |= sub.incomplete;
+            true
+        }
+        Ok(m) if m.is_file() => {
+            scan_changed_file(root, rel_str, report, seen);
+            false
+        }
+        Ok(_) => {
+            // A socket, fifo or device where a file was: the file
+            // itself is unconfirmed, not deleted.
+            report.uncertain.insert(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: "not a regular file".to_string(),
+                kind: SkipKind::Unreadable,
+            });
+            false
+        }
+    }
+}
+
+/// Confirm a vanished path against its parent directory's listing:
+/// the parent is the witness. A listing that succeeds without the
+/// name confirms the deletion (and, when the path was a directory,
+/// everything under it). A listing that fails proves nothing (#31).
+fn confirm_missing(
+    root: &Path,
+    rel_str: &str,
+    prev: &BTreeMap<String, FileEntry>,
+    report: &mut ScanReport,
+    seen: &mut HashMap<String, String>,
+) {
+    let (parent_rel, name) = match rel_str.rsplit_once('/') {
+        Some((d, n)) => (d, n),
+        None => ("", rel_str),
+    };
+    let parent_full = if parent_rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(parent_rel.replace('/', std::path::MAIN_SEPARATOR_STR))
+    };
+    match std::fs::read_dir(&parent_full) {
+        Ok(entries) => {
+            let still_there = entries
+                .flatten()
+                .any(|e| e.file_name().to_string_lossy() == name);
+            if still_there {
+                // Raced with a recreate between the event and this
+                // check: re-scan it as present instead of deleting
+                // a live file. (The re-scan sees the file, so it
+                // takes the present branch — no loop.)
+                scan_changed_path(root, rel_str, prev, report, seen);
+            } else {
+                remove_prefix(report, seen, rel_str);
+            }
+        }
+        Err(_) => {
+            // Parent unreadable: unconfirmed, not deleted (#31).
+            if prev
+                .keys()
+                .any(|p| under_prefix(p, rel_str) && p != rel_str)
+            {
+                report.uncertain_prefixes.push(rel_str.to_string());
+            } else {
+                report.uncertain.insert(rel_str.to_string());
+            }
+            report.incomplete = true;
+        }
+    }
+}
+
+/// Re-scan one changed file: re-hash unconditionally (Round 2,
+/// #43 — the event is the evidence of change, so a same-size edit
+/// that kept its mtime is caught here, where the (size, mtime)
+/// cache would miss it). Mirrors the file branch of `scan_rec`,
+/// minus the DirEntry fast path.
+fn scan_changed_file(
+    root: &Path,
+    rel_str: &str,
+    report: &mut ScanReport,
+    seen: &mut HashMap<String, String>,
+) {
+    // Round 2, #34: a Windows reserved device name can never be
+    // created on the receiving end — skip it (uncertain, so a file
+    // renamed to one is not tombstoned on the peer).
+    if is_windows_reserved_name(rel_str) {
+        report.uncertain.insert(rel_str.to_string());
+        report.skipped.push(SkippedFile {
+            path: rel_str.to_string(),
+            reason: "Windows reserved file name".to_string(),
+            kind: SkipKind::NameConflict,
+        });
+        return;
+    }
+    // Round 2, #34: two files differing only by case or Unicode
+    // normalisation are one file on the receiving end. The first
+    // spelling seen wins — which is the existing manifest entry
+    // when the changed path collides with one.
+    let conflict_key = name_conflict_key(rel_str);
+    if let Some(first) = seen.get(&conflict_key) {
+        if first != rel_str {
+            report.uncertain.insert(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: format!("name conflicts with {first} (case or Unicode normalisation)"),
+                kind: SkipKind::NameConflict,
+            });
+            return;
+        }
+    }
+    seen.insert(conflict_key, rel_str.to_string());
+    let full = root.join(rel_str.replace('/', std::path::MAIN_SEPARATOR_STR));
+    let meta = match std::fs::metadata(&full) {
+        Ok(m) => m,
+        Err(_) => {
+            // Was in the manifest, now unreadable (locked,
+            // permission denied): keep the last valid entry.
+            report.uncertain.insert(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: "unreadable".to_string(),
+                kind: SkipKind::Unreadable,
+            });
+            report.incomplete = true;
+            return;
+        }
+    };
+    if !meta.is_file() {
+        // Became a directory (or something else) between the
+        // dispatcher's check and now: unconfirmed, not deleted.
+        report.uncertain.insert(rel_str.to_string());
+        report.incomplete = true;
+        return;
+    }
+    let size = meta.len();
+    if size > MAX_FILE_BYTES {
+        // Over the limit: never synced — but not a deletion, so
+        // the peer keeps its copy and the last valid entry stays.
+        report.uncertain.insert(rel_str.to_string());
+        report.skipped.push(SkippedFile {
+            path: rel_str.to_string(),
+            reason: format!("larger than {} MiB", MAX_FILE_BYTES / (1024 * 1024)),
+            kind: SkipKind::Oversize,
+        });
+        return;
+    }
+    let mtime = mtime_ms(&meta);
+    match hash_file(&full) {
+        Ok(hash) => {
+            report.manifest.insert(
+                rel_str.to_string(),
+                FileEntry {
+                    path: rel_str.to_string(),
+                    size,
+                    hash,
+                    mtime_ms: mtime,
+                },
+            );
+        }
+        Err(_) => {
+            // Hashing failed (locked mid-read, permission denied):
+            // unconfirmed, not deleted.
+            report.uncertain.insert(rel_str.to_string());
+            report.skipped.push(SkippedFile {
+                path: rel_str.to_string(),
+                reason: "unreadable".to_string(),
+                kind: SkipKind::Unreadable,
+            });
+            report.incomplete = true;
+        }
+    }
 }
 
 /// Canonicalise the sync root (Round 2, #34): the engine's trusted
@@ -533,6 +865,7 @@ fn scan_rec(
     prev: Option<&BTreeMap<String, FileEntry>>,
     report: &mut ScanReport,
     seen: &mut HashMap<String, String>,
+    force_rehash: bool,
 ) {
     let dir = if rel.as_os_str().is_empty() {
         root.to_path_buf()
@@ -620,7 +953,7 @@ fn scan_rec(
                 // old paths are gone from the listing entirely.
                 continue;
             }
-            scan_rec(root, &child_rel, prev, report, seen);
+            scan_rec(root, &child_rel, prev, report, seen, force_rehash);
             continue;
         }
         if !ft.is_file() {
@@ -659,13 +992,19 @@ fn scan_rec(
         // user can rename it and sync it properly.
         let conflict_key = name_conflict_key(&rel_str);
         if let Some(first) = seen.get(&conflict_key) {
-            report.uncertain.insert(rel_str.clone());
-            report.skipped.push(SkippedFile {
-                path: rel_str.clone(),
-                reason: format!("name conflicts with {first} (case or Unicode normalisation)"),
-                kind: SkipKind::NameConflict,
-            });
-            continue;
+            // A different path already holds this normalised name:
+            // the first spelling wins. The same path re-scanned
+            // (an incremental subtree pass seeds `seen` from the
+            // previous manifest, Round 2 #43) is not a conflict.
+            if first != &rel_str {
+                report.uncertain.insert(rel_str.clone());
+                report.skipped.push(SkippedFile {
+                    path: rel_str.clone(),
+                    reason: format!("name conflicts with {first} (case or Unicode normalisation)"),
+                    kind: SkipKind::NameConflict,
+                });
+                continue;
+            }
         }
         seen.insert(conflict_key, rel_str.clone());
         let meta = match item.metadata() {
@@ -697,8 +1036,14 @@ fn scan_rec(
             continue;
         }
         let mtime = mtime_ms(&meta);
+        // Round 2, #43: `force_rehash` skips the (size, mtime)
+        // cache entirely — a same-size edit that kept its mtime is
+        // invisible to the cache, so the periodic reconciliation
+        // re-hashes everything to catch it.
         let hash = match prev.and_then(|p| p.get(&rel_str)) {
-            Some(old) if old.size == size && old.mtime_ms == mtime => old.hash.clone(),
+            Some(old) if !force_rehash && old.size == size && old.mtime_ms == mtime => {
+                old.hash.clone()
+            }
             _ => match hash_file(&item.path()) {
                 Ok(h) => h,
                 Err(_) => {
@@ -4474,5 +4819,257 @@ mod tests {
         // stale, and the local v2 is untouched.
         assert_eq!(eng.on_remote_done("peer-a", &v1), DoneDecision::Stale);
         assert_eq!(std::fs::read(root.join("f.txt")).unwrap(), b"v2 local edit");
+    }
+
+    #[test]
+    fn incremental_scan_matches_full_scan() {
+        // Round 2, #43: edits, deletes, adds, and a rename, all
+        // delivered as events — the incremental manifest is
+        // identical to a fresh full scan, and the engine diffs it
+        // the same way.
+        let root = tmp_root();
+        write_file(&root, "a.txt", "aaa");
+        write_file(&root, "sub/b.txt", "bbb");
+        write_file(&root, "sub/c.txt", "ccc");
+        write_file(&root, "gone.txt", "gone");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report(m1.clone()), 1000);
+
+        write_file(&root, "a.txt", "aaa edited");
+        std::fs::remove_file(root.join("gone.txt")).unwrap();
+        write_file(&root, "new.txt", "new");
+        std::fs::rename(root.join("sub/b.txt"), root.join("sub/b2.txt")).unwrap();
+        write_file(&root, "sub/c.txt", "ccc edited");
+
+        let changed = vec![
+            "a.txt".to_string(),
+            "gone.txt".to_string(),
+            "new.txt".to_string(),
+            "sub/b.txt".to_string(),
+            "sub/b2.txt".to_string(),
+            "sub/c.txt".to_string(),
+        ];
+        let inc = scan_changed(&root, &m1, &changed).unwrap();
+        let full = scan_dir(&root, Some(&m1)).unwrap();
+        assert_eq!(inc.manifest, full.manifest);
+        assert!(inc.skipped.is_empty());
+        let changes = eng.on_local_scan(inc, 2000);
+        let got: std::collections::HashSet<String> = changes
+            .iter()
+            .map(|c| match c {
+                LocalChange::Upsert(e) => format!("upsert {}", e.path),
+                LocalChange::Delete { path, .. } => format!("delete {path}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "upsert a.txt",
+                "upsert new.txt",
+                "upsert sub/b2.txt",
+                "upsert sub/c.txt",
+                "delete gone.txt",
+                "delete sub/b.txt",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        );
+    }
+
+    #[test]
+    fn incremental_scan_catches_same_size_same_mtime_edit() {
+        // Round 2, #43: the (size, mtime) cache misses an edit that
+        // keeps both — the event-driven path re-hashes on the event,
+        // and the forced-rehash full scan catches it when the event
+        // was lost.
+        let root = tmp_root();
+        let e1 = write_file(&root, "f.txt", "abcd");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        // Same length, different bytes, mtime restored to the original.
+        write_file(&root, "f.txt", "wxyz");
+        set_mtime(&root.join("f.txt"), e1.mtime_ms);
+        // The cached full scan misses it (size + mtime unchanged).
+        let cached = scan_dir(&root, Some(&m1)).unwrap().manifest;
+        assert_eq!(cached.get("f.txt").unwrap().hash, e1.hash);
+        // The incremental path re-hashes on the event: caught.
+        let inc = scan_changed(&root, &m1, &["f.txt".to_string()]).unwrap();
+        assert_ne!(inc.manifest.get("f.txt").unwrap().hash, e1.hash);
+        // So does the forced-rehash full scan (the safety net for a
+        // lost event).
+        let forced = scan_dir_with(&root, Some(&m1), true).unwrap().manifest;
+        assert_ne!(forced.get("f.txt").unwrap().hash, e1.hash);
+        assert_eq!(inc.manifest, forced);
+    }
+
+    #[test]
+    fn incremental_scan_batch_rename_converges() {
+        // Round 2, #43: five renames at once (one across
+        // directories) converge — every old path is a confirmed
+        // delete, every new path an upsert, and the manifest equals
+        // a fresh full scan.
+        let root = tmp_root();
+        for i in 0..5 {
+            write_file(&root, &format!("dir/f{i}.txt"), &format!("content {i}"));
+        }
+        write_file(&root, "other.txt", "other");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report(m1.clone()), 1000);
+
+        let mut changed = Vec::new();
+        for i in 0..5 {
+            let old = format!("dir/f{i}.txt");
+            let new = if i == 4 {
+                "moved.txt".to_string()
+            } else {
+                format!("dir/g{i}.txt")
+            };
+            std::fs::rename(root.join(&old), root.join(&new)).unwrap();
+            changed.push(old);
+            changed.push(new);
+        }
+        let inc = scan_changed(&root, &m1, &changed).unwrap();
+        let full = scan_dir(&root, Some(&m1)).unwrap();
+        assert_eq!(inc.manifest, full.manifest);
+        let changes = eng.on_local_scan(inc, 2000);
+        assert_eq!(changes.len(), 10);
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| matches!(c, LocalChange::Delete { .. }))
+                .count(),
+            5
+        );
+        assert_eq!(
+            changes
+                .iter()
+                .filter(|c| matches!(c, LocalChange::Upsert(_)))
+                .count(),
+            5
+        );
+    }
+
+    #[test]
+    fn lost_events_reconverge_on_full_scan() {
+        // Round 2, #43: no events delivered, nothing detected — and
+        // the next full scan (the periodic reconciliation) picks
+        // everything up. A lost event delays a change, it never
+        // loses it.
+        let root = tmp_root();
+        write_file(&root, "a.txt", "aaa");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report(m1.clone()), 1000);
+
+        write_file(&root, "a.txt", "aaa edited");
+        write_file(&root, "b.txt", "bbb");
+        let inc = scan_changed(&root, &m1, &[]).unwrap();
+        assert_eq!(inc.manifest, m1);
+        assert!(eng.on_local_scan(inc, 2000).is_empty());
+
+        let full = scan_dir(&root, Some(&m1)).unwrap();
+        let changes = eng.on_local_scan(full, 3000);
+        assert_eq!(changes.len(), 2);
+    }
+
+    #[test]
+    fn incremental_scan_directory_delete_and_recovery() {
+        // Round 2, #43: deleting a whole directory tombstones its
+        // files from one directory event, and recreating it brings
+        // them back from one directory event.
+        let root = tmp_root();
+        write_file(&root, "sub/a.txt", "a");
+        write_file(&root, "sub/b.txt", "b");
+        write_file(&root, "top.txt", "top");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report(m1.clone()), 1000);
+
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        let inc = scan_changed(&root, &m1, &["sub".to_string()]).unwrap();
+        assert!(!inc.manifest.contains_key("sub/a.txt"));
+        assert!(!inc.manifest.contains_key("sub/b.txt"));
+        assert!(inc.manifest.contains_key("top.txt"));
+        let changes = eng.on_local_scan(inc, 2000);
+        assert_eq!(changes.len(), 2);
+        assert!(eng.tombstones().contains_key("sub/a.txt"));
+        assert!(eng.tombstones().contains_key("sub/b.txt"));
+
+        write_file(&root, "sub/a.txt", "a");
+        write_file(&root, "sub/b.txt", "b");
+        let m2: BTreeMap<String, FileEntry> = eng
+            .local_manifest()
+            .into_iter()
+            .map(|e| (e.path.clone(), e))
+            .collect();
+        let inc = scan_changed(&root, &m2, &["sub".to_string()]).unwrap();
+        assert!(inc.manifest.contains_key("sub/a.txt"));
+        assert!(inc.manifest.contains_key("sub/b.txt"));
+        let changes = eng.on_local_scan(inc, 3000);
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|c| matches!(c, LocalChange::Upsert(_))));
+    }
+
+    #[test]
+    fn incremental_scan_directory_event_covers_children() {
+        // Round 2, #43: one event for a directory re-scans the
+        // whole subtree — a new file inside it is found without its
+        // own event.
+        let root = tmp_root();
+        write_file(&root, "sub/a.txt", "a");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        write_file(&root, "sub/b.txt", "b");
+        let inc = scan_changed(&root, &m1, &["sub".to_string()]).unwrap();
+        assert!(inc.manifest.contains_key("sub/b.txt"));
+        let full = scan_dir(&root, Some(&m1)).unwrap();
+        assert_eq!(inc.manifest, full.manifest);
+    }
+
+    #[test]
+    fn incremental_scan_never_tombstones_unreadable() {
+        // Round 2, #31 applies to the incremental path too: a file
+        // whose parent became unreadable (here: replaced by a
+        // regular file, ENOTDIR on every access — the deterministic
+        // stand-in for a locked / permission-denied file, which
+        // cannot be produced reliably as root) keeps its last valid
+        // entry.
+        let root = tmp_root();
+        let e = write_file(&root, "sub/f.txt", "v0");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let mut eng = FileEngine::new(root.clone());
+        eng.on_local_scan(report(m1.clone()), 1000);
+
+        std::fs::remove_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub"), b"not a directory").unwrap();
+        let inc = scan_changed(&root, &m1, &["sub/f.txt".to_string()]).unwrap();
+        assert_eq!(inc.manifest.get("sub/f.txt"), Some(&e));
+        assert!(inc.uncertain.contains("sub/f.txt"));
+        assert!(eng.on_local_scan(inc, 2000).is_empty());
+        assert!(eng.tombstones().get("sub/f.txt").is_none());
+    }
+
+    #[test]
+    fn incremental_scan_ignores_invalid_and_ignored_paths() {
+        // Paths that cannot be in the manifest (escaping the root,
+        // ignored names, the temp dir) are skipped, never treated
+        // as deletions — and an unchanged file re-hashes to the same
+        // entry.
+        let root = tmp_root();
+        write_file(&root, "a.txt", "a");
+        let m1 = scan_dir(&root, None).unwrap().manifest;
+        let inc = scan_changed(
+            &root,
+            &m1,
+            &[
+                "../escape.txt".to_string(),
+                ".DS_Store".to_string(),
+                ".macwinsync-tmp/x.part".to_string(),
+                "a.txt".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(inc.manifest, m1);
     }
 }
