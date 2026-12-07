@@ -48,6 +48,22 @@ Changes on `main` after v0.4.2, not yet released.
   tasks, or cached manifests affect the new folder: each folder keeps
   its own persisted baseline, and old tasks and caches are discarded
   on switch (Issue #38).
+- A failed file commit no longer always reports as a hash problem:
+  `DoneDecision` now distinguishes a checksum failure (`Mismatch`),
+  a disk/commit failure (`CommitFailed`, with the reason — unreadable
+  local file, refused name, failed rename), and a superseded transfer
+  (`Stale`); the status log says which one it was (Issue #42).
+- The NIC address-selection test no longer depends on the test host:
+  `advertise_addresses_from` takes the interface list and the
+  Tailscale address as inputs, so the LAN-first / tailnet-second /
+  no-duplicates ordering is asserted on injected data, identical on
+  every host (Issue #42).
+- CI now runs a status-window smoke test (`scripts/status-smoke.mjs`)
+  in addition to `node --check`: the page is loaded with a stubbed
+  DOM and a fake Tauri backend, the real render path runs, and the
+  test asserts on the rendered output — a renamed element id or a
+  render branch that throws for one status shape now fails CI
+  instead of failing silently at runtime (Issue #42).
 - Simultaneous dials no longer race: dials use a deterministic tie-break,
   Tailscale addresses are detected, and dial candidates are ranked by
   interface (Issues #12, #13, #14).

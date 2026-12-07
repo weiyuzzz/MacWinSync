@@ -350,14 +350,25 @@ pub fn tailscale_ip() -> Option<std::net::IpAddr> {
 /// multicast) falls back to the tailnet address. Empty when neither
 /// is known — the caller falls back to addr-auto instead of
 /// advertising nothing.
-pub fn advertise_addresses() -> Vec<std::net::IpAddr> {
-    let mut addrs = local_ipv4_candidates();
-    if let Some(ts) = tailscale_ip() {
+///
+/// Pure form (Round 2, #42): the LAN candidates and the Tailscale
+/// address are inputs, so the ordering / dedup rules are testable
+/// with injected data instead of depending on the test host's NICs.
+pub fn advertise_addresses_from(
+    lan: Vec<std::net::IpAddr>,
+    tailscale: Option<std::net::IpAddr>,
+) -> Vec<std::net::IpAddr> {
+    let mut addrs = lan;
+    if let Some(ts) = tailscale {
         if !addrs.contains(&ts) {
             addrs.push(ts);
         }
     }
     addrs
+}
+
+pub fn advertise_addresses() -> Vec<std::net::IpAddr> {
+    advertise_addresses_from(local_ipv4_candidates(), tailscale_ip())
 }
 
 /// This machine's own LAN addresses (loopback excluded), IPv4 first.
@@ -785,23 +796,53 @@ mod tests {
 
     #[test]
     fn advertise_addresses_is_lan_first_tailscale_second() {
-        // On this VM there is no Tailscale interface, so the list is
-        // the ranked local candidates — the ordering property is what
-        // this locks: primary first, no duplicates, no CGNAT.
-        let addrs = advertise_addresses();
-        if let Some(primary) = primary_local_ip() {
-            assert!(addrs.contains(&primary));
-            assert_eq!(addrs[0], primary);
-        }
-        assert_eq!(
-            addrs.len(),
-            addrs.iter().collect::<std::collections::HashSet<_>>().len()
+        // Round 2, #42: this used to call the live
+        // `advertise_addresses()`, so its result depended on the
+        // test host's NICs (a host with no Tailscale interface, or
+        // with a CGNAT WAN address, exercised a different branch
+        // than a developer's Mac). The ordering / dedup rules now
+        // run on injected data, so the result is identical on every
+        // host: LAN candidates first (already ranked by
+        // `rank_local_ipv4`), the tailnet address second, no
+        // duplicates, no CGNAT in the LAN part.
+        let lan = rank_local_ipv4(
+            &[
+                ("en0".to_string(), "192.168.1.5".parse().unwrap()),
+                // Same IP on a second interface (an alias): one entry.
+                ("bridge0".to_string(), "192.168.1.5".parse().unwrap()),
+                ("en1".to_string(), "10.0.0.7".parse().unwrap()),
+                // CGNAT (ISP WAN) and loopback never advertise.
+                ("en2".to_string(), "100.64.1.2".parse().unwrap()),
+                ("lo0".to_string(), "127.0.0.1".parse().unwrap()),
+            ],
+            Some("192.168.1.5".parse().unwrap()),
         );
-        for ip in &addrs {
-            if let std::net::IpAddr::V4(v4) = ip {
-                assert!(!is_cgnat_100_64_10(v4), "CGNAT leaked: {ip}");
-            }
-        }
+        let ts: std::net::IpAddr = "100.64.9.9".parse().unwrap();
+        let addrs = advertise_addresses_from(lan, Some(ts));
+        assert_eq!(
+            addrs,
+            vec![
+                "192.168.1.5".parse().unwrap(),
+                "10.0.0.7".parse().unwrap(),
+                ts,
+            ]
+        );
+        // A tailnet address that is already a LAN candidate is not
+        // duplicated (and stays in its LAN position, not appended).
+        let addrs = advertise_addresses_from(
+            vec!["192.168.1.5".parse().unwrap()],
+            Some("192.168.1.5".parse().unwrap()),
+        );
+        assert_eq!(
+            addrs,
+            vec!["192.168.1.5".parse::<std::net::IpAddr>().unwrap()]
+        );
+        // No Tailscale: just the LAN list, unchanged.
+        let addrs = advertise_addresses_from(vec!["192.168.1.5".parse().unwrap()], None);
+        assert_eq!(
+            addrs,
+            vec!["192.168.1.5".parse::<std::net::IpAddr>().unwrap()]
+        );
     }
 
     #[test]
