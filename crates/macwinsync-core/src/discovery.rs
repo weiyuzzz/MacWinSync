@@ -230,7 +230,16 @@ const TAILSCALE_CLI_CANDIDATES: &[&str] = &[
 fn tailscale_ip_via_cli_bin(bin: &str) -> Option<std::net::IpAddr> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        // The desktop app has no console. Keep periodic probes from opening one.
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
