@@ -42,3 +42,17 @@ The macOS sync folder was moved out of the TCC-protected Documents directory in 
 Use Pause sync before copying passwords or other sensitive information. Direct connections are encrypted with TLS 1.3 and use pinned device identities after pairing. See [security policy](../SECURITY.md) and [architecture](../DESIGN.md).
 
 For connection issues, see [Troubleshooting](TROUBLESHOOTING.md).
+
+## Screenshots
+
+Windows screenshots (Chinese UI; private details redacted).
+
+### Settings
+
+![Settings](assets/settings.webp)
+
+### Clipboard history
+
+This capture shows an empty local history with recording paused.
+
+![Clipboard history](assets/clipboard.webp)

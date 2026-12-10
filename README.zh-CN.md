@@ -25,11 +25,10 @@
   <a href="https://github.com/weiyuzzz/MacWinSync/issues">反馈</a>
 </p>
 
-<!-- Add real macOS/Windows screenshots here after following docs/assets/README.md. -->
-
 <p align="center">
-  <img src="docs/assets/sync-overview.svg" width="760" alt="Mac 与 Windows 直接加密同步剪贴板和文件夹">
+  <img src="docs/assets/overview.webp" width="820" alt="MacWinSync 概览与在线设备">
 </p>
+<p align="center"><sub>Windows 实际运行界面 · Mac 在线 · 隐私信息已遮挡</sub></p>
 
 ## 下载安装
 
@@ -61,6 +60,14 @@
 - **后台运行**：托盘控制、暂停/恢复同步、可选开机自启。
 
 同步开启时，剪贴板内容（包括敏感信息）可能发送到已配对设备。复制敏感信息前请暂停同步。删除操作会同步，不能将同步文件夹当作备份。
+
+## 软件界面
+
+| 设备管理 | 文件同步 |
+| --- | --- |
+| <img src="docs/assets/devices.webp" alt="设备管理界面"> | <img src="docs/assets/file-sync.webp" alt="文件同步界面"> |
+
+更多界面见[使用指南](docs/USER_GUIDE.md#screenshots)。
 
 ## 文档
 

@@ -25,11 +25,10 @@
   <a href="https://github.com/weiyuzzz/MacWinSync/issues">Feedback</a>
 </p>
 
-<!-- Add real macOS/Windows screenshots here after following docs/assets/README.md. -->
-
 <p align="center">
-  <img src="docs/assets/sync-overview.svg" width="760" alt="Mac and Windows directly sync clipboard and folders over an encrypted connection">
+  <img src="docs/assets/overview.webp" width="820" alt="MacWinSync overview with a connected Mac">
 </p>
+<p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
 ## Download
 
@@ -61,6 +60,14 @@ Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows
 - **Background operation** — tray controls, pause/resume and optional start at login.
 
 Clipboard contents, including secrets, can be sent to paired devices while sync is enabled. Pause sync when copying sensitive information. File deletions propagate; the sync folder is not a backup.
+
+## Screenshots
+
+| Devices | Folder sync |
+| --- | --- |
+| <img src="docs/assets/devices.webp" alt="Device management screen"> | <img src="docs/assets/file-sync.webp" alt="Folder synchronization screen"> |
+
+See the [user guide](docs/USER_GUIDE.md#screenshots) for more screenshots.
 
 ## Documentation
 
