@@ -31,7 +31,7 @@ use crate::sender::FileTransferRequest;
 use crate::util::short_id;
 use macwinsync_core::crypto::PairingCode;
 use macwinsync_core::device::DeviceIdentity;
-use macwinsync_core::discovery::Discovery;
+use macwinsync_core::discovery::{DiscoveredPeer, Discovery};
 use macwinsync_core::filesync::FileEngine;
 use macwinsync_core::history::{
     looks_like_secret, prune_expired, record as record_history_entry, HistoryEntry, HistoryKind,
@@ -126,6 +126,8 @@ pub(crate) struct AppState {
     pub(crate) engine: Mutex<SyncEngine>,
     /// peer id -> all known socket addresses, IPv4 first (finding 6)
     pub(crate) peers: Mutex<HashMap<String, Vec<SocketAddr>>>,
+    /// Current mDNS announcements for the UI, separate from remembered dial addresses.
+    pub(crate) discovered_devices: Mutex<HashMap<String, DiscoveredPeer>>,
     pub(crate) pairing_code: Mutex<PairingCode>,
     /// Pairing is only accepted while `now_ms < pairing_open_until`.
     /// The user opens this window from the tray menu or status window

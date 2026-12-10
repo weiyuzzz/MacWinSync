@@ -35,12 +35,8 @@ use crate::autostart::sync_autostart_on_startup;
 use crate::commands::apply_history;
 use crate::commands::apply_paused;
 use crate::commands::clear_history;
-use crate::commands::clear_logs;
-use crate::commands::get_history;
 use crate::commands::get_log_path;
 use crate::commands::get_logs;
-use crate::commands::get_status;
-use crate::commands::open_log_file;
 use crate::commands::pick_sync_folder;
 use crate::commands::refresh_peer_status;
 use crate::commands::remove_peer;
@@ -51,6 +47,12 @@ use crate::commands::set_offline_clipboard_recovery;
 use crate::commands::set_paused;
 use crate::commands::set_pending_filter_secrets;
 use crate::commands::set_sync_folder;
+use crate::commands::{clear_logs, copy_technical_text};
+use crate::commands::{get_history, get_history_image};
+use crate::commands::{get_status, get_sync_folder_health};
+use crate::commands::{
+    open_desktop_target, open_log_contents, open_log_file, open_project_site, open_sync_folder,
+};
 use crate::discovery::probe_all;
 use crate::discovery::spawn_discovery;
 use crate::discovery::spawn_network_watcher;
@@ -60,11 +62,11 @@ use crate::logger::fail_startup;
 use crate::logger::install_panic_hook;
 use crate::logger::lock_or_recover;
 use crate::logger::FileLogger;
-use crate::pairing::allow_pairing;
 use crate::pairing::get_own_fingerprint;
 use crate::pairing::request_pairing;
 use crate::pairing::show_pairing_code;
 use crate::pairing::spawn_pairing_listener;
+use crate::pairing::{allow_pairing, cancel_pairing};
 use crate::scanner::spawn_file_scanner;
 use crate::state::AppState;
 use crate::util::short_id;
@@ -86,7 +88,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{Manager, State, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, State, WebviewWindowBuilder};
 
 /// Show the "already running" dialog (best-effort; errors ignored).
 /// macOS/Windows get a native dialog; Linux and anything else fall
@@ -253,6 +255,7 @@ fn main() {
         identity: identity.clone(),
         engine: Mutex::new(SyncEngine::new(&identity.id)),
         peers: Mutex::new(HashMap::new()),
+        discovered_devices: Mutex::new(HashMap::new()),
         pairing_code: Mutex::new(PairingCode::generate()),
         pairing_open_until: Mutex::new(0),
         pairing_failures: Mutex::new(0),
@@ -497,6 +500,7 @@ fn main() {
             get_status,
             set_paused,
             allow_pairing,
+            cancel_pairing,
             show_pairing_code,
             request_pairing,
             get_own_fingerprint,
@@ -507,8 +511,14 @@ fn main() {
             clear_logs,
             get_log_path,
             open_log_file,
+            open_log_contents,
+            open_sync_folder,
+            get_sync_folder_health,
+            open_project_site,
+            copy_technical_text,
             remove_peer,
             get_history,
+            get_history_image,
             clear_history,
             apply_history,
             set_history_paused,
@@ -530,7 +540,8 @@ fn main() {
                 WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::App("index.html".into()))
                     .title("MacWinSync")
                     .icon(icon.clone())?
-                    .inner_size(480.0, 640.0)
+                    .inner_size(900.0, 620.0)
+                    .min_inner_size(600.0, 500.0)
                     .build()?;
 
             let show_item = MenuItem::with_id(app, "show", "Show status", true, None::<&str>)?;
@@ -591,14 +602,14 @@ fn main() {
         })
         .on_menu_event(move |app, event| match event.id.as_ref() {
             "show" | "code" => {
-                // Both open the status window, where the pairing code is
-                // displayed (finding 1: println is invisible in a GUI app).
-                // unminimize first: on Windows a minimized window can
-                // ignore show()+focus, so summon it in all three steps.
+                // Restore minimized WebView2 windows before trying to focus them.
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.unminimize();
                     let _ = w.show();
                     let _ = w.set_focus();
+                    if event.id.as_ref() == "code" {
+                        let _ = w.emit("macwinsync:pairing-code", ());
+                    }
                 }
             }
             "pause" => {
@@ -629,18 +640,16 @@ fn main() {
                     let _ = w.unminimize();
                     let _ = w.show();
                     let _ = w.set_focus();
+                    let _ = w.emit("macwinsync:pairing-code", ());
                 }
             }
             "folder" => {
                 let state: State<'_, Arc<AppState>> = app.state();
                 let path =
                     lock_or_recover(&state.sync_folder, "sync_folder", &state.file_logger).clone();
-                #[cfg(target_os = "macos")]
-                let _ = std::process::Command::new("open").arg(&path).spawn();
-                #[cfg(target_os = "windows")]
-                let _ = std::process::Command::new("explorer").arg(&path).spawn();
-                #[cfg(target_os = "linux")]
-                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                if let Err(error) = open_desktop_target(path.as_os_str()) {
+                    state.push_log("warn", format!("could not open sync folder: {error}"));
+                }
             }
             "quit" => app.exit(0),
             _ => {}

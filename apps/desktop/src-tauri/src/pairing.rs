@@ -20,12 +20,13 @@ use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-use tauri::State;
+use tauri::{AppHandle, Manager, State};
 
 /// Open the 60 s pairing window and rotate the code (finding 4: the code
 /// is fresh for every window, so a code seen once cannot be reused later).
 #[tauri::command]
 pub(crate) fn allow_pairing(state: State<'_, Arc<AppState>>) -> String {
+    let _gate = lock_or_recover(&state.pairing_gate, "pairing_gate", &state.file_logger);
     let code = PairingCode::generate();
     let code_str = code.as_str().to_string();
     *lock_or_recover(&state.pairing_code, "pairing_code", &state.file_logger) = code;
@@ -43,10 +44,22 @@ pub(crate) fn allow_pairing(state: State<'_, Arc<AppState>>) -> String {
     code_str
 }
 
+/// Close the user-opened window under the same gate as code consumption.
+#[tauri::command]
+pub(crate) fn cancel_pairing(state: State<'_, Arc<AppState>>) {
+    let _gate = lock_or_recover(&state.pairing_gate, "pairing_gate", &state.file_logger);
+    *lock_or_recover(
+        &state.pairing_open_until,
+        "pairing_open_until",
+        &state.file_logger,
+    ) = 0;
+}
+
 /// The current pairing code, or "" when no pairing window is open
 /// (NEW-5: never display a dead code as if it were valid).
 #[tauri::command]
 pub(crate) fn show_pairing_code(state: State<'_, Arc<AppState>>) -> String {
+    let _gate = lock_or_recover(&state.pairing_gate, "pairing_gate", &state.file_logger);
     if macwinsync_core::now_ms()
         >= *lock_or_recover(
             &state.pairing_open_until,
@@ -90,11 +103,18 @@ pub(crate) struct PairingResult {
 /// accept, the peer is pinned using the fingerprint and certificate
 /// authenticated by the TLS handshake.
 #[tauri::command]
-pub(crate) fn request_pairing(
-    state: State<'_, Arc<AppState>>,
+pub(crate) async fn request_pairing(
+    app: AppHandle,
     ip: String,
     code: String,
 ) -> Result<PairingResult, String> {
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || pair_with(&state, ip, code))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn pair_with(state: &Arc<AppState>, ip: String, code: String) -> Result<PairingResult, String> {
     let code = PairingCode::parse(&code).ok_or("code must be 6 digits")?;
     // IPv6-safe: "ip:port" parsing fails for bare IPv6 (nit 20).
     let ip_addr: IpAddr = ip.parse().map_err(|e| format!("bad IP address: {e}"))?;
@@ -134,7 +154,7 @@ pub(crate) fn request_pairing(
         .lock()
         .unwrap()
         .insert(resp.device_id.clone(), vec![sync_addr]);
-    remember_peer_addr(state.inner(), &resp.device_id, &sync_addr);
+    remember_peer_addr(state, &resp.device_id, &sync_addr);
     state.push_log(
         "info",
         format!("paired with {} ({})", resp.name, short_id(&resp.device_id)),

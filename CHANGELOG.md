@@ -10,6 +10,21 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [0.6.0-beta.1] - 2026-12-10
+
+### Added
+
+- Desktop navigation with Overview, Devices, Files, Clipboard and Settings.
+- Device connection diagram, nearby device selection and a separate pairing dialog.
+- Searchable clipboard history with image previews, grouped privacy settings,
+  and searchable diagnostics that retain original event messages.
+- System, light and dark appearance, with English and Simplified Chinese.
+
+### Changed
+
+- File sync shows sent files and peer save acknowledgements separately.
+- Clipboard and file transfer protocols, identity and existing settings are preserved.
+
 ## [0.5.0] - 2026-12-07
 
 ### Fixed

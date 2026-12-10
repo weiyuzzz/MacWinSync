@@ -1,0 +1,17 @@
+export function peerStatus(peer, reconnecting) {
+  if (reconnecting) return 'reconnecting';
+  if (peer.connected) return 'online';
+  if (peer.reachable) return 'reachable';
+  if (peer.checked_at_ms) return 'offline';
+  return 'unknown';
+}
+
+export function syncStatus(snapshot) {
+  if (snapshot.paused) return 'paused';
+  if (snapshot.reconnecting) return 'reconnecting';
+  if (!snapshot.paired.length) return 'unpaired';
+  if (snapshot.paired.some(peer => peer.connected)) return snapshot.queued > 0 ? 'syncing' : 'ready';
+  if (snapshot.paired.some(peer => peer.reachable)) return 'reachable';
+  if (snapshot.paired.some(peer => !peer.checked_at_ms)) return 'unknown';
+  return 'offline';
+}

@@ -55,25 +55,26 @@ own Wi-Fi. No server, no cloud, no account.
   remembered, so a blocked mDNS can no longer strand a pairing —
   the app dials the last-known address instead of relying on
   discovery alone. Details in [CHANGELOG.md](CHANGELOG.md).
-- **v0.5.0 (latest release):** audit round 2 — sleep/wake and
+- **v0.5.0:** audit round 2 — sleep/wake and
   network-change recovery, heartbeat ACKs, TLS 1.3 only, simultaneous
   edits kept as `*.conflict-*` files, transfers resume across restarts,
   event-driven incremental scan, and a hardened release flow (pinned
   actions, SHA-256 digests, provenance attestations). Details in
   [CHANGELOG.md](CHANGELOG.md).
 
+- **v0.6.0-beta.1 (latest release):** desktop UI preview with device connections,
+  dedicated pairing, searchable clipboard history and grouped settings.
+
 Inspired by LocalSend (LAN discovery + direct transfer, no server) and
 KDE Connect (pairing + automatic clipboard sync). No code or UI is copied
 from either project.
 
-## Download (v0.5.0)
+## Download (v0.6.0-beta.1)
 
-Latest release:
-[v0.5.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.5.0)
-— download the installer for your OS (no GitHub login needed):
-
-- **macOS:** `MacWinSync_0.5.0_universal.dmg` (~13 MB, universal, arm64 + x86_64)
-- **Windows:** `MacWinSync_0.5.0_x64-setup.exe` (~3.7 MB, NSIS installer)
+The [desktop UI preview](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0-beta.1)
+has a universal macOS DMG and a Windows x64 NSIS installer.
+The [v0.5.0 stable release](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.5.0)
+is also available.
 
 macOS first launch: the app is unsigned, so Gatekeeper blocks the first
 open — right-click the app → **Open** → **Open**, once; afterwards it
@@ -116,7 +117,7 @@ crates/macwinsync-core/     pure-Rust sync engine (no GUI deps)
     syncfolder.rs           create ~/MacWinSync (macOS) / ~/Documents/MacWinSync (Windows)
   tests/sync_two_engines.rs end-to-end: two engines over loopback TLS
 apps/desktop/               Tauri v2 tray app (macOS + Windows)
-  src/index.html            status page + pairing form
+  src/                      desktop navigation, status, history and settings
   src-tauri/src/main.rs     tray menu, watcher, discovery, TLS server
 .github/workflows/ci.yml    core tests (Linux) + macOS/Windows builds
 ```
@@ -167,9 +168,11 @@ to look.
 2. On machine B, tray menu → **Allow pairing for 60s** (this opens the
    status window and shows a fresh 6-digit code — the code changes every
    time you open the window).
-3. On machine A, open the status window (tray → Show status), enter B's
-   IP and B's 6-digit code, click **Pair**.
-4. Done. Copy text on A, paste on B — and vice versa. No further clicks.
+3. On machine A, open **Devices → Add device → Connect to another
+   device**. Choose B from nearby devices or enter B's IP address,
+   then enter B's six-digit code and choose **Pair device**.
+4. Compare the displayed certificate fingerprint with the one on B.
+   Copy text on A and paste on B to check that sync works.
 
 If pairing fails: check both machines are on the same Wi-Fi (not a guest
 network), VPNs are off or set to allow LAN traffic, and the Windows/macOS
