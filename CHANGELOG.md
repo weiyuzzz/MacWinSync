@@ -148,3 +148,43 @@ Rust crates' own version and is intentionally not tied to the app version.
   dialling LAN first.
 - Local clipboard history (100 entries, click one to copy it back —
   history never leaves the machine).
+
+## Earlier development history
+
+The following entries were migrated from the original README. They describe historical development milestones, not a claim that every version was published as a release.
+
+- **v0.1:** LAN device discovery (mDNS), pairing with a
+  6-digit code, encrypted clipboard **text** sync (copy on one machine,
+  paste on the other — no manual send), tray app, background, lightweight.
+  The sync folder is created on first run: `~/MacWinSync` on macOS,
+  `~/Documents/MacWinSync` on Windows.
+- **v0.2:** everything in v0.1, plus **bidirectional
+  folder sync** for the sync folder (put a file in on one machine,
+  it appears on the other; edits and deletes propagate too, even
+  when the other machine was offline — deletes are tombstoned).
+- **v0.3.0:** works with older versions
+  instead of breaking the connection — clipboard-only with v0.1,
+  full file sync with v0.2; heartbeat + an honest "connected"
+  status (activity within the last 10 s, not a flickering socket
+  count); a second instance now exits with a message instead of
+  running a useless window; logs are written to a file (see below);
+  macOS asks for local-network permission on first launch. Details
+  in [DESIGN.md](DESIGN.md).
+- **v0.3.1:** the single-instance guard no longer mistakes a
+  briefly-held port for a second copy (ports 53318/53319 sit inside
+  macOS's ephemeral range) — bind retries 10x at 300 ms before
+  showing the already-running dialog.
+- **v0.3.2:** macOS now actually broadcasts its
+  mDNS service — the device name is sanitized to a single DNS label
+  (`MacBook-Air.local` → `MacBook-Air`), so Windows can discover
+  and pair with the Mac; pairing success and probe failures are
+  logged, and the TLS error no longer spams the log before pairing.
+- **v0.3.3:** the status window shows the real version (it used to
+  hardcode "v0.2" in the header no matter what was installed).
+- **v0.3.4:** clipboard finally reliable — read
+  timeouts are detected by OS error code (Windows WSAETIMEDOUT no
+  longer kills the connection every 500 ms), the sender no longer
+  starves behind the reader (clipboard arrived up to 14 s late),
+  clipboard writes retry past transient collisions, App Nap no
+  longer throttles the macOS clipboard poll, devices can be removed
+  from the UI, and Windows builds never open a console window.
