@@ -30,9 +30,9 @@
 </p>
 <p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
-## Download (v0.6.0-beta.1)
+## Download (v0.6.0)
 
-- **v0.6.0-beta.1 (latest release):** [Desktop UI preview](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0-beta.1). The installers at this tag predate the reconnect fix on main.
+- **v0.6.0 (latest release):** [MacWinSync 0.6.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0). Update both devices for the new desktop UI and automatic reconnection after sleep.
 
 Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/releases/latest) for your computer below.
 

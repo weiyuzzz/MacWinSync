@@ -10,13 +10,19 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
+### Added
+
+- The redesigned desktop UI is now stable, with device management, searchable
+  clipboard history, diagnostics, and light and dark themes.
+
 ### Fixed
 
 - Check the paired device's TLS certificate and Hello reply before reporting
   a successful network probe.
 - Restore modification times on Windows and defer remote deletions when
   a regular file blocks access to a parent directory.
-
 - Reconnect paired devices after sleep even when both sync queues are empty.
 - Keep marked reachability probes out of the sync connection pool. Update both
   devices so each side can identify probes from the other.
