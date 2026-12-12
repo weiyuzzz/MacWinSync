@@ -148,6 +148,18 @@ fn handle_sync_connection(
     // The authenticated probe closes immediately. Publishing its socket
     // would let the sender drain real clipboard items into a dead stream.
     if first.is_probe_hello() {
+        let reply = Envelope::hello_caps(
+            &state.identity.id,
+            first.seq,
+            macwinsync_core::now_ms(),
+            macwinsync_core::protocol::CAP_PROBE_ONLY,
+        );
+        if let Err(e) = macwinsync_core::transport::send_envelope(&mut stream, &reply) {
+            state.push_log(
+                "debug",
+                format!("probe reply to {} failed: {e}", short_id(&peer.id)),
+            );
+        }
         return false;
     }
     // Capability gating (A1) + activity (B4): learn the peer's

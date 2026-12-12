@@ -56,11 +56,11 @@ use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 pub const KEY_SERVICE: &str = "MacWinSync";
 pub const KEY_ACCOUNT: &str = "history-data-key";
 /// Fallback key file (raw 32 bytes), written privately (0600 / ACL).
-const FALLBACK_KEY_FILE: &str = "history.key";
+pub(crate) const FALLBACK_KEY_FILE: &str = "history.key";
 /// DPAPI-encrypted key blob file (Windows). Windows-only: on other
 /// platforms the blob file does not exist.
 #[cfg(windows)]
-const DPAPI_KEY_FILE: &str = "history.key.dpapi";
+pub(crate) const DPAPI_KEY_FILE: &str = "history.key.dpapi";
 /// Magic prefix of an encrypted history/pending file.
 const MAGIC: &[u8; 4] = b"MWS1";
 const NONCE_LEN: usize = 12;
@@ -184,7 +184,7 @@ pub fn decrypt(store: &Store, bytes: &[u8]) -> Result<Vec<u8>> {
 /// `Ok(None)` = no key stored yet. `Err` = the store is present but
 /// unavailable — the caller fails closed instead of creating a second
 /// key (see the module docs, rule 3).
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn os_load_key(_store: &Store) -> Result<Option<[u8; 32]>> {
     use security_framework::passwords::get_generic_password;
     // errSecItemNotFound (-25300): no key stored yet, not an error.
@@ -201,7 +201,7 @@ fn os_load_key(_store: &Store) -> Result<Option<[u8; 32]>> {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 fn os_save_key(_store: &Store, key: &[u8; 32]) -> Result<()> {
     use security_framework::passwords::set_generic_password;
     set_generic_password(KEY_SERVICE, KEY_ACCOUNT, key)
@@ -310,12 +310,12 @@ fn dpapi_unprotect(blob: &[u8]) -> Result<Vec<u8>> {
 /// only key storage (see the module docs). `os_load_key` reports
 /// "no key yet" so creation falls through to the file; `os_save_key`
 /// always fails for the same reason.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 fn os_load_key(_store: &Store) -> Result<Option<[u8; 32]>> {
     Ok(None)
 }
 
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(all(not(windows), any(test, not(target_os = "macos"))))]
 fn os_save_key(_store: &Store, _key: &[u8; 32]) -> Result<()> {
     Err(err("no OS protected storage on this platform"))
 }
@@ -366,11 +366,10 @@ mod tests {
 
     #[test]
     fn fallback_key_is_stable_and_wrong_key_cannot_decrypt() {
-        // On this platform (no OS store in the test env) the key
-        // comes from the fallback file — and it is the SAME key on
-        // every load, so data encrypted in one run decrypts in the
-        // next.
+        // Seed the fallback only where a fresh store would choose DPAPI.
         let (_d, s) = tmp_store();
+        #[cfg(windows)]
+        s.atomic_write_private(FALLBACK_KEY_FILE, &[1; 32]).unwrap();
         let (k1, storage1) = data_key(&s).unwrap();
         let (k2, storage2) = data_key(&s).unwrap();
         assert_eq!(k1, k2);
@@ -380,7 +379,7 @@ mod tests {
         assert_eq!(decrypt(&s, &blob).unwrap(), b"keep me");
         // Lose the key (fresh install): the old blob no longer
         // decrypts — it loads as "no data", never as garbage.
-        std::fs::remove_file(s.dir().join(FALLBACK_KEY_FILE)).unwrap();
+        s.atomic_write_private(FALLBACK_KEY_FILE, &[2; 32]).unwrap();
         let (k3, _) = data_key(&s).unwrap();
         assert_ne!(k1, k3);
         assert!(decrypt(&s, &blob).is_err());

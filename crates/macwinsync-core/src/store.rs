@@ -1062,7 +1062,14 @@ mod tests {
         )];
         s.save_history(&entries).unwrap();
         assert_eq!(s.load_history(), entries);
-        std::fs::remove_file(dir.path().join("history.key")).unwrap();
+        let key_file = match crate::protected::data_key(&s).unwrap().1 {
+            crate::protected::KeyStorage::FileFallback => crate::protected::FALLBACK_KEY_FILE,
+            #[cfg(windows)]
+            crate::protected::KeyStorage::OsProtected => crate::protected::DPAPI_KEY_FILE,
+            #[cfg(not(windows))]
+            crate::protected::KeyStorage::OsProtected => panic!("unexpected system key in test"),
+        };
+        std::fs::remove_file(dir.path().join(key_file)).unwrap();
         assert!(s.load_history().is_empty());
     }
 

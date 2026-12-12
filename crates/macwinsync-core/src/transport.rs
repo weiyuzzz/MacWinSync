@@ -382,6 +382,33 @@ pub fn send_envelope<S: Read + Write>(stream: &mut S, env: &Envelope) -> Result<
     Ok(())
 }
 
+/// Wait for the authenticated peer to consume our probe before closing.
+/// A successful write alone can race TLS session tickets and reset the
+/// connection before the server has read the Hello on Windows.
+pub fn probe_round_trip(
+    stream: &mut TlsClientStream,
+    local_id: &str,
+    peer_id: &str,
+    fingerprint: &str,
+) -> Result<()> {
+    let hello = Envelope::hello_caps(
+        local_id,
+        0,
+        crate::now_ms(),
+        crate::protocol::CAP_PROBE_ONLY,
+    );
+    send_envelope(stream, &hello)?;
+    let reply = recv_envelope(stream)?.ok_or_else(|| err("probe closed before reply"))?;
+    // Older desktop releases reply with their regular capabilities.
+    if reply.msg_type != crate::protocol::MessageType::Hello
+        || reply.origin != peer_id
+        || peer_fingerprint(stream.conn.peer_certificates()).as_deref() != Some(fingerprint)
+    {
+        return Err(err("unexpected probe response or peer identity"));
+    }
+    Ok(())
+}
+
 /// Read one envelope, blocking. Returns None on clean EOF.
 ///
 /// A frame whose JSON does not decode (e.g. a file-sync frame sent to
@@ -889,7 +916,6 @@ mod tests {
     use super::*;
     use crate::device::DeviceIdentity;
     use crate::protocol::MessageType;
-    use rustls::Connection as _;
 
     fn identities() -> (DeviceIdentity, DeviceIdentity) {
         (
@@ -994,7 +1020,8 @@ mod tests {
             Some(rustls::version::TLS13.version),
             "client side must negotiate TLS 1.3"
         );
-        drop(client);
+        // Keep the client alive until the server has consumed the frame.
+        // Closing during its TLS 1.3 handshake can reset the socket on Windows.
         server.join().unwrap();
     }
 
@@ -1232,7 +1259,10 @@ mod tests {
             store_b.load_paired().unwrap()[0].fingerprint,
             a.fingerprint().unwrap()
         );
-        assert_eq!(store_b.load_peer_cert(&a.id).unwrap(), a.cert_pem);
+        assert_eq!(
+            pem_to_der(&store_b.load_peer_cert(&a.id).unwrap()).unwrap(),
+            a_der
+        );
         // The initiator side refuses the same way: a response naming
         // B's id with a different fingerprint does not re-pin.
         let b2 = DeviceIdentity::generate("WinB-reinstalled").unwrap();
@@ -1252,7 +1282,10 @@ mod tests {
             store_a.load_paired().unwrap()[0].fingerprint,
             b.fingerprint().unwrap()
         );
-        assert_eq!(store_a.load_peer_cert(&b.id).unwrap(), b.cert_pem);
+        assert_eq!(
+            pem_to_der(&store_a.load_peer_cert(&b.id).unwrap()).unwrap(),
+            b_der
+        );
     }
 
     #[test]
@@ -1723,9 +1756,59 @@ mod tests {
         let mut client = connect_tls(&addr, client_cfg).unwrap();
         let env = Envelope::clipboard_text(&a.id, 1, crate::now_ms(), "hello-tls");
         send_envelope(&mut client, &env).unwrap();
-        drop(client);
+        // Keep the client alive until the server has consumed the frame.
+        // Closing during its TLS 1.3 handshake can reset the socket on Windows.
         let received = server.join().unwrap();
         assert_eq!(received.origin, a_id);
+    }
+
+    #[test]
+    fn probe_requires_a_reply_from_the_expected_peer() {
+        let (a, b) = identities();
+        let server_cfg = Arc::new(build_server_config(&b, &[&a.cert_pem]).unwrap());
+        let client_cfg = Arc::new(build_client_config(&a, &[&b.cert_pem]).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_id = b.id.clone();
+        let server = std::thread::spawn(move || {
+            for reply in [true, true, false] {
+                let mut stream = accept_tls(&listener, server_cfg.clone()).unwrap();
+                stream
+                    .sock
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                assert!(recv_envelope(&mut stream)
+                    .unwrap()
+                    .unwrap()
+                    .is_probe_hello());
+                if reply {
+                    let ack = Envelope::hello_caps(
+                        &server_id,
+                        0,
+                        crate::now_ms(),
+                        crate::protocol::CAP_PROBE_ONLY,
+                    );
+                    send_envelope(&mut stream, &ack).unwrap();
+                }
+            }
+        });
+        let fp = b.fingerprint().unwrap();
+        for (expected, success) in [
+            (fp.as_str(), true),
+            ("wrong fingerprint", false),
+            (fp.as_str(), false),
+        ] {
+            let mut client = connect_tls(&addr, client_cfg.clone()).unwrap();
+            client
+                .sock
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            assert_eq!(
+                probe_round_trip(&mut client, &a.id, &b.id, expected).is_ok(),
+                success
+            );
+        }
+        server.join().unwrap();
     }
 
     #[test]
@@ -1745,7 +1828,8 @@ mod tests {
         let mut client = connect_tls(&addr, client_cfg).unwrap();
         let env = Envelope::clipboard_text(&a.id, 1, crate::now_ms(), "hello-tls");
         send_envelope(&mut client, &env).unwrap();
-        drop(client);
+        // Keep the client alive until the server has consumed the frame.
+        // Closing during its TLS 1.3 handshake can reset the socket on Windows.
         let received = server.join().unwrap();
         assert_eq!(received.origin, a.id);
     }

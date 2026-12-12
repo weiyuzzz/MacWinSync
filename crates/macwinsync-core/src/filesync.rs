@@ -1137,16 +1137,21 @@ pub fn join_under(root: &Path, rel_path: &str) -> Result<PathBuf> {
         }
     }
     let mut probe = root.to_path_buf();
-    for part in rel_path.split('/') {
+    let mut parts = rel_path.split('/').peekable();
+    while let Some(part) = parts.next() {
         probe.push(part);
         match std::fs::symlink_metadata(&probe) {
             Ok(m) if m.file_type().is_symlink() => {
                 return Err(err(format!("refusing path through symlink: {rel_path}")));
             }
+            // Windows reports a child of a regular file as NotFound.
+            // Do not mistake this obstruction for a confirmed deletion.
+            Ok(m) if parts.peek().is_some() && !m.is_dir() => {
+                return Err(err(format!("non-directory parent: {rel_path}")));
+            }
             Ok(_) => {}
-            // Missing (or unreadable): nothing below it can exist
-            // either, so there is nothing further to follow.
-            Err(_) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(normal)
@@ -1160,6 +1165,17 @@ fn set_mtime(path: &Path, mtime_ms: u64) {
 /// Best-effort mtime set (uses std only: File::set_times is stable
 /// since Rust 1.75 via `std::fs::File::set_times`).
 fn filetime_set(path: &Path, t: SystemTime) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let f = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // File::open only requests read access. SetFileTime requires
+        // FILE_WRITE_ATTRIBUTES, even for files we just received.
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+        std::fs::OpenOptions::new()
+            .access_mode(FILE_WRITE_ATTRIBUTES)
+            .open(path)?
+    };
+    #[cfg(not(windows))]
     let f = std::fs::File::open(path)?;
     f.set_times(std::fs::FileTimes::new().set_modified(t))
 }
@@ -2879,18 +2895,33 @@ mod tests {
 
     #[test]
     fn scan_skips_case_conflicting_and_reserved_files() {
-        // Round 2, #34: on this (case-sensitive) filesystem both
-        // spellings exist on disk, but only one may sync — the first
-        // seen wins, the other is skipped as a name conflict and
-        // marked uncertain, so it is never tombstoned on the peer
-        // either. Reserved names are skipped the same way.
         let root = tmp_root();
         write_file(&root, "Notes.txt", "upper spelling");
-        write_file(&root, "notes.txt", "lower spelling");
-        write_file(&root, "CON.txt", "reserved");
-        write_file(&root, "aux.md", "reserved too");
         write_file(&root, "ok.txt", "fine");
-        let report = scan_dir(&root, None).unwrap();
+        // Exercise the full scanner wherever these names are representable.
+        // Feed impossible entries through the incremental scanner otherwise.
+        let case_sensitive = !root.join("notes.txt").exists();
+        if case_sensitive {
+            write_file(&root, "notes.txt", "lower spelling");
+        }
+        if !cfg!(windows) {
+            write_file(&root, "CON.txt", "reserved");
+            write_file(&root, "aux.md", "reserved too");
+        }
+        let mut report = scan_dir(&root, None).unwrap();
+        let mut seen = report
+            .manifest
+            .keys()
+            .map(|p| (name_conflict_key(p), p.clone()))
+            .collect();
+        if !case_sensitive {
+            scan_changed_file(&root, "notes.txt", &mut report, &mut seen);
+        }
+        if cfg!(windows) {
+            for name in ["CON.txt", "aux.md"] {
+                scan_changed_file(&root, name, &mut report, &mut seen);
+            }
+        }
         assert_eq!(report.manifest.len(), 2);
         assert!(report.manifest.contains_key("ok.txt"));
         assert!(
@@ -2969,7 +3000,10 @@ mod tests {
             std::fs::read(root.join("Notes.txt")).unwrap(),
             b"local notes"
         );
-        assert!(!root.join("notes.txt").exists());
+        // On case-insensitive volumes both paths resolve to the original.
+        assert!(!std::fs::read_dir(&root)
+            .unwrap()
+            .any(|item| item.unwrap().file_name() == "notes.txt"));
     }
 
     #[test]

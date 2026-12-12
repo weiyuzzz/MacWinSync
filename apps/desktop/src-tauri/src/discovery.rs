@@ -11,8 +11,8 @@ use macwinsync_core::device::DeviceIdentity;
 use macwinsync_core::discovery::{
     addresses_changed, advertise_addresses, Discovery, DiscoveryEvent,
 };
-use macwinsync_core::protocol::{Envelope, CAP_PROBE_ONLY};
-use macwinsync_core::transport::{build_client_config, send_envelope, SYNC_PORT};
+use macwinsync_core::store::PairedDevice;
+use macwinsync_core::transport::{build_client_config, probe_round_trip, SYNC_PORT};
 use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -30,7 +30,7 @@ pub(crate) fn probe_all(state: &Arc<AppState>) {
     for peer in &peers {
         let live = lock_or_recover(&state.peer_live, "peer_live", &state.file_logger)
             .contains_key(&peer.id);
-        let reachable = live || probe_peer(state, &peer.id);
+        let reachable = live || probe_peer(state, peer);
         let prev = state
             .peer_probe
             .lock()
@@ -52,10 +52,10 @@ pub(crate) fn probe_all(state: &Arc<AppState>) {
     state.probing.store(false, Ordering::SeqCst);
 }
 
-/// Reachability check for one peer: connect with TOFU-TLS, send a
-/// hello, close. Uses the same connect path as the sender worker, so
-/// a success here means a real sync would work.
-fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
+/// Confirm that the paired device answers a Hello over pinned TLS.
+/// The short-lived probe does not establish a sync session.
+fn probe_peer(state: &Arc<AppState>, peer: &PairedDevice) -> bool {
+    let peer_id = peer.id.as_str();
     // Reasons are logged at debug level: the probe loop runs every
     // 30 s, and probe_all already logs the reachable/offline
     // transition once (warn) — a warn per attempt would re-spam the
@@ -106,22 +106,12 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
         state.push_log("debug", format!("probe {peer_id}: connect failed"));
         return false;
     };
-    // Do not advertise sync capabilities on this short-lived socket.
-    let hello = Envelope::hello_caps(
-        &state.identity.id,
-        0,
-        macwinsync_core::now_ms(),
-        CAP_PROBE_ONLY,
-    );
-    let ok = send_envelope(&mut stream, &hello).is_ok();
-    if !ok {
-        state.push_log("debug", format!("probe {peer_id}: hello send failed"));
-    } else {
-        // The peer answered here — record exactly this address as
-        // proven (Phase 1, #2), so the next dial tries it first.
-        remember_peer_addr(state, peer_id, &ok_addr);
+    if let Err(e) = probe_round_trip(&mut stream, &state.identity.id, peer_id, &peer.fingerprint) {
+        state.push_log("debug", format!("probe {peer_id}: {e}"));
+        return false;
     }
-    ok
+    remember_peer_addr(state, peer_id, &ok_addr);
+    true
 }
 
 /// Background probe loop: re-check every paired peer every 30 s, so
