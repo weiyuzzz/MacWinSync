@@ -14,7 +14,8 @@ use crate::state::ReadWrite;
 use crate::util::display_ips;
 use crate::util::same_subnet24;
 use crate::util::short_id;
-use macwinsync_core::clipboard::{decode_png, Clipboard, SystemClipboard};
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use macwinsync_core::clipboard::{decode_png, encode_png, Clipboard, SystemClipboard};
 use macwinsync_core::filesync::ConflictRecord;
 use macwinsync_core::history::{prune_expired, HistoryEntry, HistoryKind, HistorySource};
 use macwinsync_core::protocol::is_recently_active;
@@ -61,7 +62,17 @@ pub(crate) struct PairedDeviceInfo {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub(crate) struct NearbyDevice {
+    id: String,
+    name: String,
+    addresses: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
+    platform: &'static str,
+    discovery_available: bool,
+    discovered: Vec<NearbyDevice>,
     device_id: String,
     device_name: String,
     /// App version from tauri.conf.json (v0.3.3): the status window
@@ -224,15 +235,41 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
     // recording on, no expiry).
     let history_settings = state.store.load_settings().unwrap_or_default();
     let history_secret_dropped = state.history_secret_dropped.load(Ordering::Relaxed);
+    let paired = state
+        .store
+        .load_paired()
+        .map_err(|error| error.to_string())?;
+    let discovery_available =
+        lock_or_recover(&state.discovery, "discovery", &state.file_logger).is_some();
+    let mut discovered: Vec<NearbyDevice> = if discovery_available {
+        lock_or_recover(
+            &state.discovered_devices,
+            "discovered devices",
+            &state.file_logger,
+        )
+        .values()
+        .filter(|peer| {
+            !peer.addresses.is_empty() && !paired.iter().any(|device| device.id == peer.id)
+        })
+        .map(|peer| NearbyDevice {
+            id: peer.id.clone(),
+            name: peer.name.clone(),
+            addresses: peer.addresses.iter().map(ToString::to_string).collect(),
+        })
+        .collect()
+    } else {
+        Vec::new()
+    };
+    discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(Status {
+        platform: std::env::consts::OS,
+        discovery_available,
+        discovered,
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
         version,
         paused: state.is_paused(),
-        paired: state
-            .store
-            .load_paired()
-            .unwrap_or_default()
+        paired: paired
             .into_iter()
             .map(|d| {
                 let (reachable, checked_at_ms) = probes.get(&d.id).copied().unwrap_or((false, 0));
@@ -336,6 +373,65 @@ pub(crate) fn clear_logs(state: State<'_, Arc<AppState>>) {
 #[tauri::command]
 pub(crate) fn get_log_path(state: State<'_, Arc<AppState>>) -> String {
     state.file_logger.path.to_string_lossy().into_owned()
+}
+
+/// Open a user-known location in the desktop shell. IPC callers cannot supply a target.
+pub(crate) fn open_desktop_target(target: &std::ffi::OsStr) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command
+        .arg(target)
+        .spawn()
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) async fn get_sync_folder_health(app: AppHandle) -> Result<&'static str, String> {
+    let state = app.state::<Arc<AppState>>();
+    let path = lock_or_recover(&state.sync_folder, "sync folder", &state.file_logger).clone();
+    Ok(match std::fs::read_dir(path) {
+        Ok(_) => "readable",
+        Err(error) => match error.kind() {
+            std::io::ErrorKind::PermissionDenied => "permission",
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => "missing",
+            _ => "unavailable",
+        },
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn open_sync_folder(app: AppHandle) -> Result<(), String> {
+    let state = app.state::<Arc<AppState>>();
+    let path = lock_or_recover(&state.sync_folder, "sync folder", &state.file_logger).clone();
+    std::fs::read_dir(&path).map_err(|error| error.to_string())?;
+    open_desktop_target(path.as_os_str())
+}
+
+#[tauri::command]
+pub(crate) fn copy_technical_text(text: String) -> Result<(), String> {
+    let mut clipboard = SystemClipboard::new().map_err(|error| error.to_string())?;
+    clipboard.set_text(&text).map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+pub(crate) fn open_project_site() -> Result<(), String> {
+    open_desktop_target(std::ffi::OsStr::new(
+        "https://github.com/weiyuzzz/MacWinSync",
+    ))
+}
+
+#[tauri::command]
+pub(crate) fn open_log_contents(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let path = &state.file_logger.path;
+    if !state.file_logger.is_enabled() || !path.is_file() {
+        return Err("log file is unavailable".to_string());
+    }
+    open_desktop_target(path.as_os_str())
 }
 
 /// Reveal the durable log file in the OS file manager. The in-app list is
@@ -481,6 +577,57 @@ pub(crate) fn clear_history(state: State<'_, Arc<AppState>>) -> Result<(), Strin
     drop(history);
     state.push_log("info", "clipboard history cleared".to_string());
     Ok(())
+}
+
+/// Read a single local PNG. A list thumbnail uses the clipboard decoder's
+/// dimension limit and sends only the small resized image over IPC.
+#[tauri::command]
+pub(crate) async fn get_history_image(
+    app: AppHandle,
+    id: String,
+    thumbnail: Option<bool>,
+) -> Result<String, String> {
+    let state = app.state::<Arc<AppState>>();
+    let image = lock_or_recover(&state.history, "history", &state.file_logger)
+        .iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| entry.image_b64.clone())
+        .ok_or_else(|| "clipboard image is no longer available".to_string())?;
+    if !thumbnail.unwrap_or(false) {
+        return Ok(image);
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let bytes = STANDARD.decode(image).map_err(|error| error.to_string())?;
+        make_thumbnail(&bytes).map(|bytes| STANDARD.encode(bytes))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn make_thumbnail(png: &[u8]) -> Result<Vec<u8>, String> {
+    const EDGE: usize = 64;
+    let source = decode_png(png).map_err(|error| error.to_string())?;
+    let longest = source.width.max(source.height);
+    if longest <= EDGE {
+        return Ok(png.to_vec());
+    }
+    let width = (source.width * EDGE / longest).max(1);
+    let height = (source.height * EDGE / longest).max(1);
+    let mut pixels = Vec::with_capacity(width * height * 4);
+    for row in 0..height {
+        for column in 0..width {
+            let x = column * source.width / width;
+            let y = row * source.height / height;
+            let offset = (y * source.width + x) * 4;
+            pixels.extend_from_slice(&source.bytes[offset..offset + 4]);
+        }
+    }
+    encode_png(&arboard::ImageData {
+        width,
+        height,
+        bytes: pixels.into(),
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Copy a history entry back to the clipboard (v0.4). The watcher
@@ -716,21 +863,19 @@ pub(crate) fn set_sync_folder(
     apply_sync_folder(&state, path)
 }
 
-/// Pick the sync folder with the OS native folder dialog (Browse
-/// button). Cancelling leaves the folder unchanged. The blocking
-/// dialog call is fine here: Tauri commands do not run on the main
-/// thread.
+/// Pick the sync folder with the OS dialog away from the webview thread.
 #[tauri::command]
-pub(crate) fn pick_sync_folder(
-    app: AppHandle,
-    state: State<'_, Arc<AppState>>,
-) -> Result<String, String> {
+pub(crate) async fn pick_sync_folder(app: AppHandle) -> Result<String, String> {
     use tauri_plugin_dialog::{DialogExt, FilePath};
-    match app.dialog().file().blocking_pick_folder() {
+
+    let state = app.state::<Arc<AppState>>().inner().clone();
+    tauri::async_runtime::spawn_blocking(move || match app.dialog().file().blocking_pick_folder() {
         Some(FilePath::Path(path)) => apply_sync_folder(&state, path),
         Some(FilePath::Url(url)) => Err(format!("unsupported folder URL: {url}")),
         None => Err("no folder selected".to_string()),
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 /// Shared by `set_sync_folder` and `pick_sync_folder`: create the
@@ -870,4 +1015,24 @@ pub(crate) fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool)
 pub(crate) fn refresh_peer_status(state: State<'_, Arc<AppState>>) {
     let state = state.inner().clone();
     std::thread::spawn(move || probe_all(&state));
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    #[test]
+    fn history_thumbnail_keeps_aspect_ratio_and_rejects_invalid_data() {
+        let source = arboard::ImageData {
+            width: 128,
+            height: 80,
+            bytes: vec![84; 128 * 80 * 4].into(),
+        };
+        let png = encode_png(&source).unwrap();
+        let thumb = make_thumbnail(&png).unwrap();
+        let decoded = decode_png(&thumb).unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 40));
+        assert_eq!(decoded.bytes[0], 84);
+        assert!(make_thumbnail(b"not an image").is_err());
+    }
 }

@@ -202,10 +202,23 @@ fn run_discovery_events(
                         peer.id, peer.name, addr_list
                     ),
                 );
-                lock_or_recover(&state.peers, "peers", &state.file_logger).insert(peer.id, addrs);
+                lock_or_recover(&state.peers, "peers", &state.file_logger)
+                    .insert(peer.id.clone(), addrs);
+                lock_or_recover(
+                    &state.discovered_devices,
+                    "discovered devices",
+                    &state.file_logger,
+                )
+                .insert(peer.id.clone(), peer);
             }
             DiscoveryEvent::Removed(peer_id) => {
                 lock_or_recover(&state.peers, "peers", &state.file_logger).remove(&peer_id);
+                lock_or_recover(
+                    &state.discovered_devices,
+                    "discovered devices",
+                    &state.file_logger,
+                )
+                .remove(&peer_id);
             }
         }
     }
