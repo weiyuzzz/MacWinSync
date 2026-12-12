@@ -30,9 +30,11 @@
 </p>
 <p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
-## Download
+## Download (v0.6.0-beta.1)
 
-Download the installer for your computer from [the latest release](https://github.com/weiyuzzz/MacWinSync/releases/latest).
+- **v0.6.0-beta.1 (latest release):** [Desktop UI preview](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0-beta.1). The installers at this tag predate the reconnect fix on main.
+
+Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/releases/latest) for your computer below.
 
 | Platform | Installer |
 | --- | --- |

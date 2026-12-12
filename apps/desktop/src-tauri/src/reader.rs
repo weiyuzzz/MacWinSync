@@ -145,6 +145,11 @@ fn handle_sync_connection(
         state.push_log("warn", format!("bad Hello from {}; dropping", peer.id));
         return false;
     }
+    // The authenticated probe closes immediately. Publishing its socket
+    // would let the sender drain real clipboard items into a dead stream.
+    if first.is_probe_hello() {
+        return false;
+    }
     // Capability gating (A1) + activity (B4): learn the peer's
     // file-sync capability from its Hello BEFORE register_conn sends
     // our manifest, and record that the peer is alive right now.

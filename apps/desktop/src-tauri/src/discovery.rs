@@ -11,7 +11,7 @@ use macwinsync_core::device::DeviceIdentity;
 use macwinsync_core::discovery::{
     addresses_changed, advertise_addresses, Discovery, DiscoveryEvent,
 };
-use macwinsync_core::protocol::Envelope;
+use macwinsync_core::protocol::{Envelope, CAP_PROBE_ONLY};
 use macwinsync_core::transport::{build_client_config, send_envelope, SYNC_PORT};
 use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use std::net::SocketAddr;
@@ -106,10 +106,13 @@ fn probe_peer(state: &Arc<AppState>, peer_id: &str) -> bool {
         state.push_log("debug", format!("probe {peer_id}: connect failed"));
         return false;
     };
-    // Reachability only: a plain Hello with no caps, so the probed
-    // peer does not treat this probe as a file-capable connection
-    // and send a manifest into a socket about to close (review fix).
-    let hello = Envelope::hello(&state.identity.id, 0, macwinsync_core::now_ms());
+    // Do not advertise sync capabilities on this short-lived socket.
+    let hello = Envelope::hello_caps(
+        &state.identity.id,
+        0,
+        macwinsync_core::now_ms(),
+        CAP_PROBE_ONLY,
+    );
     let ok = send_envelope(&mut stream, &hello).is_ok();
     if !ok {
         state.push_log("debug", format!("probe {peer_id}: hello send failed"));

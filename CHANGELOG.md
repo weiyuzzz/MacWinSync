@@ -10,6 +10,12 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+### Fixed
+
+- Reconnect paired devices after sleep even when both sync queues are empty.
+- Keep marked reachability probes out of the sync connection pool. Update both
+  devices so each side can identify probes from the other.
+
 ## [0.6.0-beta.1] - 2026-12-10
 
 ### Added

@@ -55,6 +55,10 @@ pub const CAP_CLIPBOARD_IMAGE: u32 = 0x02;
 /// desktop's `peer_sends_heartbeat` set).
 pub const CAP_HEARTBEAT_ACK: u32 = 0x04;
 
+/// A one-shot reachability Hello. Never install this socket as a sync session.
+/// An explicit bit keeps legacy, capability-free sync clients working.
+pub const CAP_PROBE_ONLY: u32 = 0x08;
+
 /// Largest clipboard image we will send, in raw PNG bytes (v0.4).
 /// The wire frame cap is 4 MiB and base64 inflates by 4/3, so a 2 MiB
 /// PNG is ~2.8 MiB of JSON — inside the frame with room to spare. A
@@ -399,6 +403,10 @@ impl Envelope {
             page: None,
             pages: None,
         }
+    }
+
+    pub fn is_probe_hello(&self) -> bool {
+        self.msg_type == MessageType::Hello && self.caps() & CAP_PROBE_ONLY != 0
     }
 
     /// Like `hello`, but advertises capability bits (e.g. CAP_FILE_SYNC).
@@ -971,6 +979,15 @@ mod tests {
         out.extend_from_slice(&(json.len() as u32).to_be_bytes());
         out.extend_from_slice(json);
         out
+    }
+
+    #[test]
+    fn probe_hello_is_distinct_from_legacy_and_sync_handshakes() {
+        let probe = Envelope::hello_caps("peer", 0, 1, CAP_PROBE_ONLY);
+        let (decoded, _) = decode(&encode(&probe).unwrap()).unwrap().unwrap();
+        assert!(decoded.is_probe_hello());
+        assert!(!Envelope::hello("peer", 0, 1).is_probe_hello());
+        assert!(!Envelope::hello_caps("peer", 0, 1, CAP_FILE_SYNC).is_probe_hello());
     }
 
     #[test]

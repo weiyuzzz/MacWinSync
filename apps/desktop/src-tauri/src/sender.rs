@@ -415,11 +415,24 @@ pub(crate) fn spawn_sender_worker(
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             }
-            if prune_now {
+            // Reuse the periodic pairing snapshot. After sleep neither side
+            // may have traffic, and heartbeats only run on live sockets.
+            let mut idle_dials = std::collections::HashSet::new();
+            let reset_backoff = state.reset_backoff.swap(false, Ordering::SeqCst);
+            if prune_now || reset_backoff {
                 // Prune state for peers that are no longer paired.
                 let paired = state.store.load_paired().unwrap_or_default();
                 let ids: std::collections::HashSet<&str> =
                     paired.iter().map(|d| d.id.as_str()).collect();
+                for peer in &paired {
+                    if needs_idle_dial(
+                        &state.identity.id,
+                        &peer.id,
+                        state.get_conn(&peer.id).is_some(),
+                    ) {
+                        idle_dials.insert(peer.id.clone());
+                    }
+                }
                 let mut dropped = 0usize;
                 prio.retain(|id, q| {
                     if ids.contains(id.as_str()) {
@@ -576,7 +589,7 @@ pub(crate) fn spawn_sender_worker(
             // now, not after the backed-off delay. This is the same
             // flag the Phase 1a wake handler sets; the backoff state
             // it clears is now the `backoffs` map, not a fixed 5 s.
-            if state.reset_backoff.swap(false, Ordering::SeqCst) {
+            if reset_backoff {
                 backoffs.clear();
             }
             let peers = lock_or_recover(&state.peers, "peers", &state.file_logger).clone();
@@ -670,6 +683,7 @@ pub(crate) fn spawn_sender_worker(
                 .keys()
                 .chain(bulk.keys())
                 .chain(tasks.keys())
+                .chain(idle_dials.iter())
                 .cloned()
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
@@ -680,7 +694,7 @@ pub(crate) fn spawn_sender_worker(
                 let has_prio = prio.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
                 let has_bulk = bulk.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
                 let has_tasks = tasks.get(&peer_id).map(|q| !q.is_empty()).unwrap_or(false);
-                if !has_prio && !has_bulk && !has_tasks {
+                if !has_prio && !has_bulk && !has_tasks && !idle_dials.contains(&peer_id) {
                     continue;
                 }
                 if now
@@ -823,7 +837,7 @@ pub(crate) fn spawn_sender_worker(
                                     state.push_log(
                                         "warn",
                                         format!(
-                                            "clipboard to peer {} waited {wait_ms} ms in the outbox behind file traffic",
+                                            "clipboard to peer {} waited {wait_ms} ms in the outbox",
                                             short_id(&peer_id)
                                         ),
                                     );
@@ -1223,9 +1237,20 @@ fn ping_due(now: u64, last_ping_ms: u64) -> bool {
     now.saturating_sub(last_ping_ms) >= HEARTBEAT_INTERVAL_MS
 }
 
+fn needs_idle_dial(local: &str, peer: &str, connected: bool) -> bool {
+    !connected && macwinsync_core::transport::is_designated_dialer(local, peer)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_reconnect_is_one_sided_and_stops_on_connect() {
+        assert!(needs_idle_dial("cff", "430", false));
+        assert!(!needs_idle_dial("430", "cff", false));
+        assert!(!needs_idle_dial("cff", "430", true));
+    }
 
     #[test]
     fn drop_for_missed_heartbeats_only_counts_pong_capable_peers() {
