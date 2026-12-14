@@ -136,6 +136,7 @@ function context() {
       signature = null;
       render();
     },
+    input: () => dialogs.input(context()),
     add: () => dialogs.pair(context()),
     connect: peer => dialogs.pair(context(), 'connect', peer),
     detail: peer => {

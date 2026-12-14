@@ -19,6 +19,10 @@ missing (code signing). Round 2, Issue #41.
    instead of the tag is how v0.3.4 shipped without
    `NSBonjourServices` and could not connect to a Mac.
 
+## Pre-releases
+
+Use a separate branch and a matching SemVer tag such as `v0.7.0-beta.1`. Include optional release notes in `docs/releases/<tag>.md`. The workflow in the tagged commit checks the installer pair and uses `--prerelease --latest=false` for hyphenated tags. Keep the stable download link pointing at the last stable version. To retry a pre-release, run the workflow from the same tagged revision. A stable release requires a separate version change and tag after acceptance.
+
 ## What the workflow guarantees
 
 - **Least privilege.** The workflow defaults to `contents: read`.

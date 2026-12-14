@@ -2140,6 +2140,7 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "core-graphics",
  "macwinsync-core",
  "notify",
  "objc2",
@@ -2150,6 +2151,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

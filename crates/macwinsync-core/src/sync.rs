@@ -269,6 +269,29 @@ impl SyncEngine {
         })
     }
 
+    /// Large PNGs and synced-file references travel on their own stream.
+    /// Keep them out of the offline queue, but share the echo and ordering rules.
+    pub fn accept_streamed(&mut self, hash: &str, origin: &str, timestamp: u64, now: u64) -> bool {
+        if self.paused || self.seen_contains(hash, now) {
+            return false;
+        }
+        if origin == self.self_id {
+            // The new copy supersedes anything still being debounced.
+            self.pending = Pending::None;
+            self.last_sent_hash = Some(hash.to_owned());
+        } else if self.pending != Pending::None
+            || self
+                .last_applied
+                .as_ref()
+                .is_some_and(|(ts, id)| (timestamp, origin) <= (*ts, id.as_str()))
+        {
+            return false;
+        }
+        self.remember(hash, now);
+        self.last_applied = Some((timestamp, origin.into()));
+        true
+    }
+
     /// Called with an envelope received from a peer. Returns the
     /// content to write to the local clipboard, or None if it must be
     /// ignored.
@@ -363,6 +386,18 @@ impl SyncEngine {
 mod tests {
     use super::*;
     use crate::protocol::MessageType;
+
+    #[test]
+    fn streamed_clipboard_respects_newer_copy_and_pause() {
+        let mut e = engine();
+        assert!(e.accept_streamed("abc", "device-b", 10, 12));
+        assert!(!e.accept_streamed("abc", "device-a", 14, 14));
+        assert!(!e.accept_streamed("xyz", "device-b", 9, 15));
+        e.on_local_clipboard("new", 20);
+        assert!(!e.accept_streamed("xyz", "device-b", 19, 21));
+        e.pause();
+        assert!(!e.accept_streamed("xyz", "device-b", 22, 22));
+    }
 
     fn engine() -> SyncEngine {
         SyncEngine::new("device-a")

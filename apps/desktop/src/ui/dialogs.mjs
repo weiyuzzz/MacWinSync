@@ -363,5 +363,53 @@ export function createDialogs(ipc, origin) {
     } catch (error) { view.report(t('Could not load the image. ', '无法读取图片。') + String(error), true); }
   }
 
-  return { pair, detail, confirm, folder, preview, get active() { return Boolean(active); } };
+  function input(ctx) {
+    const { t, s } = ctx;
+    const mac = s.platform === 'macos';
+    const view = open(ctx, mac ? t('Allow control of this Mac', '允许控制这台 Mac') : t('Control a Mac', '控制 Mac'));
+    if (!view) return;
+    const peers = s.paired.filter(item => item.connected);
+    const device = h('select', { required: true }, peers.map(peer =>
+      h('option', { value: peer.id }, peer.name + ' · ' + peer.fingerprint.slice(0, 12))));
+    const mode = h('select', {}, mac
+      ? [h('option', { value: 'swap' }, t('Left Ctrl → Command', '左 Ctrl → Command')),
+        h('option', { value: 'native' }, t('Keep Ctrl as Control', 'Ctrl 保持为 Control'))]
+      : [h('option', { value: 'right' }, t('Right of this PC', '在本机右侧')),
+        h('option', { value: 'left' }, t('Left of this PC', '在本机左侧'))]);
+    const start = h('button', { class: 'button primary', type: 'submit' },
+      mac ? t('Allow once', '允许一次') : t('Start control', '开始控制'));
+    async function submit(event) {
+      event.preventDefault();
+      view.lock(true);
+      view.report(mac ? '' : t('Connecting to Mac…', '正在连接 Mac…'));
+      try {
+        await ipc.invoke('start_input', { id: device.value, swap: mode.value === 'swap', macLeft: mode.value === 'left' });
+        await view.finish(true);
+        await ctx.refresh();
+      } catch (error) {
+        const reason = String(error).replace(/^Error: /, '');
+        view.report(({
+          accessibility: t('In System Settings → Privacy & Security → Accessibility, enable MacWinSync, then try again.',
+            '请在系统设置 → 隐私与安全性 → 辅助功能中允许 MacWinSync，再重试。'),
+          offline: t('Reconnect both devices and resume sync.', '请重新连接两台设备并恢复同步。'),
+          not_ready: t('On the Mac, update MacWinSync and allow this PC in Devices. Then try again.',
+            '请在 Mac 上更新 MacWinSync，在“设备”中允许这台电脑控制，然后重试。'),
+        })[reason] ?? reason, true);
+      } finally { view.lock(false); if (view.dialog.isConnected && view.dialog.hasAttribute('open')) device.focus(); }
+    }
+    view.body.append(h('p', {}, mac
+      ? t('The selected PC can move the pointer, type and open apps. Start control on Windows within 60 seconds.',
+        '所选电脑可以移动鼠标、输入文字和打开应用。请在 60 秒内从 Windows 发起控制。')
+      : t('Allow this PC on the Mac first. Cross the shared edge to switch screens. Press F12 while controlling the Mac to stop.',
+        '先在 Mac 上允许这台电脑控制。移动到相邻边缘可切换屏幕。控制 Mac 时，在 Windows 按 F12 结束。')),
+      h('form', { onsubmit: submit },
+        field(mac ? t('Windows PC', 'Windows 电脑') : 'Mac', device,
+          t('Verify the name and fingerprint.', '继续前请核对设备名称和指纹。')),
+        field(mac ? t('Keyboard mapping', '键位映射') : t('Mac position', 'Mac 位置'), mode,
+          mac ? t('Right Ctrl stays Control for terminal shortcuts.', '右 Ctrl 保留为 Control，可用于终端快捷键。') : null),
+        h('div', { class: 'dialog-footer' }, button(t('Cancel', '取消'), () => view.finish()), start)));
+    device.focus();
+  }
+
+  return { pair, detail, confirm, folder, preview, input, get active() { return Boolean(active); } };
 }

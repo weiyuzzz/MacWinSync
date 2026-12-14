@@ -28,6 +28,10 @@ Approve the pairing request on the receiving device if prompted. Pair only with 
 - Use the tray menu to pause/resume sync and the status window or tray to manage startup at login.
 - Use clipboard history to restore recent local entries (up to 100). History is not shared as a database; restoring a value to the active clipboard can sync it while sync is enabled.
 
+## Beta builds only
+
+See [input sharing and extended clipboard](INPUT-SHARING.md) for the v0.7.0-beta.1 Windows-to-Mac controls, large PNG and synced-file clipboard workflow. The daily-use limits above describe v0.6.0.
+
 ## Local paths
 
 | | macOS | Windows |

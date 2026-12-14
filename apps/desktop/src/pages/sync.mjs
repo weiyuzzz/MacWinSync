@@ -74,6 +74,28 @@ export function overview(ctx) {
   ];
 }
 
+function inputSharing(ctx) {
+  const { s, t, run } = ctx;
+  if (!s.paired.length || !['macos', 'windows'].includes(s.platform)) return null;
+  const mac = s.platform === 'macos';
+  const peer = s.paired.find(item => item.id === s.input?.id);
+  const ready = !s.paused && !s.reconnecting && s.paired.some(item => item.connected);
+  const hint = !ready ? (s.paused ? t('Resume sync to share input.', '恢复同步后可共享键鼠。')
+    : t('Connect a paired device first.', '请先连接已配对的设备。'))
+    : mac ? t('Allow a Windows PC to control this Mac.', '允许一台 Windows 电脑控制这台 Mac。')
+    : t('Use this PC’s mouse and keyboard on a Mac.', '使用这台电脑的键鼠操作 Mac。');
+  const phases = {
+    waiting: mac ? t('Waiting for Windows · 60 s to connect', '等待 Windows 在 60 秒内连接') : t('Connecting…', '连接中…'),
+    ready: t('Connected · Pointer on Windows', '已连接 · 鼠标在 Windows 上'),
+    active: t('Controlling Mac · F12 on Windows to stop', '正在控制 Mac · Windows 按 F12 结束'),
+  };
+  return group(t('Mouse and keyboard', '鼠标与键盘'),
+    s.input ? row(peer?.name ?? s.input.id, phases[s.input.phase],
+      button(t('Stop sharing', '停止共享'), () => run('stop_input'), { key: 'stop-input' }))
+      : row(mac ? t('Control this Mac', '控制这台 Mac') : t('Control a Mac', '控制 Mac'), hint,
+        button(t('Set up…', '设置…'), ctx.input, { key: 'setup-input', disabled: !ready || ctx.busy })));
+}
+
 export function devices(ctx) {
   const { t, s, heading, add, detail, run, when, connect } = ctx;
   return [
@@ -90,6 +112,7 @@ export function devices(ctx) {
       }),
       !s.paired.length && empty('devices', t('No paired devices yet', '尚无配对设备'),
         t('Use a six-digit code to pair another device.', '使用六位配对码连接另一台设备。'))),
+    inputSharing(ctx),
     group(t('Nearby devices', '附近设备'),
       (s.discovered ?? []).map(peer => row(peer.name, t('Discovered on the local network', '通过局域网发现'),
         button(t('Connect', '连接'), () => connect(peer), { key: 'discover:' + peer.id }), 'screen')),

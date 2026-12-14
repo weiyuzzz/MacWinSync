@@ -10,6 +10,7 @@ export function installPreview(scenario = 'connected') {
       fingerprint: '3c'.repeat(32), live_sockets: 0, last_seen_ms: now - 3600000, checked_at_ms: now - 3500,
       last_sync_ms: now - 3600000, last_sync_kind: 'received' },
   ];
+  if (scenario === 'windows') Object.assign(peers[0], { name: 'MacBook Pro', id: 'studio-mac' });
   const nearby = [{ id: 'workstation', name: 'Office workstation', addresses: ['192.168.1.64'] }];
   if (scenario === 'offline') {
     for (const peer of peers) Object.assign(peer, { connected: false, reachable: false, live_sockets: 0 });
@@ -73,7 +74,9 @@ export function installPreview(scenario = 'connected') {
         status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name });
         status.discovered = [];
         return { accepted: true, fingerprint: 'a3'.repeat(32) };
-      case 'set_paused': status.paused = args.paused; return;
+      case 'start_input': status.input = { id: args.id, phase: status.platform === 'macos' ? 'waiting' : 'active' }; return;
+      case 'stop_input': status.input = null; return;
+      case 'set_paused': status.paused = args.paused; if (args.paused) status.input = null; return;
       case 'set_auto_start': status.auto_start = args.enabled; return args.enabled;
       case 'set_history_paused': status.history_paused = args.paused; return args.paused;
       case 'set_history_filter_secrets': status.history_filter_secrets = args.enabled; return args.enabled;

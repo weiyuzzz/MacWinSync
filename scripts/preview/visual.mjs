@@ -31,7 +31,7 @@ const server = createServer(async (req, res) => {
     }).end(body);
   } catch { res.writeHead(404).end(); }
 });
-const browser = await chromium.launch({ args: process.env.MACWINSYNC_SINGLE_PROCESS
+const browser = await chromium.launch({ executablePath: process.env.MACWINSYNC_BROWSER, args: process.env.MACWINSYNC_SINGLE_PROCESS
   ? ['--single-process', '--no-zygote', '--disable-gpu'] : [] });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const url = 'http://127.0.0.1:' + server.address().port + '/';
@@ -229,6 +229,50 @@ try {
   await setScenario('unavailable');
   await text('Connection status unavailable');
   await screenshot('14-backend-unavailable-390');
+  await setScenario('windows');
+  await nav('Devices');
+  await click('Set up…');
+  await page.getByLabel('Mac position').selectOption('left');
+  await verifyLayout('Windows input');
+  await screenshot('15-input-windows-390');
+  await click('Start control');
+  await hasCall('start_input', { id: 'studio-mac', macLeft: true });
+  await click('Stop sharing');
+  await hasCall('stop_input');
+  await page.setViewportSize({ width: 900, height: 620 });
+  await setScenario('connected');
+  await nav('Devices');
+  await click('Set up…');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await click('Set up…');
+  await screenshot('16-input-mac-900');
+  await page.evaluate(() => window.preview.fail('start_input', 'accessibility'));
+  await click('Allow once');
+  await page.getByText(/In System Settings/).waitFor();
+  await page.getByLabel('Keyboard mapping').focus();
+  await page.getByLabel('Keyboard mapping').selectOption('native');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Tab');
+  await page.keyboard.press('Enter');
+  await hasCall('start_input', { id: 'studio-win', swap: false });
+  await text('Waiting for Windows · 60 s to connect');
+  await click('Stop sharing');
+  await setScenario('offline');
+  await nav('Devices');
+  assert(await page.getByRole('button', { name: 'Set up…' }).isDisabled());
+  await setScenario('connected');
+  await nav('Settings');
+  await page.getByLabel('Appearance').selectOption('dark');
+  await page.getByLabel('Language').selectOption('zh');
+  await heading('设置');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await nav('设备');
+  await click('设置…');
+  await click('允许一次');
+  await text('等待 Windows 在 60 秒内连接');
+  await screenshot('17-input-dark-zh-600');
+  await click('停止共享');
   assert.deepEqual(errors, [], 'Browser exceptions');
   console.log('Browser UI, IPC fixture, keyboard, failure and viewport checks passed');
 } finally {

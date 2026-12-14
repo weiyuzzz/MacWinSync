@@ -21,8 +21,10 @@ jobs:
             || { echo "README Download section != $VER"; exit 1; }
           grep -q "releases/tag/v$VER" README.md \
             || { echo "README release link != $VER"; exit 1; }
-          grep -q "^- \*\*v$VER (latest release):\*\*" README.md \
-            || { echo "README latest-release bullet != $VER"; exit 1; }
+          LABEL="latest release"
+          if [[ "$VER" == *-* ]]; then LABEL="pre-release"; fi
+          grep -Fq -- "- **v$VER ($LABEL):**" README.md \
+            || { echo "README release bullet != $VER"; exit 1; }
           grep -q "^# MacWinSync — DESIGN.md (v$VER)" DESIGN.md \
             || { echo "DESIGN.md header != $VER"; exit 1; }
           grep -q "^## \[$VER\]" CHANGELOG.md \

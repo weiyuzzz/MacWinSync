@@ -1,4 +1,4 @@
-# MacWinSync — DESIGN.md (v0.6.0)
+# MacWinSync — DESIGN.md (v0.7.0-beta.1)
 
 ## Goal
 Seamless clipboard TEXT sync + LAN device pairing between macOS and Windows,
@@ -1665,3 +1665,11 @@ No wire change, no TLS change. The engine sees the same
 `ScanReport` shape from a different producer; `on_local_scan`,
 tombstones, and the #31/#32/#38 rules are untouched. A peer
 running the old build interoperates exactly as before.
+
+## Development preview — dedicated input and clipboard streams
+
+Both features open new mutually authenticated TLS 1.3 connections on the sync port. They use a probe Hello with an additional bit (0x18 for input, 0x28 for streamed clipboard). The client pins the selected certificate and verifies the returned identity and exact capability before sending content. An older peer sees a probe, replies with 0x08 and closes. These connections never enter the ordinary sync outbox.
+
+An input grant is in-memory, scoped to one peer id and fingerprint and expires after 60 seconds if unclaimed. The Mac replies with the main display width and height in points as two big-endian u16 values. Each event is one type byte and two big-endian u16 values. Wheel deltas use signed i16. The Windows foreground window uses Raw Input for relative mouse reports. A bounded queue holds 64 events. The sender coalesces adjacent absolute positions, preserves transitions, enables TCP_NODELAY, and checks the previous heartbeat response on the next 150 ms pulse. Leaving the Mac releases held state. Revocation closes the dedicated socket. The permission ends with the session.
+
+The online clipboard stream sends a 32-bit big-endian header length, a bounded JSON header and optional binary PNG chunks of at most 64 KiB. The receiver checks byte count, hash, decoded pixel budget, current connection, root generation and clipboard changes before applying. Synced file references use indexed relative paths and SHA-256 hashes. Both sides verify the on-disk contents. Larger copies skip persistence. See [preview acceptance](docs/INPUT-SHARING.md).

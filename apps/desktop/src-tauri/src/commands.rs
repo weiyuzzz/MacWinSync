@@ -70,6 +70,7 @@ pub(crate) struct NearbyDevice {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
+    input: Option<crate::input::Status>,
     platform: &'static str,
     discovery_available: bool,
     discovered: Vec<NearbyDevice>,
@@ -262,6 +263,7 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
     };
     discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(Status {
+        input: state.input.status(),
         platform: std::env::consts::OS,
         discovery_available,
         discovered,
@@ -483,6 +485,7 @@ pub(crate) fn open_log_file(state: State<'_, Arc<AppState>>) -> Result<String, S
 #[tauri::command]
 pub(crate) fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
+    state.input.stop(Some(&id));
     // Take the connection out of the map and replace its stream with a
     // dead one: dropping the original shuts the socket down.
     let live = lock_or_recover(&state.conns, "conns", &state.file_logger).remove(&id);
@@ -695,6 +698,10 @@ pub(crate) fn set_history_paused(
         .store
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
+    if paused {
+        state.input.stop(None);
+        state.streamed.cancel();
+    }
     state.push_log(
         "info",
         if paused {

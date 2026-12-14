@@ -77,6 +77,7 @@ pub(crate) fn spawn_sync_loop(
     // The watcher thread gets its own Arc clone: the closure moves
     // what it captures, and `state` is still needed below for the
     // TLS server (clippy E0382 in CI #39 otherwise).
+    let streamed = crate::streamed::worker(state.clone());
     let watcher_state = state.clone();
     std::thread::spawn(move || {
         let mut clipboard = match SystemClipboard::new() {
@@ -162,6 +163,7 @@ pub(crate) fn spawn_sync_loop(
                     }
                 }
             }
+            let startup = first_tick;
             first_tick = false;
             if !counter_changed && !rebaseline && !paused {
                 // No change — but a pending envelope's debounce may
@@ -176,6 +178,16 @@ pub(crate) fn spawn_sync_loop(
                         return;
                     }
                 }
+                continue;
+            }
+            // Never treat a Finder/Explorer selection as text or expose
+            // the local absolute paths that some apps also put on the clipboard.
+            if let Some(paths) = clipboard.files() {
+                if !startup && !rebaseline && !paused && counter_changed && last_count.is_some() {
+                    crate::streamed::files(&watcher_state, &streamed, paths);
+                }
+                last_text = None;
+                last_image = None;
                 continue;
             }
             let current_text = clipboard.get_text().ok().flatten();
@@ -232,7 +244,10 @@ pub(crate) fn spawn_sync_loop(
                 let (width, height) = (img.width as u32, img.height as u32);
                 match encode_png(img) {
                     Ok(png) => {
-                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                        if png.len() > crate::streamed::MAX_PNG
+                            || img.width.saturating_mul(img.height) as u64
+                                > macwinsync_core::clipboard::MAX_CLIPBOARD_IMAGE_PIXELS
+                        {
                             // Log once per oversized copy (the hash only
                             // changes on a new copy, so this does not
                             // spam every tick while it sits there).
@@ -241,9 +256,14 @@ pub(crate) fn spawn_sync_loop(
                                 format!(
                                     "image too large to sync ({} KB, max {} KB); stays local, text still syncs",
                                     png.len() / 1024,
-                                    MAX_CLIPBOARD_IMAGE_BYTES / 1024
+                                    crate::streamed::MAX_PNG / 1024
                                 ),
                             );
+                        } else if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                            if !startup {
+                                crate::streamed::image(&watcher_state, &streamed, png);
+                            }
+                            image_queued = true;
                         } else {
                             let hash = hash_bytes(&png);
                             if !lock_or_recover(

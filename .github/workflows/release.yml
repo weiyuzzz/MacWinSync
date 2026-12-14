@@ -208,8 +208,19 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: List assets
-        run: ls -lhR dist
+      - name: Check installer pair and tag
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          test "$TAG" = "v$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+          shopt -s nullglob
+          mac=(dist/*.dmg)
+          win=(dist/*-setup.exe)
+          [[ ${#mac[@]} == 1 && ${#win[@]} == 1 ]]
+          test -s "${mac[0]}"
+          test -s "${win[0]}"
+          ls -lh dist
 
       # Round 2, #41: one checksum file for every asset, uploaded
       # alongside them — the user verifies a download against it
@@ -249,7 +260,22 @@ jobs:
           # immutable once published. To re-cut a tag, delete the
           # release first. Uploading a genuinely new asset to an
           # existing release (a partial earlier run) still works.
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+          # Pre-releases never update the latest stable link. Refuse to
+          # add files to an existing release with a different channel.
+          if [[ "$TAG" == *-* ]]; then
+            if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+              test "$(gh release view "$TAG" --repo "$REPO" --json isPrerelease --jq .isPrerelease)" = true
+              gh release upload "$TAG" dist/* --repo "$REPO"
+            else
+              notes="$RUNNER_TEMP/preview.md"
+              if [[ -f "docs/releases/$TAG.md" ]]; then
+                cat "docs/releases/$TAG.md" > "$notes"
+              fi
+              printf '\nBuilt from %s at %s by GitHub Actions.\n' "$TAG" "$SHA" >> "$notes"
+              gh release create "$TAG" dist/* --repo "$REPO" --verify-tag \
+                --prerelease --latest=false --title "MacWinSync ${TAG#v}" --notes-file "$notes"
+            fi
+          elif gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$REPO"
           else
             gh release create "$TAG" dist/* --repo "$REPO" \

@@ -15,16 +15,19 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod auxiliary;
 mod commands;
 mod consts;
 mod dial;
 mod discovery;
+mod input;
 mod logger;
 mod pairing;
 mod reader;
 mod scanner;
 mod sender;
 mod state;
+mod streamed;
 mod util;
 mod watcher;
 
@@ -251,6 +254,8 @@ fn main() {
     let mut file_engine = FileEngine::new(sync_folder.clone());
     file_engine.set_device_name(identity.name.clone());
     let state = Arc::new(AppState {
+        input: input::Gate::default(),
+        streamed: Default::default(),
         store: store.clone(),
         identity: identity.clone(),
         engine: Mutex::new(SyncEngine::new(&identity.id)),
@@ -498,6 +503,8 @@ fn main() {
         .manage(state)
         .invoke_handler(tauri::generate_handler![
             get_status,
+            input::start_input,
+            input::stop_input,
             set_paused,
             allow_pairing,
             cancel_pairing,
@@ -651,7 +658,11 @@ fn main() {
                     state.push_log("warn", format!("could not open sync folder: {error}"));
                 }
             }
-            "quit" => app.exit(0),
+            "quit" => {
+                let state: State<'_, Arc<AppState>> = app.state();
+                state.input.stop(None);
+                app.exit(0);
+            }
             _ => {}
         })
         .run(tauri::generate_context!());

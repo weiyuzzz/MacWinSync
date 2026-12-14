@@ -147,6 +147,19 @@ fn handle_sync_connection(
     }
     // The authenticated probe closes immediately. Publishing its socket
     // would let the sender drain real clipboard items into a dead stream.
+    if first.caps() == macwinsync_core::input::INPUT_V1 {
+        crate::input::receive(state, &peer.id, &peer_fp, stream);
+        return false;
+    }
+    if first.caps() == crate::streamed::STREAM_V1 {
+        if crate::streamed::receive(state, &peer.id, stream).is_err() {
+            state.push_log(
+                "warn",
+                "Streamed clipboard unavailable or superseded".into(),
+            );
+        }
+        return false;
+    }
     if first.is_probe_hello() {
         let reply = Envelope::hello_caps(
             &state.identity.id,

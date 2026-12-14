@@ -10,6 +10,13 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [0.7.0-beta.1] - 2026-12-14
+
+### Added
+
+- Experimental Windows-to-Mac input sharing with per-session consent, optional left Ctrl to Command mapping, left/right screen placement and F12 to exit during control.
+- Streamed online clipboard for PNGs over 2 MiB through 20 MiB and up to 32 validated references to files already synced at both ends. The v1 clipboard frame stays compatible with existing releases.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

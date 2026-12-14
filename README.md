@@ -30,7 +30,9 @@
 </p>
 <p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
-## Download (v0.6.0)
+## Download (v0.7.0-beta.1)
+
+- **v0.7.0-beta.1 (pre-release):** [Test mouse and keyboard sharing](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.1). Install the beta on both computers.
 
 - **v0.6.0 (latest release):** [MacWinSync 0.6.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0). Update both devices for the new desktop UI and automatic reconnection after sleep.
 
@@ -51,6 +53,16 @@ The current installers are unsigned. Check the release's `SHA256SUMS.txt` before
 4. Copy on one computer and paste on the other, or place a file in the sync folder.
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.
+
+## Input sharing preview (v0.7.0-beta.1)
+
+Both devices need a build containing these changes. The v0.6.0 installers do not include this preview.
+
+- In **Devices → Mouse and keyboard**, allow one paired Windows PC on the Mac. Start control on Windows within 60 seconds and choose the Mac’s side. The Mac needs Accessibility permission for MacWinSync.
+- Left Ctrl maps to Command by default. Right Ctrl stays Control. Cross the adjacent edge to return to Windows. Press F12 during control, change foreground window on Windows or stop sharing from Devices.
+- Online peers can exchange PNGs up to 20 MiB and lists of up to 32 files already synced on both machines. Large images and file lists skip history and offline recovery. Files outside the sync folder remain local.
+
+The preview supports a Windows mouse and keyboard controlling the primary Mac display. [Testing notes and limitations](docs/INPUT-SHARING.md).
 
 ## Features
 

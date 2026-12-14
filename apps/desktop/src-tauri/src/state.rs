@@ -121,6 +121,8 @@ impl Write for ClosedStream {
 }
 
 pub(crate) struct AppState {
+    pub(crate) input: crate::input::Gate,
+    pub(crate) streamed: crate::streamed::Transfers,
     pub(crate) store: Store,
     pub(crate) identity: DeviceIdentity,
     pub(crate) engine: Mutex<SyncEngine>,
@@ -434,6 +436,7 @@ impl AppState {
             }
         };
         if removed {
+            self.input.stop(Some(peer_id));
             self.unmark_peer_live(peer_id);
             // Review fix (v0.3.0): capability is per-connection, not
             // per-process. A peer that reconnects as an older build
@@ -496,6 +499,8 @@ impl AppState {
     /// holds its connection lock for at most `READ_POLL_TIMEOUT`
     /// (50 ms), so the blocking take below is bounded.
     pub(crate) fn drop_all_conns(&self) {
+        self.input.stop(None);
+        self.streamed.cancel();
         let conns: Vec<(String, SharedConn)> =
             lock_or_recover(&self.conns, "conns", &self.file_logger)
                 .iter()
