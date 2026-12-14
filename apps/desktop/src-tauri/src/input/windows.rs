@@ -2,15 +2,9 @@
 //! and foreground-only Raw Input. No global keyboard or mouse hooks.
 use super::Ticket;
 use macwinsync_core::input::{mac_key, Event, Pointer};
-use std::{
-    io,
-    mem::size_of,
-    ptr::null_mut,
-    sync::{atomic::Ordering, mpsc::SyncSender},
-    time::Duration,
-};
+use std::{io, mem::size_of, ptr::null_mut, sync::atomic::Ordering, time::Duration};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{HWND, POINT, RECT},
     UI::{Input::*, WindowsAndMessaging::*},
 };
 
@@ -27,6 +21,68 @@ impl Drop for Window {
             };
             RegisterRawInputDevices(&remove, 1, size_of::<RAWINPUTDEVICE>() as u32);
             DestroyWindow(self.0);
+        }
+    }
+}
+
+// Raw Input reports relative motion but does not constrain the system
+// pointer. Only own the clip while our visible control window has focus.
+struct CursorGuard {
+    restore: POINT,
+    clip: RECT,
+}
+
+impl CursorGuard {
+    fn acquire(window: &Window) -> io::Result<Self> {
+        let mut restore = POINT::default();
+        let mut bounds = RECT::default();
+        // SAFETY: the window lives on this thread and both outputs are valid.
+        unsafe {
+            if GetCursorPos(&mut restore) == 0 || GetWindowRect(window.0, &mut bounds) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let x = (bounds.left + bounds.right) / 2;
+            let y = (bounds.top + bounds.bottom) / 2;
+            let clip = RECT {
+                left: x,
+                top: y,
+                right: x + 1,
+                bottom: y + 1,
+            };
+            if GetForegroundWindow() != window.0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            if ClipCursor(&clip) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            ShowCursor(0);
+            SetCursor(null_mut());
+            Ok(Self { restore, clip })
+        }
+    }
+
+    fn owns_clip(&self) -> bool {
+        let mut r = RECT::default();
+        // SAFETY: r is a writable RECT for this call.
+        (unsafe { GetClipCursor(&mut r) != 0 })
+            && r.left == self.clip.left
+            && r.top == self.clip.top
+            && r.right == self.clip.right
+            && r.bottom == self.clip.bottom
+    }
+}
+
+impl Drop for CursorGuard {
+    fn drop(&mut self) {
+        // SAFETY: balance ShowCursor on the acquiring thread. Never remove a
+        // replacement clip installed by a different foreground application.
+        unsafe {
+            if self.owns_clip() {
+                ClipCursor(null_mut());
+                SetCursorPos(self.restore.x, self.restore.y);
+            }
+            ShowCursor(1);
+            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
         }
     }
 }
@@ -57,7 +113,10 @@ fn foreground() -> io::Result<Window> {
         let window = Window(hwnd);
         SetForegroundWindow(hwnd);
         if GetForegroundWindow() != hwnd {
-            return Err(io::Error::other("Windows did not grant focus"));
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Windows did not grant focus",
+            ));
         }
         let mouse = RAWINPUTDEVICE {
             usUsagePage: 1,
@@ -101,11 +160,13 @@ fn key(msg: &MSG) -> u8 {
     }
 }
 
-pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::Result<()> {
-    let send = |e| {
-        tx.try_send(e)
-            .map_err(|_| io::Error::other("input backlog"))
-    };
+pub(super) fn capture(
+    t: &Ticket,
+    mut p: Pointer,
+    tx: super::send::Outbox,
+    log: impl Fn(&str),
+) -> io::Result<()> {
+    let send = |event| tx.send(event);
     // SAFETY: message processing stays on the creating thread. No input is
     // forwarded in local mode. All handles are released on every return path.
     unsafe {
@@ -116,24 +177,40 @@ pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::
         }
         let edge = if p.mac_left { 0 } else { width - 1 };
         let mut first = true;
+        let mut armed = false;
+        let mut reported_absolute = false;
         while t.valid() {
             if !first {
                 let mut pos = POINT::default();
-                if GetCursorPos(&mut pos) == 0 || pos.x != edge || !(0..height).contains(&pos.y) {
+                let visible = GetCursorPos(&mut pos) != 0 && (0..height).contains(&pos.y);
+                if visible && (2..width - 2).contains(&pos.x) {
+                    armed = true;
+                }
+                if !visible || !armed || pos.x != edge {
                     std::thread::sleep(Duration::from_millis(12));
                     continue;
                 }
                 p.x = if p.mac_left { p.width - 3 } else { 2 };
                 p.y = (i64::from(pos.y) * i64::from(p.height) / i64::from(height)) as u16;
             }
+            armed = false;
+            let window = match foreground() {
+                Err(e) if !first && e.kind() == io::ErrorKind::PermissionDenied => {
+                    log("Input on Windows: focus denied, move away from edge to retry");
+                    continue;
+                }
+                result => result?,
+            };
             first = false;
-            let window = foreground()?;
+            let mut cursor = CursorGuard::acquire(&window)?;
+            let mut crossed = false;
             let mut buttons = 0u8;
             send(Event::Enter(p.x, p.y))?;
             t.active.store(true, Ordering::Release);
+            log("Input controlling Mac");
             'active: while t.valid() {
-                if GetForegroundWindow() != window.0 {
-                    return Ok(());
+                if GetForegroundWindow() != window.0 || !cursor.owns_clip() {
+                    break;
                 }
                 let mut msg = MSG::default();
                 if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
@@ -146,11 +223,12 @@ pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::
                     );
                     continue;
                 }
-                if msg.message == WM_QUIT
-                    || msg.message == WM_CLOSE
-                    || GetForegroundWindow() != window.0
-                {
+                if msg.message == WM_QUIT || msg.message == WM_CLOSE {
+                    t.stop();
                     return Ok(());
+                }
+                if GetForegroundWindow() != window.0 {
+                    break;
                 }
                 if msg.hwnd != window.0 {
                     DispatchMessageW(&msg);
@@ -160,6 +238,8 @@ pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::
                     WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
                         let vk = key(&msg);
                         if vk == 0x7b {
+                            log("Input stopped with F12");
+                            t.stop();
                             return Ok(());
                         }
                         if mac_key(vk, true).is_some() {
@@ -174,17 +254,22 @@ pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::
                         DefWindowProcW(window.0, msg.message, msg.wParam, msg.lParam);
                         let Some(m) = mouse else { continue };
                         if m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-                            return Err(io::Error::other("Relative mouse required"));
+                            if !reported_absolute {
+                                log("Input ignored absolute pointing device");
+                                reported_absolute = true;
+                            }
+                            continue;
                         }
                         let b = m.Anonymous.Anonymous;
                         let flags = u32::from(b.usButtonFlags);
                         if m.lLastX != 0 || m.lLastY != 0 {
                             let event =
                                 p.advance(m.lLastX, m.lLastY, buttons != 0 || flags & 0x15 != 0);
-                            send(event)?;
                             if event == Event::Leave {
+                                crossed = true;
                                 break 'active;
                             }
+                            send(event)?;
                         }
                         for i in 0..3 {
                             for down in [true, false] {
@@ -212,12 +297,21 @@ pub(super) fn capture(t: &Ticket, mut p: Pointer, tx: SyncSender<Event>) -> io::
                 }
             }
             t.active.store(false, Ordering::Release);
+            if crossed {
+                cursor.restore = POINT {
+                    x: if p.mac_left { 4 } else { width - 5 },
+                    y: (i64::from(p.y) * i64::from(height) / i64::from(p.height)) as i32,
+                };
+            }
+            drop(cursor);
             drop(window);
             if t.valid() {
-                let y = (i64::from(p.y) * i64::from(height) / i64::from(p.height)) as i32;
-                if SetCursorPos(if p.mac_left { 4 } else { width - 5 }, y) == 0 {
-                    return Err(io::Error::last_os_error());
-                }
+                send(Event::Leave)?;
+                log(if crossed {
+                    "Input returned to Windows at edge"
+                } else {
+                    "Input returned to Windows: focus or cursor confinement lost"
+                });
             }
         }
     }

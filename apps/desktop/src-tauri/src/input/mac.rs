@@ -41,8 +41,8 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
     };
     let socket = stream.get_ref();
     socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_millis(750)))?;
-    socket.set_write_timeout(Some(Duration::from_millis(500)))?;
+    socket.set_read_timeout(Some(LINK_TIMEOUT))?;
+    socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     send_envelope(
         &mut stream,
         &Envelope::hello_caps(local, 0, macwinsync_core::now_ms(), INPUT_V1),
@@ -52,16 +52,28 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
     stream.flush()?;
     let mut active = false;
     let mut heartbeat = Instant::now();
-    while t.valid() && heartbeat.elapsed() < Duration::from_secs(2) {
+    while t.valid() {
         let event = Event::read(&mut stream)?;
         if !t.valid() {
             break;
         }
+        if heartbeat.elapsed() >= LINK_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "input heartbeat expired",
+            ));
+        }
         match event {
             Event::Ping => {
                 let size = CGDisplay::main().bounds().size;
-                if !allowed() || (size.width, size.height) != (screen.width, screen.height) {
-                    break;
+                if !allowed() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "Accessibility permission lost",
+                    ));
+                }
+                if (size.width, size.height) != (screen.width, screen.height) {
+                    return Err(io::Error::other("Mac display size changed"));
                 }
                 heartbeat = Instant::now();
                 stream.write_all(&[1])?;

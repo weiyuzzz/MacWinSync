@@ -436,7 +436,7 @@ impl AppState {
             }
         };
         if removed {
-            self.input.stop(Some(peer_id));
+            self.input.sync_lost(peer_id);
             self.unmark_peer_live(peer_id);
             // Review fix (v0.3.0): capability is per-connection, not
             // per-process. A peer that reconnects as an older build

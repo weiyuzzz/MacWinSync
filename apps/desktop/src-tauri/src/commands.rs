@@ -698,10 +698,6 @@ pub(crate) fn set_history_paused(
         .store
         .save_settings(&settings)
         .map_err(|e| e.to_string())?;
-    if paused {
-        state.input.stop(None);
-        state.streamed.cancel();
-    }
     state.push_log(
         "info",
         if paused {
@@ -992,6 +988,10 @@ pub(crate) fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool)
         } else {
             engine.resume();
         }
+    }
+    if paused {
+        state.input.stop(None);
+        state.streamed.cancel();
     }
     state.push_log(
         "info",

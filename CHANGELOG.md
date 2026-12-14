@@ -10,6 +10,14 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [0.7.0-beta.2] - 2026-12-14
+
+### Fixed
+
+- Confine and hide the Windows cursor during Mac control. Return control on focus loss without dropping the authenticated input connection.
+- Coalesce rapid mouse movement before queueing, tolerate delayed heartbeat replies and keep input alive across ordinary sync reconnects. Log input session transitions and failure reasons without recording keystrokes.
+- Revoke input sharing and cancel large clipboard transfers when sync is paused. Pausing clipboard history alone leaves the session running.
+
 ## [0.7.0-beta.1] - 2026-12-14
 
 ### Added

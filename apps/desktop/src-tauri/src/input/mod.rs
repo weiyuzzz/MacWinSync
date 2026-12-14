@@ -16,6 +16,11 @@ mod send;
 #[cfg(windows)]
 mod windows;
 
+// The input connection remains independent of file/clipboard traffic.
+// Multiple lost pulses are tolerated. A dead peer must release control promptly.
+#[cfg(any(windows, target_os = "macos", test))]
+const LINK_TIMEOUT: Duration = Duration::from_millis(2400);
+
 #[derive(Default)]
 pub(crate) struct Gate(Mutex<Option<Arc<Ticket>>>);
 
@@ -104,6 +109,17 @@ impl Gate {
         }
         Some(t.clone())
     }
+    /// A pending invitation requires a live sync connection. Once claimed,
+    /// the dedicated mutually authenticated stream has its own heartbeat.
+    pub(crate) fn sync_lost(&self, id: &str) {
+        let current = self.current();
+        if let Some(t) = current.as_ref() {
+            if t.id == id && !t.connected.load(Ordering::Acquire) {
+                t.stop();
+            }
+        }
+    }
+
     pub(crate) fn status(&self) -> Option<Status> {
         let current = self.current();
         let t = current.as_ref().filter(|t| t.valid())?;
@@ -171,10 +187,20 @@ pub(crate) async fn start_input(
         })?;
         ticket.connected.store(true, Ordering::Release);
         std::thread::spawn(move || {
-            let result = send::run(stream, &ticket, mac_left, windows::capture);
+            state.push_log("info", "Input link established (Windows)".into());
+            let start = Instant::now();
+            let result = send::run(stream, &ticket, mac_left, |t, p, tx| {
+                windows::capture(t, p, tx, |message| state.push_log("info", message.into()))
+            });
             ticket.stop();
             if let Err(e) = result {
-                state.push_log("warn", format!("Input ended: {e}"));
+                state.push_log(
+                    "warn",
+                    format!(
+                        "Input ended after {:.1}s: {e}",
+                        start.elapsed().as_secs_f64()
+                    ),
+                );
             }
         });
     }
@@ -191,7 +217,21 @@ pub(crate) fn receive(_state: &AppState, _id: &str, _fp: &str, _stream: TlsServe
             && mac::allowed()
             && t.attach(_stream.get_ref()).is_ok()
         {
-            let _ = mac::receive(&_state.identity.id, &t, _stream);
+            _state.push_log("info", "Input link established (Mac)".into());
+            let start = Instant::now();
+            let result = mac::receive(&_state.identity.id, &t, _stream);
+            let reason = match result {
+                _ if !t.valid() => "local stop".into(),
+                Ok(()) => "session closed".into(),
+                Err(e) => e.to_string(),
+            };
+            _state.push_log(
+                "info",
+                format!(
+                    "Input ended after {:.1}s: {reason}",
+                    start.elapsed().as_secs_f64()
+                ),
+            );
         }
         t.stop();
     }
@@ -209,6 +249,20 @@ mod tests {
         drop(slot);
         assert!(gate.status().is_none());
         assert!(gate.claim("a", "fp").is_none());
+    }
+
+    #[test]
+    fn sync_reconnect_does_not_kill_authenticated_input() {
+        let g = Gate::default();
+        let pending = g.begin("test".into(), "fp".into(), true).unwrap();
+        g.sync_lost("test");
+        assert!(!pending.valid());
+        let active = g.begin("test".into(), "fp".into(), true).unwrap();
+        g.claim("test", "fp").unwrap();
+        g.sync_lost("test");
+        assert!(active.valid());
+        g.stop(None);
+        assert!(!active.valid());
     }
 
     #[test]

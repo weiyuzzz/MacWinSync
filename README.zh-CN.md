@@ -50,12 +50,12 @@
 
 默认同步路径：macOS 为 `~/MacWinSync`，Windows 为 `~/Documents/MacWinSync`。
 
-## [v0.7.0-beta.1 键鼠共享测试版](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.1)
+## [v0.7.0-beta.2 键鼠共享测试版](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.2)
 
 两端都需要使用包含这些改动的构建。已发布的 v0.6.0 不含以下功能。
 
 - 在 Mac 的“设备 → 鼠标与键盘 → 设置”中核对电脑和指纹，选择“允许一次”。在 Windows 上于 60 秒内进入同一页面，设置 Mac 的左右位置并开始控制。Mac 需要在系统设置中授予 MacWinSync 辅助功能权限。
-- 左 Ctrl 默认映射为 Command，右 Ctrl 保留为 Control。控制 Mac 时按 F12 或切换 Windows 前台窗口会退出。移过相邻边缘可返回 Windows。两端都可以在设备页停止共享。
+- 左 Ctrl 默认映射为 Command，右 Ctrl 保留为 Control。控制 Mac 时，Windows 光标固定并隐藏。移过相邻边缘或 Windows 控制窗口失焦时，鼠标回到 Windows，连接保留。控制 Mac 时按 F12 或在任一端设备页停止共享可结束会话。
 - 同时在线时，支持最大 20 MiB 的 PNG 和最多 32 个已经同步完成的文件引用。大图与文件列表不进入历史和离线队列。同步目录外的文件留在本机。
 
 目前只支持 Windows 控制 Mac，使用两端主屏幕。需要双机实测，详见[验证清单](docs/INPUT-SHARING.md)。
