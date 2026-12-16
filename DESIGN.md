@@ -1665,3 +1665,19 @@ No wire change, no TLS change. The engine sees the same
 `ScanReport` shape from a different producer; `on_local_scan`,
 tombstones, and the #31/#32/#38 rules are untouched. A peer
 running the old build interoperates exactly as before.
+
+## v0.7.0 development · session controls and acknowledgments
+
+The tray and set_paused control a session-wide override. set_channel_paused
+accepts clipboard or files and a paused boolean. Status exposes the raw
+channel choices separately. Effective pause is the OR of the override and
+the channel flag. Restart resets all three. Clipboard resume requests a
+baseline before the watcher sends anything. Queued copies wait behind
+the pause while heartbeat messages continue. File traffic resumes through
+the existing scanner and manifest reconciliation. oversized_image_ms marks
+the latest oversized PNG for a dismissible in-app warning.
+
+After FileDone is written, track only the most recent hash per peer/path.
+Only the matching FileAck consumes that entry and increments files_saved.
+A delayed receipt for superseded content is ignored. Identical content
+retransmissions have no unique transfer ID in the current wire format.

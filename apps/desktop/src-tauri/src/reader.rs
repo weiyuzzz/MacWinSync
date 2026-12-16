@@ -291,7 +291,8 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                     let now = macwinsync_core::now_ms();
                     // File sync is ignored while paused — the 60 s
                     // manifest cycle re-drives it after resume.
-                    let file_blocked = file_envelope_blocked(&env.msg_type, state.is_paused());
+                    let file_blocked =
+                        file_envelope_blocked(&env.msg_type, state.pauses().files_paused());
                     match env.msg_type {
                         MessageType::Hello => {
                             // The peer's Hello reply on a connection we
@@ -702,14 +703,8 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                             }
                         }
                         MessageType::FileAck => {
-                            // The peer confirmed it saved a file we
-                            // sent (Round 2, #36): "sent" becomes
-                            // "saved by the peer". A duplicate or
-                            // unexpected ack is still counted, just not
-                            // awaited — `note_file_saved` returns
-                            // false for it and nothing is logged.
-                            if let Some(path) = env.path.clone() {
-                                if state.note_file_saved(&peer_id, &path) {
+                            if let (Some(path), Some(hash)) = (&env.path, &env.hash) {
+                                if state.note_file_saved(&peer_id, path, hash) {
                                     state.push_log(
                                         "info",
                                         format!("peer {} saved file {}", short_id(&peer_id), path),

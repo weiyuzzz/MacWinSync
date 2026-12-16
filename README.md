@@ -4,8 +4,8 @@
 
 <h1 align="center">MacWinSync</h1>
 
-<p align="center"><strong>Your Mac and Windows, in sync.</strong></p>
-<p align="center">Clipboard and folder sync across macOS and Windows. No cloud, no dedicated server, no account.</p>
+<p align="center"><strong>Two computers. One workflow.</strong></p>
+<p align="center">Copy text or a screenshot on Mac and paste it on Windows. Or go the other way.<br>Keep a shared folder in sync over your local network. No cloud, server setup or account.</p>
 
 <p align="center">
   <a href="https://github.com/weiyuzzz/MacWinSync/releases/latest"><img src="https://img.shields.io/github/v/release/weiyuzzz/MacWinSync?style=flat-square" alt="Release"></a>
@@ -46,9 +46,11 @@ The current installers are unsigned. Check the release's `SHA256SUMS.txt` before
 ## Quick start
 
 1. Install MacWinSync on both computers and connect them to the same local network.
-2. On one computer, open the tray menu and choose **Allow pairing for 60s** to get a six-digit code.
-3. On the other computer, open the status window, enter the first computer's IP and code, then select **Pair**. Approve pairing if prompted.
-4. Copy on one computer and paste on the other, or place a file in the sync folder.
+2. On one computer, choose **Show a pairing code** in the setup guide or **Allow pairing for 60s** in the tray.
+3. On the other computer, select the nearby device and enter its six-digit code. If discovery is unavailable, enter its IP address manually. On v0.6.0, start from **Devices → Add device**.
+4. Verify the fingerprint. Copy a short line of text and paste it into an editor on the other computer.
+
+The [v0.7.0 preview](https://github.com/weiyuzzz/MacWinSync/issues/56) adds guided setup, a sample copy and separate session controls for clipboard and folder sync. The stable download above is v0.6.0.
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.
 

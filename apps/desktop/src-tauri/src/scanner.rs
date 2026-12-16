@@ -187,7 +187,7 @@ pub(crate) fn spawn_file_scanner(state: Arc<AppState>) {
                     }
                 }
             }
-            if state.is_paused() {
+            if state.pauses().files_paused() {
                 // While paused, events are drained above and dropped
                 // — the first tick after resume scans fully instead.
                 if !changed.is_empty() {

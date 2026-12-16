@@ -31,7 +31,7 @@ const server = createServer(async (req, res) => {
     }).end(body);
   } catch { res.writeHead(404).end(); }
 });
-const browser = await chromium.launch({ args: process.env.MACWINSYNC_SINGLE_PROCESS
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: process.env.MACWINSYNC_SINGLE_PROCESS
   ? ['--single-process', '--no-zygote', '--disable-gpu'] : [] });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const url = 'http://127.0.0.1:' + server.address().port + '/';
@@ -56,7 +56,7 @@ const hasCall = (cmd, arg) => page.waitForFunction(([cmd, arg]) =>
   window.preview.calls.some(([name, args]) => name === cmd && Object.entries(arg).every(([key, value]) => args[key] === value)), [cmd, arg ?? {}]);
 const setScenario = async scenario => {
   await page.goto(url + '?fixture=' + encodeURIComponent(scenario));
-  await heading('Overview');
+  await heading(scenario === 'first-run' ? 'Connect your computers' : 'Overview');
 };
 const verifyLayout = async label => {
   const over = await page.locator('.main').evaluate(el => el.scrollWidth - el.clientWidth);
@@ -205,6 +205,40 @@ try {
   await setScenario('first-run');
   await text('No paired devices');
   await screenshot('11-first-run-light-1200');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await verifyLayout('first run');
+  await page.keyboard.press('Tab');
+  await click('Show a pairing code');
+  await text('042 691');
+  await page.keyboard.press('Escape');
+  await hasCall('cancel_pairing');
+  await click('Enter IP manually');
+  assert.equal(await page.getByRole('textbox', { name: 'IP address', exact: true }).inputValue(), '');
+  await page.keyboard.press('Escape');
+  await click('Connect');
+  assert.equal(await page.getByRole('textbox', { name: 'IP address', exact: true }).inputValue(), '192.168.1.64');
+  await page.getByLabel('Six-digit code').fill('042691');
+  await click('Pair device');
+  await click('Done');
+  await verifyLayout('first copy');
+  await screenshot('15-first-copy-600');
+  await click('Copy sample');
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^MacWinSync · /);
+  await click('Dismiss test');
+  await nav('Settings');
+  await page.getByRole('switch', { name: 'Clipboard sync' }).click();
+  await hasCall('set_channel_paused', { channel: 'clipboard', paused: true });
+  await click('Pause sync');
+  await click('Resume sync');
+  assert.equal(await page.getByRole('switch', { name: 'Clipboard sync' }).isChecked(), false);
+  assert.equal(await page.getByRole('switch', { name: 'File sync' }).isChecked(), true);
+  await page.getByRole('switch', { name: 'File sync' }).click();
+  await hasCall('set_channel_paused', { channel: 'files', paused: true });
+  await nav('Overview');
+  await text('Both channels are off. Turn them on in Settings.');
+  await setScenario('oversized');
+  await click('Dismiss');
+  await present(page.getByText(/A PNG exceeded/), false);
   await page.setViewportSize({ width: 600, height: 500 });
   await setScenario('offline');
   await text('Your paired devices are offline.');

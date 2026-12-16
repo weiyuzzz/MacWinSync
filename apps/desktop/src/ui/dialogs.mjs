@@ -174,7 +174,7 @@ export function createDialogs(ipc, origin) {
             fingerprint(ctx, result.fingerprint),
             h('div', { class: 'dialog-footer' }, button(t('Done', '完成'), async () => {
               await view.finish(true);
-              ctx.go('devices');
+              ctx.go(s?.paired.length ? 'devices' : 'overview');
             }, { kind: 'primary' })));
           void ctx.refresh();
         } catch (error) {
@@ -266,7 +266,8 @@ export function createDialogs(ipc, origin) {
       finally { view.lock(false); view.body.querySelector('button.primary')?.focus(); }
     }
 
-    if (initial === 'show') void show(false);
+    if (initial === 'generate') start('show', () => show(true));
+    else if (initial === 'show') void show(false);
     else if (initial === 'connect') connect();
     else choose();
   }
