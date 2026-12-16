@@ -10,6 +10,13 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+### v0.7.0 development · First Run
+
+- Pair from Overview using nearby devices or a manual IP and verify your first paste with a sample.
+- Pause clipboard or files separately for the current session. Global pause preserves those choices.
+- Skip clipboard reads while paused and refresh the baseline on resume. Show an in-app warning for PNGs over 2 MiB.
+- Count a save only for a matching pending peer, path and content hash. Ignore duplicate and superseded receipts.
+
 ## [0.6.0] - 2026-12-12
 
 ### Added

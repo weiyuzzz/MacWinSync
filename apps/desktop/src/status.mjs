@@ -7,7 +7,7 @@ export function peerStatus(peer, reconnecting) {
 }
 
 export function syncStatus(snapshot) {
-  if (snapshot.paused) return 'paused';
+  if (snapshot.paused || (snapshot.clipboard_paused && snapshot.files_paused)) return 'paused';
   if (snapshot.reconnecting) return 'reconnecting';
   if (!snapshot.paired.length) return 'unpaired';
   if (snapshot.paired.some(peer => peer.connected)) return snapshot.queued > 0 ? 'syncing' : 'ready';

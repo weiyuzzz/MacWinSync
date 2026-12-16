@@ -128,13 +128,14 @@ pub(crate) fn spawn_sync_loop(
             if let Some(slept) = wake_detector.tick() {
                 handle_wake(&watcher_state, slept);
             }
-            // Consume the wake re-baseline flag and the pause state
-            // up front: both need a clipboard read when set, even
-            // on a tick where the counter did not move.
+            // No clipboard reads while paused. Resume requests one fresh
+            // baseline even if pause and resume happened between ticks.
+            if watcher_state.pauses().clipboard_paused() {
+                continue;
+            }
             let rebaseline = watcher_state
                 .rebaseline_clipboard
                 .swap(false, Ordering::SeqCst);
-            let paused = watcher_state.is_paused();
             // Counter check (Phase 3, #15): when the platform
             // counter has not moved, nothing on the clipboard
             // changed — skip both reads entirely. When it moved by
@@ -163,7 +164,10 @@ pub(crate) fn spawn_sync_loop(
                 }
             }
             first_tick = false;
-            if !counter_changed && !rebaseline && !paused {
+            if rebaseline {
+                missed = 0;
+            }
+            if !counter_changed && !rebaseline {
                 // No change — but a pending envelope's debounce may
                 // have expired, so still poll the engine.
                 let env = {
@@ -184,13 +188,6 @@ pub(crate) fn spawn_sync_loop(
                 // Phase 1, #1: just woke — take the post-wake
                 // clipboard as the baseline without sending it, so
                 // pre-sleep content is not re-sent as a fresh copy.
-                last_text = current_text;
-                last_image = current_image;
-                continue;
-            }
-            if paused {
-                // While paused, track the clipboard so a copy made during
-                // the pause is not retroactively sent on resume.
                 last_text = current_text;
                 last_image = current_image;
                 continue;
@@ -233,6 +230,9 @@ pub(crate) fn spawn_sync_loop(
                 match encode_png(img) {
                     Ok(png) => {
                         if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                            watcher_state
+                                .oversized_image_ms
+                                .store(now, Ordering::Relaxed);
                             // Log once per oversized copy (the hash only
                             // changes on a new copy, so this does not
                             // spam every tick while it sits there).

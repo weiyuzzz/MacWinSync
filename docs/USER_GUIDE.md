@@ -9,15 +9,12 @@ Get the current macOS universal DMG or Windows x64 NSIS installer from [GitHub R
 
 ## Pairing
 
+1. Open both apps on the same local network. On one computer choose **Show a pairing code**. The tray also offers **Allow pairing for 60s**.
+2. On the other computer choose **Connect** next to the computer showing the code. If it is missing, use **Enter IP manually** with the address shown on the first computer.
+3. Enter the six digits before the code expires and compare the displayed fingerprints.
+4. After the first pairing, choose **Copy sample** on one computer and paste into a text editor on the other. Copying replaces your clipboard. Verify the text yourself. Repeat in reverse.
 
-
-1. Install MacWinSync on both machines and connect both to the same Wi-Fi.
-2. On machine B, tray menu → **Allow pairing for 60s** (this opens the
-   status window and shows a fresh 6-digit code — the code changes every
-   time you open the window).
-3. On machine A, open the status window (tray → Show status), enter B's
-   IP and B's 6-digit code, click **Pair**.
-4. Done. Copy text on A, paste on B — and vice versa. No further clicks.
+The guided flow is in the v0.7.0 development build. For v0.6.0 and additional devices use **Devices → Add device**.
 
 Approve the pairing request on the receiving device if prompted. Pair only with a trusted peer on a trusted network.
 
@@ -56,3 +53,9 @@ Windows screenshots (Chinese UI; private details redacted).
 This capture shows an empty local history with recording paused.
 
 ![Clipboard history](assets/clipboard.webp)
+
+## Session controls in v0.7.0
+
+In **Settings → Sync**, switch clipboard and file sync separately. The tray pause overrides both until resumed. These choices reset on app restart. Clipboard pause stops automatic capture and incoming changes. Copies already queued before pause can still arrive after resume. Wait for resume before copying again. Folder changes including deletions reconcile after resume.
+
+If a PNG exceeds 2 MiB, the app shows a warning in the window. Use the sync folder for the original. Text included with the same copy can still sync.

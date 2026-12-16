@@ -31,7 +31,8 @@ export function installPreview(scenario = 'connected') {
     device_name: scenario === 'windows' ? 'Studio PC' : 'MacBook Pro',
     platform: scenario === 'windows' ? 'windows' : 'macos', version: '0.5.0', device_id: 'local-device',
     sync_folder: scenario === 'windows' ? 'C:\\Users\\Alex\\MacWinSync' : '/Users/alex/MacWinSync', local_addresses: ['192.168.1.11'], discovered: nearby,
-    discovery_available: true, paired: scenario === 'first-run' ? [] : peers, paused: false,
+    discovery_available: true, clipboard_paused: false, files_paused: false, oversized_image_ms: scenario === 'oversized' ? now : 0,
+    paired: scenario === 'first-run' ? [] : peers, paused: false,
     reconnecting: scenario === 'reconnecting', queued: scenario === 'transferring' ? 2 : 0,
     connections: scenario === 'connected' ? 1 : 0, last_sync_ms: scenario === 'first-run' ? 0 : now - 59000,
     last_sync_kind: 'sent', file_count: scenario === 'first-run' ? 0 : 18, files_synced: 9,
@@ -73,6 +74,7 @@ export function installPreview(scenario = 'connected') {
         status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name });
         status.discovered = [];
         return { accepted: true, fingerprint: 'a3'.repeat(32) };
+      case 'set_channel_paused': status[args.channel + '_paused'] = args.paused; return;
       case 'set_paused': status.paused = args.paused; return;
       case 'set_auto_start': status.auto_start = args.enabled; return args.enabled;
       case 'set_history_paused': status.history_paused = args.paused; return args.paused;

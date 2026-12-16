@@ -24,6 +24,7 @@ mod pairing;
 mod reader;
 mod scanner;
 mod sender;
+mod session;
 mod state;
 mod util;
 mod watcher;
@@ -253,6 +254,8 @@ fn main() {
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
+        pauses: Mutex::default(),
+        oversized_image_ms: AtomicU64::new(0),
         engine: Mutex::new(SyncEngine::new(&identity.id)),
         peers: Mutex::new(HashMap::new()),
         discovered_devices: Mutex::new(HashMap::new()),
@@ -278,7 +281,7 @@ fn main() {
         file_seq: AtomicU64::new(0),
         file_tx,
         file_task_tx,
-        files_awaiting_save: Mutex::new(std::collections::HashSet::new()),
+        files_awaiting_save: Mutex::default(),
         files_sent_total: AtomicU64::new(0),
         files_saved_total: AtomicU64::new(0),
         clipboard_wait_ms: Mutex::new(HashMap::new()),
@@ -499,6 +502,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             set_paused,
+            commands::set_channel_paused,
             allow_pairing,
             cancel_pairing,
             show_pairing_code,

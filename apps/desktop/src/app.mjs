@@ -25,6 +25,8 @@ const resourceCommands = { clipboard: 'get_history', logs: 'get_logs', files: 'g
 let current = 'overview';
 let previous = 'settings';
 let snapshot;
+let offerCopyTest = false;
+let dismissedImage = 0;
 let lastError;
 let busy = false;
 let revision = 0;
@@ -137,6 +139,10 @@ function context() {
       render();
     },
     add: () => dialogs.pair(context()),
+    showCode: () => dialogs.pair(context(), 'generate'),
+    offerCopyTest,
+    finishTest() { offerCopyTest = false; render(); },
+    dismissImage() { dismissedImage = snapshot.oversized_image_ms; render(); },
     connect: peer => dialogs.pair(context(), 'connect', peer),
     detail: peer => {
       if (snapshot && !lastError) dialogs.detail(context(), peer && snapshot.paired.find(live => live.id === peer.id));
@@ -169,6 +175,10 @@ function render() {
       lastError ? t('MacWinSync will retry automatically.', 'MacWinSync 会自动重试。') : t('Checking the local sync service.', '正在检查本机同步服务。'),
       lastError && button(t('Retry', '重试'), refresh, { symbol: 'refresh' }))];
   const content = h('div', { class: 'page', 'data-page': current }, back, error, waiting,
+    ctx.s?.oversized_image_ms > dismissedImage && h('div', { role: 'status' },
+      notice(t('A PNG exceeded 2 MiB and stayed on this computer. Use the sync folder for the original.',
+        '有一张 PNG 超过 2 MiB，图片仅保留在本机。可通过同步目录传送原图。')),
+      button(t('Dismiss', '知道了'), ctx.dismissImage, { kind: 'plain' })),
     settingsBusy && notice(t('Saving settings…', '正在保存设置…'), 'info'), loadingPage || pages[current](ctx));
   const next = content.outerHTML;
   if (signature === next) return;
@@ -250,6 +260,8 @@ function refresh() {
         folder.inFlight = null;
         folder.lastRead = 0;
       }
+      if (snapshot?.paired.length === 0 && response.paired.length) offerCopyTest = true;
+      if (!response.paired.length) offerCopyTest = false;
       snapshot = response;
       lastError = undefined;
       if (wantTrayCode && !dialogs.active) {

@@ -46,3 +46,7 @@ cargo build --locked -p macwinsync-desktop --features tauri/custom-protocol
 ```
 
 原生存储回归使用独立 macOS 测试账户或隔离钥匙串。已有版本的核心加密测试会请求固定 `MacWinSync` 服务的钥匙串条目，即使测试数据目录位于临时目录。
+
+## v0.7.0 开发版
+
+Linux Chromium 隔离预览通过配对码取消、手动地址、发现设备预填、模拟配对、示例写入模拟剪贴板、独立暂停、全局恢复及超限提示关闭。截图见[首次启动](visual-tests/11-first-run-light-1200.png)、[首次复制](visual-tests/15-first-copy-600.png)和[设置](visual-tests/07-settings-light-900.png)。原生双机验收见 [ACCEPTANCE.md](../ACCEPTANCE.md) 第 7 节，尚待执行。

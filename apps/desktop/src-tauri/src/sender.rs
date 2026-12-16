@@ -763,9 +763,24 @@ pub(crate) fn spawn_sender_worker(
                 // Priority first: clipboard drains fully (bounded).
                 let mut sent_any = false;
                 for _ in 0..10 {
-                    let Some((queued_at, env)) =
-                        prio.get(&peer_id).and_then(|q| q.front()).cloned()
-                    else {
+                    let Some(queue) = prio.get(&peer_id) else {
+                        break;
+                    };
+                    // Leave queued copies in order while allowing heartbeat traffic.
+                    let index = if state.pauses().clipboard_paused() {
+                        let Some(i) = queue.iter().position(|(_, env)| {
+                            !matches!(
+                                env.msg_type,
+                                MessageType::ClipboardText | MessageType::ClipboardImage
+                            )
+                        }) else {
+                            break;
+                        };
+                        i
+                    } else {
+                        0
+                    };
+                    let Some((queued_at, env)) = queue.get(index).cloned() else {
                         break;
                     };
                     // Capability gating (v0.4): never send a clipboard
@@ -775,7 +790,7 @@ pub(crate) fn spawn_sender_worker(
                     // and retry forever. Drop it and warn once per
                     // peer; the user can still copy text to that peer.
                     if drop_image_for_peer(&env, state.peer_image_capable(&peer_id)) {
-                        prio.get_mut(&peer_id).unwrap().pop_front();
+                        prio.get_mut(&peer_id).unwrap().remove(index);
                         state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                         if state
                             .image_drop_warned
@@ -814,7 +829,7 @@ pub(crate) fn spawn_sender_worker(
                     };
                     match sent {
                         Ok(()) => {
-                            prio.get_mut(&peer_id).unwrap().pop_front();
+                            prio.get_mut(&peer_id).unwrap().remove(index);
                             state.outbox_depth.fetch_sub(1, Ordering::SeqCst);
                             backoffs.remove(&peer_id);
                             sent_any = true;
@@ -877,7 +892,7 @@ pub(crate) fn spawn_sender_worker(
                     // Review fix (v0.3.0): paused means no file sync
                     // at all — leave file envelopes queued; they go
                     // out after resume.
-                    if state.is_paused() {
+                    if state.pauses().files_paused() {
                         break;
                     }
                     // Capability gating (A1): never send a file
@@ -952,7 +967,7 @@ pub(crate) fn spawn_sender_worker(
                     // Review fix (v0.3.0): paused means no file sync
                     // at all — leave tasks queued; they go out after
                     // resume.
-                    if state.is_paused() {
+                    if state.pauses().files_paused() {
                         break;
                     }
                     let (entry, next_offset, meta_sent) =
@@ -1036,7 +1051,14 @@ pub(crate) fn spawn_sender_worker(
                         }
                         let measured_bps = state.peer_send_bps(&peer_id);
                         let (sent, frame_bytes, elapsed) = match conn.try_lock() {
-                            Ok(mut guard) => send_envelope_timed(&mut guard, &env, measured_bps),
+                            Ok(mut guard) => {
+                                let result = send_envelope_timed(&mut guard, &env, measured_bps);
+                                // Register before the reader can acquire this connection.
+                                if result.0.is_ok() {
+                                    state.note_file_sent(&peer_id, &entry.path, &entry.hash);
+                                }
+                                result
+                            }
                             Err(_) => {
                                 conn_busy = true;
                                 break;
@@ -1052,7 +1074,6 @@ pub(crate) fn spawn_sender_worker(
                                 state.note_send_sample(&peer_id, frame_bytes, elapsed);
                                 state.record_send_activity(&peer_id);
                                 budget = budget.saturating_sub(cost);
-                                state.note_file_sent(&peer_id, &entry.path);
                                 state.push_log(
                                     "info",
                                     format!(

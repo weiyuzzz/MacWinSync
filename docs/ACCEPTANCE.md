@@ -132,3 +132,17 @@ Both machines on the same LAN, both running the release build.
 | Date | Versions | Result | Notes |
 | ---- | -------- | ------ | ----- |
 |      |          |        |       |
+
+## 7. v0.7.0 First Run — pending physical devices
+
+Use a disposable folder and two clean profiles. Record OS, build SHA,
+direction and actual elapsed times. Repeat with sender and receiver reversed.
+
+- [ ] Discover the peer (target ≤5 s), pair (target ≤30 s) and paste the sample. Also check manual IP when discovery is unavailable.
+- [ ] Pause clipboard only. Transfer a file, copy while paused, resume, verify no replay and then copy fresh text.
+- [ ] Pause files only. Verify clipboard sync, change a file and verify it arrives after resume. Toggle global pause without losing channel choices.
+- [ ] Copy a PNG over 2 MiB. Confirm the warning appears and can be dismissed. Check a smaller PNG and repeat after sleep.
+- [ ] Modify one file twice, verify final content on the peer and check save counts against sent counts.
+
+| Date | Mac / Windows builds | Direction | Discovery / pairing | Result | Notes |
+| --- | --- | --- | --- | --- | --- |

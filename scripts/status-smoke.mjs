@@ -54,6 +54,13 @@ assert.equal(syncStatus({ ...s, queued: 3, paired: [{}] }), 'unknown');
 assert.equal(peerStatus(s.paired[0], false), 'online');
 assert.equal(peerStatus(s.paired[1], false), 'offline');
 
+assert.equal(syncStatus({ ...s, clipboard_paused: true, files_paused: true }), 'paused');
+assert.equal(syncStatus({ ...s, clipboard_paused: true }), 'ready');
+const first = { ...s, paired: [] };
+assert.match(content(overview({ ...ctx, s: first })), /Show a pairing code.*Office workstation.*Enter IP manually/);
+assert.match(content(overview({ ...ctx, s: { ...first, discovered: [], discovery_available: false } })),
+  /Discovery unavailable.*Enter IP manually/);
+assert.match(content(overview({ ...ctx, offerCopyTest: true })), /Copy sample/);
 const map = content(overview(ctx));
 assert.match(map, /MacBook Pro.*Studio PC.*Travel laptop.*Sync channels/);
 assert.doesNotMatch(map, /local-device|192\.168|Certificate/);
