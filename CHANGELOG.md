@@ -10,6 +10,12 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+### v0.8.0 development · Universal Copy & Paste
+
+- Send files, directories and large screenshots to a selected peer. Use the Files page shortcut or enable automatic file copies for the session.
+- Show sending and receiving progress on Overview and Files, including per-file and batch bars, byte counts and separate save confirmation.
+- Retain independent copies in Inbox. Cancel or retry a prepared batch.
+
 ### v0.7.0 development · First Run
 
 - Pair from Overview using nearby devices or a manual IP and verify your first paste with a sample.

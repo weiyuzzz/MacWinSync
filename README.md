@@ -54,6 +54,12 @@ The [v0.7.0 preview](https://github.com/weiyuzzz/MacWinSync/issues/56) adds guid
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.
 
+## File handoff preview · v0.8.0
+
+On the [development branch](https://github.com/weiyuzzz/MacWinSync/issues/57), open **Files** on both computers and select each other. Copy files in Finder or Explorer and choose **Send clipboard**. Turn on automatic sending only if you want native copies to transfer immediately. Watch the batch and individual files progress, then paste on the other computer.
+
+[Setup and limits](docs/USER_GUIDE.md#file-handoff-in-v080-development-builds) · [Progress preview](docs/ui/visual-tests/16-handoff-900.png)
+
 ## Features
 
 - **Clipboard sync** — copy text and images (PNG, up to 2 MiB) across paired devices.

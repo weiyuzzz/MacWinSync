@@ -1681,3 +1681,28 @@ After FileDone is written, track only the most recent hash per peer/path.
 Only the matching FileAck consumes that entry and increments files_saved.
 A delayed receipt for superseded content is ignored. Identical content
 retransmissions have no unique transfer ID in the current wire format.
+
+## v0.8.0 development · clipboard handoff
+
+Each authenticated Hello advertises CAP_HANDOFF (0x10). Both peers have to
+select each other in the current session. Each direction uses the existing
+paired stream. The handoff sequence number identifies a batch. Start carries
+a JSON manifest in text (relative paths, directory flags, sizes, image flag,
+SHA-256 of the concatenated payload). Chunk carries a byte offset and up to
+128 KiB encoded as base64 in data. End triggers validation and writes to a
+new UUID folder in Inbox. Saved reports successful persistence, independently
+of applying the clipboard. Rejected, Cancel, disconnect or a missing receipt
+never count as saved. Retry uses the buffered snapshot and a new sequence.
+Old peers get no new message types. This feature adds no listener.
+
+One batch is buffered in memory per direction (32 MiB, 256 entries,
+32 levels). Native file lists use arboard. An incoming batch only replaces
+an unchanged clipboard when the OS generation is available. Automatic sending
+requires an observed change after startup and excludes Inbox paths.
+The receiving side keeps saved files if native clipboard application fails.
+
+Status includes handoff byte counts and the latest active folder file per
+peer and direction. Folder counts use accepted chunks and successful writes,
+including resume offsets. Samples expire after 15 seconds without progress.
+Overview and Files request status every 250 ms during visible transfers.
+Brief transfers can complete within the normal one-second polling interval.

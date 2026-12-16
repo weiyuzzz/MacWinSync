@@ -52,6 +52,12 @@
 
 默认同步路径：macOS 为 `~/MacWinSync`，Windows 为 `~/Documents/MacWinSync`。
 
+## v0.8.0 开发版预览
+
+在两台电脑的 **文件同步** 页面互选设备。从 Finder 或资源管理器复制文件，点击 **发送剪贴板**。如需复制后直接发送，可开启 **自动发送复制的文件**。概览和文件同步页显示进度条，等对方确认保存后再粘贴。
+
+每批最多 32 MiB、256 个条目。独立收件箱中的副本需要手动清理。以上功能仅在开发分支中提供。[进度条预览](docs/ui/visual-tests/18-progress-dark-zh-600.png) · [跟踪进度](https://github.com/weiyuzzz/MacWinSync/issues/57)
+
 ## 功能
 
 - **剪贴板同步**：在已配对的设备之间同步文字与图片（PNG，最大 2 MiB）。

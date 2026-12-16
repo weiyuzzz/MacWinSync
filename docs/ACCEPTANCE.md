@@ -146,3 +146,18 @@ direction and actual elapsed times. Repeat with sender and receiver reversed.
 
 | Date | Mac / Windows builds | Direction | Discovery / pairing | Result | Notes |
 | --- | --- | --- | --- | --- | --- |
+
+## 8. v0.8.0 clipboard handoff and progress — real devices pending
+
+Repeat in both directions on a Mac and Windows PC. Record OS, SHA and results.
+
+- [ ] Pair with an older version. Existing sync works and the old peer cannot be selected for handoff.
+- [ ] Select each other. Test manual send, page shortcut and optional automatic copy. Confirm the target device only receives the selected file batch.
+- [ ] Copy multiple files, Unicode names and empty folders. Paste in Finder and Explorer. Compare hashes and repeat the same names. Delete the source and verify previous Inbox copies.
+- [ ] Send a 3–10 MiB PNG. Paste in an editor. While another transfer is active, change the receiving clipboard and verify Inbox fallback.
+- [ ] Watch both directions and per-file progress on a slow link. Verify 100% sent precedes confirmed save. Confirm progress for ordinary folder changes and resumed offsets.
+- [ ] Cancel, disconnect, retry and pause each channel. Check for partial files, echoes, incorrect receipts and progress left on screen.
+- [ ] Check >32 MiB, >256 entries and conflicting names. Verify local originals remain unchanged.
+
+| Date | Builds | Direction | Result | Notes |
+| --- | --- | --- | --- | --- |

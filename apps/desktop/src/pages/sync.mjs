@@ -1,3 +1,5 @@
+import { transferProgress } from './progress.mjs';
+import { handoff } from './handoff.mjs';
 import { peerStatus } from '../status.mjs';
 import { button, empty, group, h, notice, row, status } from '../ui/dom.mjs';
 import { icon } from '../ui/icons.mjs';
@@ -52,7 +54,7 @@ export function overview(ctx) {
   const online = s.paired.filter(peer => peer.connected).length;
   const description = {
     ready: t('Your connected devices are ready to sync.', '已连接的设备可以开始同步。'),
-    syncing: t('Sync work is queued for connected devices.', '有同步任务等待发送至已连接设备。'),
+    syncing: t('Transferring data or waiting for delivery.', '正在传输数据或等待送达。'),
     paused: s.paused ? t('Resume to restore your channel settings.', '恢复同步后将沿用各通道的原有设置。')
       : t('Both channels are off. Turn them on in Settings.', '两个通道均已关闭，可在设置中开启。'),
     unpaired: t('Pair another device to start sharing clipboard content and files.', '配对另一台设备，即可分享剪贴板和文件。'),
@@ -66,6 +68,7 @@ export function overview(ctx) {
   const channelState = canLink ? t('Connection available', '连接可用') : statusLabel(t, state);
   return [
     heading(t('Overview', '概览'), description[state], addButton),
+    transferProgress(ctx),
     ctx.offerCopyTest && group(t('3. Test your first paste', '3. 测试第一次粘贴'),
       row(t('Copy a sample, then paste it into a text editor on the other computer.', '复制示例，然后在另一台电脑的文本编辑器中粘贴。'),
         t('This replaces your clipboard. Check the text on the other screen.', '示例将覆盖当前剪贴板，请在另一台电脑上核对文字。'),
@@ -142,14 +145,16 @@ export function files(ctx) {
     unavailable: t('The sync folder could not be read. Check the drive or folder and try again.', '无法读取同步目录。请检查驱动器或目录后重试。'),
   })[ctx.folderHealth];
   return [
-    heading(t('Files', '文件同步'), t('Share changes in one folder with your paired devices.', '在已配对设备之间共享同步目录内的文件更改。'),
+    heading(t('Files', '文件同步'), t('Send a copy once or keep a folder in sync.', '通过剪贴板发送独立副本，或持续同步目录。'),
       button(t('Open folder', '打开文件夹'), openFolder, { kind: 'primary', symbol: 'files', disabled: ctx.busy })),
+    transferProgress(ctx),
+    handoff(ctx),
     issue && notice(issue, 'error'),
     group(t('Sync folder', '同步目录'),
       row(t('Folder on this device', '本机同步目录'), h('span', { class: 'mono', title: s.sync_folder }, s.sync_folder),
         button(t('Change folder…', '更换目录…'), changeFolder, { disabled: ctx.busy }), 'files'),
       row(t('Local files indexed', '已索引的本机文件'), null, h('strong', {}, count(s.file_count)))),
-    group(t('Transfers this session', '本次运行的传输'),
+    group(t('Folder transfers this session', '本次运行的目录传输'),
       row(t('Connection status', '连接状态'), null, status(statusLabel(t, s.files_paused ? 'paused' : state), s.files_paused ? 'paused' : state)),
       row(t('Files sent', '已发送文件'), t('This device finished sending the file data.', '本机已完成文件数据发送。'), h('strong', {}, count(s.files_sent))),
       row(t('Confirmed saved by peers', '对端已确认保存'), t('The receiving device acknowledged a successful save.', '接收设备已回执，确认文件保存成功。'), h('strong', {}, count(s.files_saved))),

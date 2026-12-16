@@ -19,8 +19,10 @@ mod commands;
 mod consts;
 mod dial;
 mod discovery;
+mod handoff;
 mod logger;
 mod pairing;
+mod progress;
 mod reader;
 mod scanner;
 mod sender;
@@ -254,6 +256,8 @@ fn main() {
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
+        handoff: Mutex::default(),
+        progress: Mutex::default(),
         pauses: Mutex::default(),
         oversized_image_ms: AtomicU64::new(0),
         engine: Mutex::new(SyncEngine::new(&identity.id)),
@@ -516,6 +520,10 @@ fn main() {
             get_log_path,
             open_log_file,
             open_log_contents,
+            handoff::open_inbox,
+            handoff::configure_handoff,
+            handoff::send_handoff,
+            handoff::cancel_handoff,
             open_sync_folder,
             get_sync_folder_health,
             open_project_site,

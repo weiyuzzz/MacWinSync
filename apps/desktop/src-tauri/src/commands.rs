@@ -28,6 +28,7 @@ use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PairedDeviceInfo {
+    handoff_capable: bool,
     name: String,
     /// Full device id; the UI shows the first 8 chars.
     id: String,
@@ -70,6 +71,8 @@ pub(crate) struct NearbyDevice {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
+    handoff: crate::handoff::View,
+    folder_progress: Vec<crate::progress::Transfer>,
     platform: &'static str,
     discovery_available: bool,
     discovered: Vec<NearbyDevice>,
@@ -265,7 +268,11 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
     };
     discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     let pauses = state.pauses();
+    let handoff = state.handoff.lock().unwrap().snapshot();
+    let folder_progress = state.progress.lock().unwrap().snapshot();
     Ok(Status {
+        folder_progress,
+        handoff,
         platform: std::env::consts::OS,
         discovery_available,
         discovered,
@@ -286,6 +293,7 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
                 // wait behind file traffic, for the status window.
                 let (clipboard_wait_ms, _) = state.clipboard_wait_for(&d.id);
                 PairedDeviceInfo {
+                    handoff_capable: state.handoff.lock().unwrap().supports(&d.id),
                     addresses: {
                         // IPv4 only, same-LAN-segment addresses first.
                         let mut ips: Vec<IpAddr> = peers
@@ -492,6 +500,7 @@ pub(crate) fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     // Take the connection out of the map and replace its stream with a
     // dead one: dropping the original shuts the socket down.
+    state.handoff.lock().unwrap().forget(&id);
     let live = lock_or_recover(&state.conns, "conns", &state.file_logger).remove(&id);
     if let Some(conn) = live {
         if let Ok(mut guard) = conn.lock() {
