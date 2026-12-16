@@ -30,7 +30,7 @@ Approve the pairing request on the receiving device if prompted. Pair only with 
 
 ## Beta builds only
 
-See [input sharing and extended clipboard](INPUT-SHARING.md) for the v0.7.0-beta.2 Windows-to-Mac controls, large PNG and synced-file clipboard workflow. The daily-use limits above describe v0.6.0.
+See [input sharing and extended clipboard](INPUT-SHARING.md) for the v0.7.0-beta.3 Windows-to-Mac controls, large PNG and synced-file clipboard workflow. The daily-use limits above describe v0.6.0.
 
 ## Local paths
 

@@ -8,6 +8,12 @@ use windows_sys::Win32::{
     UI::{Input::*, WindowsAndMessaging::*},
 };
 
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmAssociateContextEx(hwnd: HWND, context: *mut std::ffi::c_void, flags: u32) -> i32;
+    fn ImmGetVirtualKey(hwnd: HWND) -> u32;
+}
+
 struct Window(HWND);
 impl Drop for Window {
     fn drop(&mut self) {
@@ -87,7 +93,7 @@ impl Drop for CursorGuard {
     }
 }
 
-fn foreground() -> io::Result<Window> {
+fn foreground(t: &Ticket, edge: i32, y: i32, log: &impl Fn(&str)) -> io::Result<Window> {
     let label: Vec<_> = "MacWinSync    •    Mac    |    F12  →  Windows\0"
         .encode_utf16()
         .collect();
@@ -97,7 +103,7 @@ fn foreground() -> io::Result<Window> {
             WS_EX_TOPMOST,
             windows_sys::w!("STATIC"),
             label.as_ptr(),
-            WS_POPUP | WS_BORDER | WS_VISIBLE | 0x201, // SS_CENTER | SS_CENTERIMAGE
+            WS_POPUP | WS_BORDER | WS_VISIBLE | 0x301, // center, center image, notify
             (GetSystemMetrics(SM_CXSCREEN) - 340) / 2,
             24,
             340,
@@ -111,12 +117,80 @@ fn foreground() -> io::Result<Window> {
             return Err(io::Error::last_os_error());
         }
         let window = Window(hwnd);
+        // The temporary capture window has no text field. Leave composition
+        // to the Mac, without changing the Windows user's input source.
+        if ImmAssociateContextEx(hwnd, null_mut(), 0) == 0 {
+            log("Input: IME isolation unavailable; using virtual-key recovery");
+        }
         SetForegroundWindow(hwnd);
+        // Allow pending activation messages to settle. Never synthesize input.
+        for delay in [12, 24, 48] {
+            if GetForegroundWindow() == hwnd || !t.valid() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(delay));
+            let mut pos = POINT::default();
+            if GetCursorPos(&mut pos) == 0 || (pos.x - edge).abs() > 4 {
+                break;
+            }
+            SetForegroundWindow(hwnd);
+        }
         if GetForegroundWindow() != hwnd {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "Windows did not grant focus",
-            ));
+            log("Input on Windows: click edge prompt to activate Mac");
+            let x = (edge - 219).max(0);
+            let top = (y - 22).clamp(0, (GetSystemMetrics(SM_CYSCREEN) - 44).max(0));
+            SetWindowTextW(hwnd, windows_sys::w!("点击切换到 Mac  /  Click for Mac"));
+            SetWindowPos(hwnd, HWND_TOPMOST, x, top, 220, 44, SWP_NOACTIVATE);
+            let start = std::time::Instant::now();
+            let mut pressed = false;
+            let mut clicked = false;
+            while t.valid() && start.elapsed() < Duration::from_secs(3) {
+                let mut pos = POINT::default();
+                if GetCursorPos(&mut pos) == 0
+                    || pos.x < x
+                    || pos.x >= x + 220
+                    || pos.y < top
+                    || pos.y >= top + 44
+                {
+                    break;
+                }
+                let mut msg = MSG::default();
+                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                if msg.message == WM_QUIT
+                    || msg.message == WM_CLOSE
+                    || (msg.message == WM_KEYDOWN && msg.wParam == 0x7b)
+                {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if msg.hwnd == hwnd && msg.message == WM_LBUTTONDOWN {
+                    pressed = true;
+                }
+                if msg.hwnd == hwnd && msg.message == WM_LBUTTONUP && pressed {
+                    SetForegroundWindow(hwnd);
+                    clicked = true;
+                    break;
+                }
+                DispatchMessageW(&msg);
+            }
+            if !clicked || GetForegroundWindow() != hwnd {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            SetWindowTextW(hwnd, label.as_ptr());
+            SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                (GetSystemMetrics(SM_CXSCREEN) - 340) / 2,
+                24,
+                340,
+                44,
+                SWP_NOACTIVATE,
+            );
+        }
+        if !t.valid() {
+            return Err(io::ErrorKind::Interrupted.into());
         }
         let mouse = RAWINPUTDEVICE {
             usUsagePage: 1,
@@ -150,9 +224,57 @@ fn raw_mouse(msg: &MSG) -> Option<RAWMOUSE> {
     }
 }
 
+#[derive(Default)]
+struct ShiftTap {
+    held: std::collections::BTreeSet<u8>,
+    candidate: Option<(u8, u32)>,
+}
+
+impl ShiftTap {
+    fn update(&mut self, vk: u8, down: bool, time: u32, buttons: u8) -> bool {
+        if down {
+            if self.held.insert(vk) {
+                self.candidate =
+                    (matches!(vk, 0x10 | 0xa0 | 0xa1) && self.held.len() == 1 && buttons == 0)
+                        .then_some((vk, time));
+            }
+            false
+        } else {
+            self.held.remove(&vk);
+            self.candidate.take().is_some_and(|(key, start)| {
+                key == vk && buttons == 0 && time.wrapping_sub(start) <= 400
+            })
+        }
+    }
+}
+
+#[test]
+fn input_shift_tap() {
+    let mut s = ShiftTap::default();
+    for shift in [0x10, 0xa1] {
+        assert!(!s.update(shift, true, 0, 0));
+        assert!(s.update(shift, false, 100, 0));
+        assert!(!s.update(shift, false, 101, 0));
+        s.update(shift, true, 0, 0);
+        s.update(65, true, 40, 0);
+        s.update(65, false, 50, 0);
+        assert!(!s.update(shift, false, 70, 0));
+        s.update(shift, true, 0, 0);
+        assert!(!s.update(shift, false, 500, 0));
+        s.update(shift, true, 0, 1);
+        assert!(!s.update(shift, false, 80, 0));
+    }
+}
+
 fn key(msg: &MSG) -> u8 {
     let extended = msg.lParam & (1 << 24) != 0;
-    match msg.wParam as u8 {
+    let vk = if msg.wParam == 0xe5 && msg.message == WM_KEYDOWN {
+        // SAFETY: this is the current input message on the window's own thread.
+        unsafe { ImmGetVirtualKey(msg.hwnd) as u8 }
+    } else {
+        msg.wParam as u8
+    };
+    match vk {
         0x11 if extended => 0xa3,
         0x12 if extended => 0xa5,
         0x10 if (msg.lParam >> 16) & 255 == 0x36 => 0xa1,
@@ -194,8 +316,11 @@ pub(super) fn capture(
                 p.y = (i64::from(pos.y) * i64::from(p.height) / i64::from(height)) as u16;
             }
             armed = false;
-            let window = match foreground() {
-                Err(e) if !first && e.kind() == io::ErrorKind::PermissionDenied => {
+            let mut entry = POINT::default();
+            GetCursorPos(&mut entry);
+            let window = match foreground(t, edge, entry.y, &log) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    first = false;
                     log("Input on Windows: focus denied, move away from edge to retry");
                     continue;
                 }
@@ -205,6 +330,7 @@ pub(super) fn capture(
             let mut cursor = CursorGuard::acquire(&window)?;
             let mut crossed = false;
             let mut buttons = 0u8;
+            let mut shift = ShiftTap::default();
             send(Event::Enter(p.x, p.y))?;
             t.active.store(true, Ordering::Release);
             log("Input controlling Mac");
@@ -242,11 +368,18 @@ pub(super) fn capture(
                             t.stop();
                             return Ok(());
                         }
+                        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
+                        let tap = shift.update(vk, down, msg.time, buttons);
                         if mac_key(vk, true).is_some() {
-                            send(Event::Key(
-                                vk,
-                                matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN),
-                            ))?;
+                            send(Event::Key(vk, down))?;
+                        }
+                        if tap {
+                            // Right Control always maps to Mac Control, regardless of swap.
+                            for (key, pressed) in
+                                [(0xa3, true), (0x20, true), (0x20, false), (0xa3, false)]
+                            {
+                                send(Event::Key(key, pressed))?;
+                            }
                         }
                     }
                     WM_INPUT => {
@@ -262,6 +395,9 @@ pub(super) fn capture(
                         }
                         let b = m.Anonymous.Anonymous;
                         let flags = u32::from(b.usButtonFlags);
+                        if flags != 0 {
+                            shift.candidate = None;
+                        }
                         if m.lLastX != 0 || m.lLastY != 0 {
                             let event =
                                 p.advance(m.lLastX, m.lLastY, buttons != 0 || flags & 0x15 != 0);

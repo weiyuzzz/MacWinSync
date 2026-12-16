@@ -10,6 +10,17 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [0.7.0-beta.3] - 2026-12-16
+
+### Fixed
+
+- Isolate the Windows capture window from local IME composition and recover original virtual keys when possible.
+- Retry focus briefly at the shared edge and offer a three-second click prompt if Windows declines activation.
+
+### Added
+
+- Tap either Shift key within 400 ms to send Control + Space to macOS. Shift combinations and long presses do not trigger this shortcut.
+
 ## [0.7.0-beta.2] - 2026-12-14
 
 ### Fixed

@@ -50,7 +50,7 @@
 
 默认同步路径：macOS 为 `~/MacWinSync`，Windows 为 `~/Documents/MacWinSync`。
 
-## [v0.7.0-beta.2 键鼠共享测试版](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.2)
+## [v0.7.0-beta.3 键鼠共享测试版](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.3)
 
 两端都需要使用包含这些改动的构建。已发布的 v0.6.0 不含以下功能。
 
