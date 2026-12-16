@@ -198,7 +198,10 @@ fn handle_sync_connection(
             &state.identity.id,
             0,
             macwinsync_core::now_ms(),
-            CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
+            CAP_FILE_SYNC
+                | CAP_CLIPBOARD_IMAGE
+                | CAP_HEARTBEAT_ACK
+                | macwinsync_core::protocol::CAP_HANDOFF,
         );
         if let Ok(mut guard) = shared.lock() {
             // Timed write (Phase 2, #9): a Hello is a tiny frame, so
@@ -222,6 +225,7 @@ fn handle_sync_connection(
 pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: SharedConn) {
     std::thread::spawn(move || {
         // Whether the once-per-connection Unknown-type warning fired.
+        let mut handoff = crate::handoff::Receiver::default();
         let mut unknown_warned = false;
         let mut clipboard = match SystemClipboard::new() {
             Ok(c) => c,
@@ -294,6 +298,22 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                     let file_blocked =
                         file_envelope_blocked(&env.msg_type, state.pauses().files_paused());
                     match env.msg_type {
+                        MessageType::HandoffStart
+                        | MessageType::HandoffChunk
+                        | MessageType::HandoffEnd
+                        | MessageType::HandoffSaved
+                        | MessageType::HandoffRejected
+                        | MessageType::HandoffCancel => {
+                            if let Some(reply) =
+                                handoff.handle(&state, &peer_id, &env, &mut clipboard)
+                            {
+                                let mut guard =
+                                    lock_or_recover(&conn, "connection", &state.file_logger);
+                                if send_envelope_timed(&mut guard, &reply, None).0.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                         MessageType::Hello => {
                             // The peer's Hello reply on a connection we
                             // dialled (v0.4, review B1): this is how
@@ -480,6 +500,12 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                 .on_remote_meta(&peer_id, &entry)
                                 {
                                     MetaDecision::Start { resume_from } if resume_from > 0 => {
+                                        state.progress.lock().unwrap().record(
+                                            &peer_id,
+                                            true,
+                                            &entry,
+                                            resume_from,
+                                        );
                                         state.push_log(
                                             "info",
                                             format!(
@@ -489,6 +515,11 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                         );
                                     }
                                     MetaDecision::Start { .. } => {
+                                        state
+                                            .progress
+                                            .lock()
+                                            .unwrap()
+                                            .record(&peer_id, true, &entry, 0);
                                         state.push_log(
                                             "info",
                                             format!("receiving file {}", entry.path),
@@ -515,6 +546,17 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                             "info",
                                             format!("file transfer aborted: {path}"),
                                         );
+                                        state
+                                            .progress
+                                            .lock()
+                                            .unwrap()
+                                            .finish(&peer_id, true, &path);
+                                    } else {
+                                        state.progress.lock().unwrap().advance(
+                                            &peer_id,
+                                            &path,
+                                            offset.saturating_add(bytes.len() as u64),
+                                        );
                                     }
                                 }
                             }
@@ -529,6 +571,11 @@ pub(crate) fn spawn_conn_reader(state: Arc<AppState>, peer_id: String, conn: Sha
                                     hash,
                                     mtime_ms: mtime,
                                 };
+                                state
+                                    .progress
+                                    .lock()
+                                    .unwrap()
+                                    .finish(&peer_id, true, &entry.path);
                                 let decision = state
                                     .file_engine
                                     .lock()

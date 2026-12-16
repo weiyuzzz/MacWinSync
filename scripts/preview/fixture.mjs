@@ -3,7 +3,7 @@ export function installPreview(scenario = 'connected') {
   if (typeof location !== 'undefined') scenario = new URLSearchParams(location.search).get('fixture') ?? scenario;
   const now = Date.now();
   const peers = [
-    { id: 'studio-win', name: 'Studio PC', connected: true, reachable: true, addresses: ['192.168.1.42'],
+    { id: 'studio-win', handoff_capable: true, name: 'Studio PC', connected: true, reachable: true, addresses: ['192.168.1.42'],
       fingerprint: '8b'.repeat(32), live_sockets: 1, last_seen_ms: now - 5000, checked_at_ms: now - 3500,
       last_sync_ms: now - 59000, last_sync_kind: 'sent', clipboard_wait_ms: 14 },
     { id: 'travel-pc', name: 'Travel laptop', connected: false, reachable: false, addresses: ['192.168.1.19'],
@@ -31,6 +31,7 @@ export function installPreview(scenario = 'connected') {
     device_name: scenario === 'windows' ? 'Studio PC' : 'MacBook Pro',
     platform: scenario === 'windows' ? 'windows' : 'macos', version: '0.5.0', device_id: 'local-device',
     sync_folder: scenario === 'windows' ? 'C:\\Users\\Alex\\MacWinSync' : '/Users/alex/MacWinSync', local_addresses: ['192.168.1.11'], discovered: nearby,
+    handoff: { peer: '', automatic: false, phase: '', items: [], done: 0, received: '', error: '' },
     discovery_available: true, clipboard_paused: false, files_paused: false, oversized_image_ms: scenario === 'oversized' ? now : 0,
     paired: scenario === 'first-run' ? [] : peers, paused: false,
     reconnecting: scenario === 'reconnecting', queued: scenario === 'transferring' ? 2 : 0,
@@ -74,6 +75,11 @@ export function installPreview(scenario = 'connected') {
         status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name });
         status.discovered = [];
         return { accepted: true, fingerprint: 'a3'.repeat(32) };
+      case 'configure_handoff': Object.assign(status.handoff, args, { items: [], phase: '', done: 0 }); return;
+      case 'send_handoff': Object.assign(status.handoff, { phase: 'sending', done: 6 * 1048576,
+        items: [{ name: 'Design.png', directory: false, size: 4 * 1048576 }, { name: 'Walkthrough.mp4', directory: false, size: 8 * 1048576 }] }); return;
+      case 'open_inbox': return;
+      case 'cancel_handoff': status.handoff.phase = 'cancelled'; return;
       case 'set_channel_paused': status[args.channel + '_paused'] = args.paused; return;
       case 'set_paused': status.paused = args.paused; return;
       case 'set_auto_start': status.auto_start = args.enabled; return args.enabled;

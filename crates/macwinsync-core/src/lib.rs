@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod device;
 pub mod discovery;
 pub mod filesync;
+pub mod handoff;
 pub mod history;
 pub mod protected;
 pub mod protocol;

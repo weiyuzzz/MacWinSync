@@ -1,6 +1,7 @@
+import { canSend } from './pages/handoff.mjs';
 import { connectIpc } from './ipc.mjs';
 import { applyPreferences, preferences, savePreference } from './preferences.mjs';
-import { syncStatus } from './status.mjs';
+import { syncStatus, transferring } from './status.mjs';
 import { overview, devices, files } from './pages/sync.mjs';
 import { clipboard, logs } from './pages/library.mjs';
 import { about, privacy, settings } from './pages/settings.mjs';
@@ -313,8 +314,15 @@ async function run(command, args = {}, feedback) {
 
 systemTheme.addEventListener('change', () => applyPreferences(systemTheme));
 document.addEventListener('keydown', event => {
-  if (dialogs.active || event.isComposing || event.altKey || event.shiftKey) return;
+  if (dialogs.active || event.isComposing || event.altKey) return;
   const command = snapshot?.platform === 'macos' ? event.metaKey : event.ctrlKey;
+  if (event.shiftKey) {
+    if (command && current === 'files' && !lastError && event.key.toLowerCase() === 's' && canSend(snapshot)) {
+      event.preventDefault();
+      if (!event.repeat) void run('send_handoff', { retry: false });
+    }
+    return;
+  }
   if (command && event.key.toLowerCase() === 'f' && ['clipboard', 'logs'].includes(current)) {
     event.preventDefault();
     main.querySelector('input[type="search"]')?.focus();
@@ -329,6 +337,7 @@ render();
 async function poll() {
   await refresh();
   void refreshResource();
-  setTimeout(poll, document.hidden ? 3500 : 1000);
+  const live = !lastError && ['overview', 'files'].includes(current) && transferring(snapshot);
+  setTimeout(poll, document.hidden ? 3500 : live ? 250 : 1000);
 }
 void poll();

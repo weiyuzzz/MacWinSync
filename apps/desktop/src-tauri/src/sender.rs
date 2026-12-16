@@ -1055,6 +1055,11 @@ pub(crate) fn spawn_sender_worker(
                                 let result = send_envelope_timed(&mut guard, &env, measured_bps);
                                 // Register before the reader can acquire this connection.
                                 if result.0.is_ok() {
+                                    state.progress.lock().unwrap().finish(
+                                        &peer_id,
+                                        false,
+                                        &entry.path,
+                                    );
                                     state.note_file_sent(&peer_id, &entry.path, &entry.hash);
                                 }
                                 result
@@ -1151,6 +1156,12 @@ pub(crate) fn spawn_sender_worker(
                             bulk_pending = true;
                             if let Some(t) = tasks.get_mut(&peer_id).and_then(|q| q.front_mut()) {
                                 t.next_offset += chunk.len() as u64;
+                                state.progress.lock().unwrap().record(
+                                    &peer_id,
+                                    false,
+                                    &entry,
+                                    t.next_offset,
+                                );
                             }
                         }
                         Err(_) => {

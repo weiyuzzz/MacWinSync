@@ -121,6 +121,18 @@ pub struct SystemClipboard {
 }
 
 impl SystemClipboard {
+    pub fn files(&mut self) -> Option<Vec<std::path::PathBuf>> {
+        self.inner
+            .get()
+            .file_list()
+            .ok()
+            .filter(|paths| !paths.is_empty())
+    }
+
+    pub fn set_files(&mut self, paths: &[std::path::PathBuf]) -> bool {
+        self.inner.set().file_list(paths).is_ok()
+    }
+
     pub fn new() -> Result<Self> {
         arboard::Clipboard::new()
             .map(|inner| Self { inner })

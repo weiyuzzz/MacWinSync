@@ -146,11 +146,13 @@ pub(crate) fn spawn_sync_loop(
             // above and the first read is still counted — only the
             // skip is disabled there (see `first_tick`).
             let mut missed: u64 = 0;
+            let mut confirmed_change = false;
             let mut counter_changed = true;
             if let Some(prev) = last_count {
                 match clipboard.change_count() {
                     Ok(Some(cur)) if cur == prev && !first_tick => counter_changed = false,
                     Ok(Some(cur)) => {
+                        confirmed_change = cur != prev;
                         missed = missed_clipboard_changes(prev, cur);
                         last_count = Some(cur);
                     }
@@ -163,6 +165,7 @@ pub(crate) fn spawn_sync_loop(
                     }
                 }
             }
+            let fresh_copy = !first_tick && !rebaseline && confirmed_change;
             first_tick = false;
             if rebaseline {
                 missed = 0;
@@ -178,6 +181,18 @@ pub(crate) fn spawn_sync_loop(
                 if let Some(env) = env {
                     if !send_envelope(env) {
                         return;
+                    }
+                }
+                continue;
+            }
+            if let Some(paths) = clipboard.files() {
+                last_image = None;
+                last_text = None;
+                if fresh_copy && watcher_state.handoff.lock().unwrap().automatic() {
+                    if let Err(e) =
+                        crate::handoff::launch(&watcher_state, crate::handoff::Source::Files(paths))
+                    {
+                        watcher_state.push_log("warn", format!("File handoff skipped: {e}"));
                     }
                 }
                 continue;
@@ -229,7 +244,18 @@ pub(crate) fn spawn_sync_loop(
                 let (width, height) = (img.width as u32, img.height as u32);
                 match encode_png(img) {
                     Ok(png) => {
-                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES
+                            && fresh_copy
+                            && watcher_state.handoff.lock().unwrap().automatic()
+                            && png.len() <= macwinsync_core::handoff::LIMIT
+                            && crate::handoff::launch(
+                                &watcher_state,
+                                crate::handoff::Source::Png(png.clone()),
+                            )
+                            .is_ok()
+                        {
+                            image_queued = true;
+                        } else if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
                             watcher_state
                                 .oversized_image_ms
                                 .store(now, Ordering::Relaxed);

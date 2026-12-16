@@ -75,6 +75,43 @@ try {
   await page.goto(url);
   await text('Sync ready');
   await screenshot('01-overview-light-900');
+  await nav('Files');
+  await page.getByLabel('Handoff device').selectOption('studio-win');
+  await page.getByRole('switch', { name: 'Send copied files automatically' }).click();
+  await hasCall('configure_handoff', { peer: 'studio-win', automatic: true });
+  await page.keyboard.press('Meta+Shift+s');
+  await text('25%');
+  await text('50%');
+  assert.equal(await page.getByRole('progressbar', { name: 'Walkthrough.mp4' }).evaluate(el => el.position), 0.25);
+  await screenshot('16-handoff-900');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await verifyLayout('handoff progress');
+  await page.setViewportSize({ width: 900, height: 620 });
+  await click('Cancel transfer');
+  await click('Retry batch');
+  await hasCall('send_handoff', { retry: true });
+  await page.evaluate(() => { window.preview.status.handoff.phase = 'sent'; window.preview.status.handoff.done = 12 * 1048576; });
+  await text('Sent · awaiting save confirmation');
+  await page.evaluate(() => { window.preview.status.handoff.phase = 'saved'; });
+  await text('Saved in the other computer’s inbox');
+  await page.evaluate(() => {
+    const s = window.preview.status;
+    Object.assign(s.handoff, { phase: '', items: [], incoming_active: true,
+      incoming: [{ name: 'Preview.png', size: 8388608 }], incoming_done: 5242880 });
+    s.folder_progress = [{ path: 'Projects/Render.mov', peer: 'studio-win', receiving: false, done: 1048576, total: 4194304 }];
+  });
+  await text('Receiving from Studio PC');
+  await text('Sending to Studio PC · Projects/Render.mov');
+  await nav('Overview');
+  await text('Receiving from Studio PC');
+  await text('Syncing');
+  await screenshot('17-incoming-900');
+  await page.evaluate(() => { window.preview.status.handoff.incoming_active = false; window.preview.status.folder_progress = []; });
+  await nav('Files');
+  await click('Open Inbox');
+  await hasCall('open_inbox');
+  await page.getByLabel('Handoff device').selectOption('');
+  await nav('Overview');
   await page.evaluate(() => window.preview.emit('macwinsync:pairing-code'));
   await text('Pairing code is inactive');
   await page.keyboard.press('Escape');
@@ -196,6 +233,13 @@ try {
   await nav('概览');
   await verifyLayout('Chinese overview');
   await screenshot('10-overview-dark-zh-600');
+  await page.evaluate(() => { window.preview.status.folder_progress = [
+    { path: '设计/演示视频.mp4', peer: 'workstation', receiving: true, done: 6 * 1048576, total: 8 * 1048576 }
+  ]; });
+  await text('75%');
+  await verifyLayout('Chinese progress');
+  await screenshot('18-progress-dark-zh-600');
+  await page.evaluate(() => { window.preview.status.folder_progress = []; });
   for (const label of ['设备', '文件同步', '剪贴板', '设置']) { await nav(label); await verifyLayout(label); }
   await page.getByLabel('语言').selectOption('en');
   await heading('Settings');

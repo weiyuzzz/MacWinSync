@@ -124,6 +124,8 @@ pub(crate) struct AppState {
     pub(crate) store: Store,
     pub(crate) identity: DeviceIdentity,
     pub(crate) engine: Mutex<SyncEngine>,
+    pub(crate) progress: Mutex<crate::progress::Progress>,
+    pub(crate) handoff: Mutex<crate::handoff::Session>,
     pub(crate) pauses: Mutex<crate::session::Pauses>,
     pub(crate) oversized_image_ms: AtomicU64,
     /// peer id -> all known socket addresses, IPv4 first (finding 6)
@@ -435,6 +437,8 @@ impl AppState {
             }
         };
         if removed {
+            self.progress.lock().unwrap().forget(peer_id);
+            self.handoff.lock().unwrap().disconnected(peer_id);
             self.unmark_peer_live(peer_id);
             // Review fix (v0.3.0): capability is per-connection, not
             // per-process. A peer that reconnects as an older build
@@ -643,6 +647,7 @@ impl AppState {
     /// liveness signal.
     pub(crate) fn note_peer_hello(&self, peer_id: &str, env: &Envelope) {
         let caps = env.caps();
+        self.handoff.lock().unwrap().hello(peer_id, caps);
         self.peer_file_caps
             .lock()
             .unwrap()
