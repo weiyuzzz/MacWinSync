@@ -1706,3 +1706,7 @@ peer and direction. Folder counts use accepted chunks and successful writes,
 including resume offsets. Samples expire after 15 seconds without progress.
 Overview and Files request status every 250 ms during visible transfers.
 Brief transfers can complete within the normal one-second polling interval.
+
+## Developer workflow · v0.9.0
+
+Directory mappings live in path-mappings.json and are applied only on explicit conversion. The desktop owns peer selection and pause checks. A session-only mutual TLS endpoint on loopback accepts mws commands from the same user via cli-session.json. See [developer workflow](docs/DEVELOPER_WORKFLOW.md).

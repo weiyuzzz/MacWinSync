@@ -10,6 +10,10 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+### v0.9.0 development · Developer workflow
+
+- Preview local path mappings on demand, search handoffs and target a selected device from the opt-in [mws CLI](docs/DEVELOPER_WORKFLOW.md).
+
 ### v0.8.0 development · Universal Copy & Paste
 
 - Send files, directories and large screenshots to a selected peer. Use the Files page shortcut or enable automatic file copies for the session.

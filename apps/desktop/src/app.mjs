@@ -139,6 +139,9 @@ function context() {
       signature = null;
       render();
     },
+    panel: () => dialogs.panel(context()),
+    mappings: () => dialogs.mappings(context()),
+    pathPreview: () => dialogs.pathPreview(context()),
     add: () => dialogs.pair(context()),
     showCode: () => dialogs.pair(context(), 'generate'),
     offerCopyTest,
@@ -316,6 +319,18 @@ systemTheme.addEventListener('change', () => applyPreferences(systemTheme));
 document.addEventListener('keydown', event => {
   if (dialogs.active || event.isComposing || event.altKey) return;
   const command = snapshot?.platform === 'macos' ? event.metaKey : event.ctrlKey;
+  if (command && !lastError && snapshot && !event.repeat) {
+    if (event.shiftKey && event.key.toLowerCase() === 'p') {
+      event.preventDefault();
+      dialogs.pathPreview(context());
+      return;
+    }
+    if (!event.shiftKey && event.key.toLowerCase() === 'k') {
+      event.preventDefault();
+      dialogs.panel(context());
+      return;
+    }
+  }
   if (event.shiftKey) {
     if (command && current === 'files' && !lastError && event.key.toLowerCase() === 's' && canSend(snapshot)) {
       event.preventDefault();

@@ -88,6 +88,7 @@ export function overview(ctx) {
         ? button(t('Sync settings', '同步设置'), () => go('settings'))
         : button(s.paused ? t('Resume sync', '恢复同步') : t('Pause sync', '暂停同步'), toggle,
           { symbol: s.paused ? 'play' : 'pause', disabled: ctx.busy }),
+      button(t('Handoff panel', '接力面板'), ctx.panel, { symbol: 'search' }),
       button(t('Open sync folder', '打开同步文件夹'), openFolder, { symbol: 'files', disabled: ctx.busy })),
     s.clipboard_dropped > 0 && notice(t('Some clipboard updates were dropped while a device was offline. Details are in Clipboard.',
       '设备离线时有部分剪贴板更新被丢弃，可在剪贴板页面查看。')),

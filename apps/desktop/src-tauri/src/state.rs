@@ -125,6 +125,7 @@ pub(crate) struct AppState {
     pub(crate) identity: DeviceIdentity,
     pub(crate) engine: Mutex<SyncEngine>,
     pub(crate) progress: Mutex<crate::progress::Progress>,
+    pub(crate) cli: Mutex<Option<macwinsync_core::cli::Server>>,
     pub(crate) handoff: Mutex<crate::handoff::Session>,
     pub(crate) pauses: Mutex<crate::session::Pauses>,
     pub(crate) oversized_image_ms: AtomicU64,

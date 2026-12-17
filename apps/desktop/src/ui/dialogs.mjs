@@ -1,3 +1,4 @@
+import { developerDialogs } from './developer.mjs';
 import { peerStatus } from '../status.mjs';
 import { platformName, statusLabel } from '../pages/sync.mjs';
 import { button, copyButton, field, h, notice, row } from './dom.mjs';
@@ -364,5 +365,5 @@ export function createDialogs(ipc, origin) {
     } catch (error) { view.report(t('Could not load the image. ', '无法读取图片。') + String(error), true); }
   }
 
-  return { pair, detail, confirm, folder, preview, get active() { return Boolean(active); } };
+  return { ...developerDialogs(open, ipc), pair, detail, confirm, folder, preview, get active() { return Boolean(active); } };
 }

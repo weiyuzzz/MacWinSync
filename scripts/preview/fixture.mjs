@@ -27,7 +27,9 @@ export function installPreview(scenario = 'connected') {
     { id: 'image-1', preview: 'Image · 240×140', ts_ms: now - 4000000, kind: 'image', size_kb: 12, source: 'local' },
     { id: 'text-3', preview: 'Meeting notes: move test assets to the shared folder', ts_ms: now - 92000000, kind: 'text', size_kb: 1, source: 'remote' },
   ];
+  let mappings = [];
   const status = {
+    cli_enabled: false,
     device_name: scenario === 'windows' ? 'Studio PC' : 'MacBook Pro',
     platform: scenario === 'windows' ? 'windows' : 'macos', version: '0.5.0', device_id: 'local-device',
     sync_folder: scenario === 'windows' ? 'C:\\Users\\Alex\\MacWinSync' : '/Users/alex/MacWinSync', local_addresses: ['192.168.1.11'], discovered: nearby,
@@ -61,6 +63,12 @@ export function installPreview(scenario = 'connected') {
         if (scenario === 'unavailable') throw new Error('Backend unavailable');
         status.pairing_seconds_left = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));
         return structuredClone(status);
+      case 'get_mappings': return structuredClone(mappings);
+      case 'save_mappings': mappings = structuredClone(args.maps); return;
+      case 'read_path':
+        if (!mappings.length) throw new Error('No matching path mapping');
+        return mappings[0].mac + '/设计 稿.png';
+      case 'set_cli_enabled': status.cli_enabled = args.enabled; return;
       case 'get_history': return structuredClone(clipped);
       case 'get_logs': return structuredClone(events);
       case 'get_log_path': return '/Users/alex/Library/Logs/MacWinSync/macwinsync.log';

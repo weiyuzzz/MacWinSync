@@ -71,6 +71,7 @@ pub(crate) struct NearbyDevice {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
+    cli_enabled: bool,
     handoff: crate::handoff::View,
     folder_progress: Vec<crate::progress::Transfer>,
     platform: &'static str,
@@ -270,7 +271,9 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
     let pauses = state.pauses();
     let handoff = state.handoff.lock().unwrap().snapshot();
     let folder_progress = state.progress.lock().unwrap().snapshot();
+    let cli_enabled = state.cli.lock().unwrap().is_some();
     Ok(Status {
+        cli_enabled,
         folder_progress,
         handoff,
         platform: std::env::consts::OS,

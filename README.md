@@ -54,6 +54,10 @@ The [v0.7.0 preview](https://github.com/weiyuzzz/MacWinSync/issues/56) adds guid
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.
 
+## Developer preview · v0.9.0
+
+Press **Cmd/Ctrl+K** in the app to find a device or recent handoff. Map project directories in Settings and use **Cmd/Ctrl+Shift+P** to preview a copied path. [Build mws and send a Git diff to one device](docs/DEVELOPER_WORKFLOW.md).
+
 ## File handoff preview · v0.8.0
 
 On the [development branch](https://github.com/weiyuzzz/MacWinSync/issues/57), open **Files** on both computers and select each other. Copy files in Finder or Explorer and choose **Send clipboard**. Turn on automatic sending only if you want native copies to transfer immediately. Watch the batch and individual files progress, then paste on the other computer.

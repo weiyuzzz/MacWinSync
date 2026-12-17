@@ -60,3 +60,7 @@ Linux Chromium 模拟 IPC 检查已覆盖设备选择、页内快捷键、取消
 - [中文深色进度条](visual-tests/18-progress-dark-zh-600.png)
 
 原生剪贴板与真实网络场景见 [ACCEPTANCE.md](../ACCEPTANCE.md) 第 8 节。
+
+## Developer workflow · v0.9.0
+
+Chromium fixture evidence covers the [handoff panel](visual-tests/19-handoff-panel.png), [mapping editor](visual-tests/20-path-mappings.png) and [Chinese dark theme](visual-tests/21-panel-dark-zh.png). Native keyboard and clipboard verification remains pending.

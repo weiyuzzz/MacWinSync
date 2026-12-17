@@ -161,3 +161,11 @@ Repeat in both directions on a Mac and Windows PC. Record OS, SHA and results.
 
 | Date | Builds | Direction | Result | Notes |
 | --- | --- | --- | --- | --- |
+
+## Developer workflow · v0.9.0
+
+Pending native checks with the [CLI examples](DEVELOPER_WORKFLOW.md) on macOS and Windows
+
+- [ ] Verify Chinese paths, spaces, nested mappings and no match. Check ordinary paste and dismiss preview.
+- [ ] Select among multiple paired peers. Verify only the chosen device receives a diff and files. Check offline, mismatched ID and both pauses.
+- [ ] Confirm sender and receiver progress and final save. Disable Local CLI and verify access fails after restart.

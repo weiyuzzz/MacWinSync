@@ -17,6 +17,7 @@
 mod autostart;
 mod commands;
 mod consts;
+mod developer;
 mod dial;
 mod discovery;
 mod handoff;
@@ -256,6 +257,7 @@ fn main() {
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
+        cli: Mutex::default(),
         handoff: Mutex::default(),
         progress: Mutex::default(),
         pauses: Mutex::default(),
@@ -520,6 +522,10 @@ fn main() {
             get_log_path,
             open_log_file,
             open_log_contents,
+            developer::get_mappings,
+            developer::save_mappings,
+            developer::read_path,
+            developer::set_cli_enabled,
             handoff::open_inbox,
             handoff::configure_handoff,
             handoff::send_handoff,

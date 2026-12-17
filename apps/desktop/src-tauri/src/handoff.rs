@@ -82,6 +82,9 @@ impl Session {
             self.retry = None;
         }
     }
+    pub fn selected(&self) -> String {
+        self.view.peer.clone()
+    }
     pub fn snapshot(&self) -> View {
         self.view.clone()
     }
@@ -144,6 +147,7 @@ pub(crate) fn send_handoff(state: State<'_, Arc<AppState>>, retry: bool) -> Resu
 }
 pub(crate) enum Source {
     Files(Vec<PathBuf>),
+    Explicit(Vec<PathBuf>),
     Png(Vec<u8>),
     Clipboard,
     Retry,
@@ -160,13 +164,20 @@ fn prepare(source: Source) -> Result<Batch, String> {
                 return Err("Copy files or an image first".into());
             }
         }
-        Source::Files(paths) => Batch::files(&paths),
+        Source::Explicit(paths) | Source::Files(paths) => Batch::files(&paths),
         Source::Png(png) => Batch::image(png),
         Source::Retry => unreachable!(),
     };
     result.map_err(|e| e.to_string())
 }
 pub(crate) fn launch(state: &Arc<AppState>, source: Source) -> Result<(), String> {
+    launch_target(state, source, None)
+}
+pub(crate) fn launch_target(
+    state: &Arc<AppState>,
+    source: Source,
+    expected: Option<&str>,
+) -> Result<(), String> {
     if !allowed(state) {
         return Err("Resume both sync channels".into());
     }
@@ -178,6 +189,9 @@ pub(crate) fn launch(state: &Arc<AppState>, source: Source) -> Result<(), String
     let id = state.next_file_seq();
     let (peer, previous) = {
         let mut s = state.handoff.lock().unwrap();
+        if expected.is_some_and(|id| id != s.view.peer) {
+            return Err("Selected device changed".into());
+        }
         if !s.supports(&s.view.peer) {
             return Err("Select an online v0.8 device".into());
         }

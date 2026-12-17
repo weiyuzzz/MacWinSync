@@ -27,3 +27,7 @@
 ## v0.8.0 文件接力
 
 在两台设备的文件同步页互选对方。自动发送默认关闭。概览和文件同步页展示传输方向、设备、实际字节和百分比。文件同步页按批次清单的文件顺序分摊已传字节。显示已发送后仍需等到保存回执。若接收期间剪贴板变化，保留接收副本并提示打开收件箱。传输前暂停任一通道会禁用接力。
+
+## Developer workflow · v0.9.0
+
+From Overview, open the handoff panel with Cmd/Ctrl+K, search and select a peer, send copied files and follow progress in Files. From Clipboard, use Cmd/Ctrl+Shift+P to preview a mapped path. Escape dismisses without copying.
