@@ -16,6 +16,13 @@ export function settings(ctx) {
   const link = (label, page) => button(label, () => go(page), { symbol: 'arrow', kind: 'plain' });
   const appearance = t('Appearance', '外观');
   const language = t('Language', '语言');
+  function channel(key, label, detail) {
+    const paused = s?.[key + '_paused'];
+    return row(label, detail, h('button', { type: 'button', class: 'switch', role: 'switch',
+      'aria-label': label, 'aria-checked': String(!s?.paused && paused === false), 'data-focus': 'channel-' + key,
+      disabled: ctx.busy || s?.paused || typeof paused !== 'boolean',
+      onclick: () => ctx.run('set_channel_paused', { channel: key, paused: !paused }) }));
+  }
   const start = t('Start at login', '登录时启动');
   return [
     heading(t('Settings', '设置'), t('Customize how MacWinSync works on this device.', '配置 MacWinSync 在本机的运行方式。')),
@@ -28,10 +35,20 @@ export function settings(ctx) {
     group(t('Sync', '同步'),
       row(t('Clipboard and file sync', '剪贴板与文件同步'), t('Pause or resume both sync channels.', '同时暂停或恢复两个同步通道。'),
         button(s?.paused ? t('Resume sync', '恢复同步') : t('Pause sync', '暂停同步'), toggle, { disabled: ctx.busy || !s })),
+      channel('clipboard', t('Clipboard sync', '剪贴板同步'),
+        t('Text and images for this session. Pausing also stops automatic history capture.', '本次运行中同步文本和图片。暂停后也会停止自动记录剪贴板历史。')),
+      channel('files', t('File sync', '文件同步'),
+        t('Folder changes, including deletions, catch up after resume. Resets on restart.', '恢复后会补同步目录变更，包括删除。重启后恢复默认设置。')),
       row(t('Sync folder', '同步目录'), s?.sync_folder, link(t('Files', '文件同步'), 'files'))),
     group(t('Privacy & security', '隐私与安全'),
       row(t('Clipboard privacy', '剪贴板隐私'), t('History, offline recovery and data protection.', '管理历史记录、离线恢复及数据保护。'),
         link(t('Privacy settings', '隐私设置'), 'privacy'), 'shield')),
+    group(t('Developer tools', '开发者工具'),
+      row(t('Path mappings', '路径映射'), t('Convert a copied path with Cmd/Ctrl+Shift+P.', '按 Cmd/Ctrl+Shift+P 转换已复制的路径。'),
+        button(t('Edit mappings', '编辑映射'), ctx.mappings, { disabled: !s })),
+      row(t('Local CLI', '本机命令行'), t('Allow this user’s mws client to read clipboard text and send to the selected device until restart.',
+        '本次运行中允许当前用户的 mws 客户端读取剪贴板文本，并向选定设备发送内容。'),
+        settingSwitch(ctx, t('Local CLI', '本机命令行'), s?.cli_enabled, 'set_cli_enabled'))),
     group(t('Advanced', '高级'),
       row(t('Device identity', '设备身份'), t('View the device ID, addresses and certificate fingerprint.', '查看设备 ID、地址和证书指纹。'),
         button(t('Details', '详情'), () => detail(), { symbol: 'arrow', kind: 'plain', disabled: !s }), 'devices'),

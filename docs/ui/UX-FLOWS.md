@@ -19,3 +19,15 @@
 ## 诊断
 
 支持按等级和原始或友好文案的搜索。复制结果包括原始时间、等级与消息。清除视图仅清内存环形日志。可打开默认文本阅读器，也可从路径区域定位磁盘文件。保留原来的托盘操作与日志轮转。
+
+## v0.7.0 首次使用
+
+无配对记录时，概览直接显示本机配对码入口和附近设备。发现失败时可手动输入 IP。首次配对后在概览提供复制示例，由用户在另一台设备粘贴核对。全局暂停覆盖本次运行的通道设置，恢复后保留原选择。超限图片通过 oversized_image_ms 显示可关闭提示。
+
+## v0.8.0 文件接力
+
+在两台设备的文件同步页互选对方。自动发送默认关闭。概览和文件同步页展示传输方向、设备、实际字节和百分比。文件同步页按批次清单的文件顺序分摊已传字节。显示已发送后仍需等到保存回执。若接收期间剪贴板变化，保留接收副本并提示打开收件箱。传输前暂停任一通道会禁用接力。
+
+## Developer workflow · v0.9.0
+
+From Overview, open the handoff panel with Cmd/Ctrl+K, search and select a peer, send copied files and follow progress in Files. From Clipboard, use Cmd/Ctrl+Shift+P to preview a mapped path. Escape dismisses without copying.

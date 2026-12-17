@@ -128,13 +128,14 @@ pub(crate) fn spawn_sync_loop(
             if let Some(slept) = wake_detector.tick() {
                 handle_wake(&watcher_state, slept);
             }
-            // Consume the wake re-baseline flag and the pause state
-            // up front: both need a clipboard read when set, even
-            // on a tick where the counter did not move.
+            // No clipboard reads while paused. Resume requests one fresh
+            // baseline even if pause and resume happened between ticks.
+            if watcher_state.pauses().clipboard_paused() {
+                continue;
+            }
             let rebaseline = watcher_state
                 .rebaseline_clipboard
                 .swap(false, Ordering::SeqCst);
-            let paused = watcher_state.is_paused();
             // Counter check (Phase 3, #15): when the platform
             // counter has not moved, nothing on the clipboard
             // changed — skip both reads entirely. When it moved by
@@ -145,11 +146,13 @@ pub(crate) fn spawn_sync_loop(
             // above and the first read is still counted — only the
             // skip is disabled there (see `first_tick`).
             let mut missed: u64 = 0;
+            let mut confirmed_change = false;
             let mut counter_changed = true;
             if let Some(prev) = last_count {
                 match clipboard.change_count() {
                     Ok(Some(cur)) if cur == prev && !first_tick => counter_changed = false,
                     Ok(Some(cur)) => {
+                        confirmed_change = cur != prev;
                         missed = missed_clipboard_changes(prev, cur);
                         last_count = Some(cur);
                     }
@@ -162,8 +165,12 @@ pub(crate) fn spawn_sync_loop(
                     }
                 }
             }
+            let fresh_copy = !first_tick && !rebaseline && confirmed_change;
             first_tick = false;
-            if !counter_changed && !rebaseline && !paused {
+            if rebaseline {
+                missed = 0;
+            }
+            if !counter_changed && !rebaseline {
                 // No change — but a pending envelope's debounce may
                 // have expired, so still poll the engine.
                 let env = {
@@ -178,19 +185,24 @@ pub(crate) fn spawn_sync_loop(
                 }
                 continue;
             }
+            if let Some(paths) = clipboard.files() {
+                last_image = None;
+                last_text = None;
+                if fresh_copy && watcher_state.handoff.lock().unwrap().automatic() {
+                    if let Err(e) =
+                        crate::handoff::launch(&watcher_state, crate::handoff::Source::Files(paths))
+                    {
+                        watcher_state.push_log("warn", format!("File handoff skipped: {e}"));
+                    }
+                }
+                continue;
+            }
             let current_text = clipboard.get_text().ok().flatten();
             let current_image = clipboard.get_image().ok().flatten();
             if rebaseline {
                 // Phase 1, #1: just woke — take the post-wake
                 // clipboard as the baseline without sending it, so
                 // pre-sleep content is not re-sent as a fresh copy.
-                last_text = current_text;
-                last_image = current_image;
-                continue;
-            }
-            if paused {
-                // While paused, track the clipboard so a copy made during
-                // the pause is not retroactively sent on resume.
                 last_text = current_text;
                 last_image = current_image;
                 continue;
@@ -232,7 +244,21 @@ pub(crate) fn spawn_sync_loop(
                 let (width, height) = (img.width as u32, img.height as u32);
                 match encode_png(img) {
                     Ok(png) => {
-                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                        if png.len() > MAX_CLIPBOARD_IMAGE_BYTES
+                            && fresh_copy
+                            && watcher_state.handoff.lock().unwrap().automatic()
+                            && png.len() <= macwinsync_core::handoff::LIMIT
+                            && crate::handoff::launch(
+                                &watcher_state,
+                                crate::handoff::Source::Png(png.clone()),
+                            )
+                            .is_ok()
+                        {
+                            image_queued = true;
+                        } else if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                            watcher_state
+                                .oversized_image_ms
+                                .store(now, Ordering::Relaxed);
                             // Log once per oversized copy (the hash only
                             // changes on a new copy, so this does not
                             // spam every tick while it sits there).

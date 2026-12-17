@@ -136,7 +136,10 @@ pub(crate) fn connect_and_register(
         &state.identity.id,
         0,
         macwinsync_core::now_ms(),
-        CAP_FILE_SYNC | CAP_CLIPBOARD_IMAGE | CAP_HEARTBEAT_ACK,
+        CAP_FILE_SYNC
+            | CAP_CLIPBOARD_IMAGE
+            | CAP_HEARTBEAT_ACK
+            | macwinsync_core::protocol::CAP_HANDOFF,
     );
     if let Err(e) = send_envelope(&mut stream, &hello) {
         // Issue #17: a TLS handshake failure lands here — the TCP

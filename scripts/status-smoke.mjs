@@ -54,6 +54,18 @@ assert.equal(syncStatus({ ...s, queued: 3, paired: [{}] }), 'unknown');
 assert.equal(peerStatus(s.paired[0], false), 'online');
 assert.equal(peerStatus(s.paired[1], false), 'offline');
 
+assert.equal(syncStatus({ ...s, clipboard_paused: true, files_paused: true }), 'paused');
+assert.equal(syncStatus({ ...s, clipboard_paused: true }), 'ready');
+const first = { ...s, paired: [] };
+assert.match(content(overview({ ...ctx, s: first })), /Show a pairing code.*Office workstation.*Enter IP manually/);
+assert.match(content(overview({ ...ctx, s: { ...first, discovered: [], discovery_available: false } })),
+  /Discovery unavailable.*Enter IP manually/);
+assert.match(content(overview({ ...ctx, offerCopyTest: true })), /Copy sample/);
+const moving = { ...s, folder_progress: [{ peer: s.paired[0].id, path: 'demo', done: 3, total: 4, receiving: true }] };
+assert.equal(syncStatus(moving), 'syncing');
+const movingView = overview({ ...ctx, s: moving, state: syncStatus(moving) });
+assert.match(content(movingView), /Receiving from Studio PC.*75%/);
+assert.equal(elements(movingView).find(e => e.tag === 'progress').attrs.value, '3');
 const map = content(overview(ctx));
 assert.match(map, /MacBook Pro.*Studio PC.*Travel laptop.*Sync channels/);
 assert.doesNotMatch(map, /local-device|192\.168|Certificate/);

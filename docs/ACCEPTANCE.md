@@ -132,3 +132,40 @@ Both machines on the same LAN, both running the release build.
 | Date | Versions | Result | Notes |
 | ---- | -------- | ------ | ----- |
 |      |          |        |       |
+
+## 7. v0.7.0 First Run — pending physical devices
+
+Use a disposable folder and two clean profiles. Record OS, build SHA,
+direction and actual elapsed times. Repeat with sender and receiver reversed.
+
+- [ ] Discover the peer (target ≤5 s), pair (target ≤30 s) and paste the sample. Also check manual IP when discovery is unavailable.
+- [ ] Pause clipboard only. Transfer a file, copy while paused, resume, verify no replay and then copy fresh text.
+- [ ] Pause files only. Verify clipboard sync, change a file and verify it arrives after resume. Toggle global pause without losing channel choices.
+- [ ] Copy a PNG over 2 MiB. Confirm the warning appears and can be dismissed. Check a smaller PNG and repeat after sleep.
+- [ ] Modify one file twice, verify final content on the peer and check save counts against sent counts.
+
+| Date | Mac / Windows builds | Direction | Discovery / pairing | Result | Notes |
+| --- | --- | --- | --- | --- | --- |
+
+## 8. v0.8.0 clipboard handoff and progress — real devices pending
+
+Repeat in both directions on a Mac and Windows PC. Record OS, SHA and results.
+
+- [ ] Pair with an older version. Existing sync works and the old peer cannot be selected for handoff.
+- [ ] Select each other. Test manual send, page shortcut and optional automatic copy. Confirm the target device only receives the selected file batch.
+- [ ] Copy multiple files, Unicode names and empty folders. Paste in Finder and Explorer. Compare hashes and repeat the same names. Delete the source and verify previous Inbox copies.
+- [ ] Send a 3–10 MiB PNG. Paste in an editor. While another transfer is active, change the receiving clipboard and verify Inbox fallback.
+- [ ] Watch both directions and per-file progress on a slow link. Verify 100% sent precedes confirmed save. Confirm progress for ordinary folder changes and resumed offsets.
+- [ ] Cancel, disconnect, retry and pause each channel. Check for partial files, echoes, incorrect receipts and progress left on screen.
+- [ ] Check >32 MiB, >256 entries and conflicting names. Verify local originals remain unchanged.
+
+| Date | Builds | Direction | Result | Notes |
+| --- | --- | --- | --- | --- |
+
+## Developer workflow · v0.9.0
+
+Pending native checks with the [CLI examples](DEVELOPER_WORKFLOW.md) on macOS and Windows
+
+- [ ] Verify Chinese paths, spaces, nested mappings and no match. Check ordinary paste and dismiss preview.
+- [ ] Select among multiple paired peers. Verify only the chosen device receives a diff and files. Check offline, mismatched ID and both pauses.
+- [ ] Confirm sender and receiver progress and final save. Disable Local CLI and verify access fails after restart.

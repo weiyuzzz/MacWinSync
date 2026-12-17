@@ -4,12 +4,15 @@
 
 pub mod acl;
 pub mod backoff;
+pub mod cli;
 pub mod clipboard;
 pub mod crypto;
 pub mod device;
 pub mod discovery;
 pub mod filesync;
+pub mod handoff;
 pub mod history;
+pub mod paths;
 pub mod protected;
 pub mod protocol;
 pub mod store;

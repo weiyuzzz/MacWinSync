@@ -33,6 +33,7 @@ export function clipboard(ctx) {
       `${s.clipboard_dropped} clipboard updates were dropped from a full offline queue this session.`,
       `本次运行有 ${s.clipboard_dropped} 条剪贴板更新因离线队列已满而丢弃。`)),
     h('div', { class: 'actions' }, search(t('Search history', '搜索历史记录'), filters.clipboard, value => filter('clipboard', value)),
+      button(t('Convert path', '转换路径'), ctx.pathPreview, { disabled: !s }),
       button(t('Clear history…', '清除历史…'), removeHistory, { kind: 'danger', disabled: !history.data?.length || ctx.busy })),
     history.error && notice(t('Could not load clipboard history. Retrying…', '无法读取剪贴板历史。正在重试…'), 'error'),
     !history.error && !history.data && notice(t('Loading history…', '正在读取历史记录…'), 'info'),

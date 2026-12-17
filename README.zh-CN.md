@@ -4,8 +4,8 @@
 
 <h1 align="center">MacWinSync</h1>
 
-<p align="center"><strong>让 Mac 与 Windows 保持同步。</strong></p>
-<p align="center">跨平台剪贴板与文件夹同步。无需云端、独立服务器或账号。</p>
+<p align="center"><strong>两台电脑，一个工作流。</strong></p>
+<p align="center">在 Mac 上复制文字或截图，在 Windows 上粘贴，反过来也可以。<br>在局域网内同步一个共享文件夹，无需云端、独立服务器或账号。</p>
 
 <p align="center">
   <a href="https://github.com/weiyuzzz/MacWinSync/releases/latest"><img src="https://img.shields.io/github/v/release/weiyuzzz/MacWinSync?style=flat-square" alt="Release"></a>
@@ -44,11 +44,23 @@
 ## 快速开始
 
 1. 在两台电脑上安装 MacWinSync，并连接同一局域网。
-2. 在其中一台电脑的托盘菜单中选择 **Allow pairing for 60s**，获取六位数配对码。
-3. 在另一台电脑的状态窗口中输入前者的 IP 地址与配对码，选择 **Pair**；如出现确认提示，请确认配对。
-4. 在一台电脑复制，在另一台电脑粘贴；也可将文件放入同步文件夹。
+2. 在一台电脑的首次设置向导中选择 **显示配对码**，或在托盘选择 **Allow pairing for 60s**。
+3. 在另一台电脑上选择附近设备，输入对方的六位配对码。找不到设备时可手动输入 IP。使用 v0.6.0 时，请从 **设备 → 添加设备** 进入。
+4. 核对指纹后，复制一行文字，在另一台电脑的文本编辑器中粘贴。
+
+[v0.7.0 开发版](https://github.com/weiyuzzz/MacWinSync/issues/56) 新增首次配对向导、复制示例和剪贴板与文件同步的独立暂停开关。上方稳定版下载仍为 v0.6.0。
 
 默认同步路径：macOS 为 `~/MacWinSync`，Windows 为 `~/Documents/MacWinSync`。
+
+## v0.9.0 开发版预览
+
+在应用内按 **Cmd/Ctrl+K** 搜索设备、最近传输和剪贴板历史。在设置中配置项目目录映射，按 **Cmd/Ctrl+Shift+P** 预览路径转换，普通粘贴保持原文。[从源码安装 mws，向指定设备发送 Git 差异](docs/DEVELOPER_WORKFLOW.md)。
+
+## v0.8.0 开发版预览
+
+在两台电脑的 **文件同步** 页面互选设备。从 Finder 或资源管理器复制文件，点击 **发送剪贴板**。如需复制后直接发送，可开启 **自动发送复制的文件**。概览和文件同步页显示进度条，等对方确认保存后再粘贴。
+
+每批最多 32 MiB、256 个条目。独立收件箱中的副本需要手动清理。以上功能仅在开发分支中提供。[进度条预览](docs/ui/visual-tests/18-progress-dark-zh-600.png) · [跟踪进度](https://github.com/weiyuzzz/MacWinSync/issues/57)
 
 ## 功能
 

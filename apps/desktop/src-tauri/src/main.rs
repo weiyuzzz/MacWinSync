@@ -17,13 +17,17 @@
 mod autostart;
 mod commands;
 mod consts;
+mod developer;
 mod dial;
 mod discovery;
+mod handoff;
 mod logger;
 mod pairing;
+mod progress;
 mod reader;
 mod scanner;
 mod sender;
+mod session;
 mod state;
 mod util;
 mod watcher;
@@ -253,6 +257,11 @@ fn main() {
     let state = Arc::new(AppState {
         store: store.clone(),
         identity: identity.clone(),
+        cli: Mutex::default(),
+        handoff: Mutex::default(),
+        progress: Mutex::default(),
+        pauses: Mutex::default(),
+        oversized_image_ms: AtomicU64::new(0),
         engine: Mutex::new(SyncEngine::new(&identity.id)),
         peers: Mutex::new(HashMap::new()),
         discovered_devices: Mutex::new(HashMap::new()),
@@ -278,7 +287,7 @@ fn main() {
         file_seq: AtomicU64::new(0),
         file_tx,
         file_task_tx,
-        files_awaiting_save: Mutex::new(std::collections::HashSet::new()),
+        files_awaiting_save: Mutex::default(),
         files_sent_total: AtomicU64::new(0),
         files_saved_total: AtomicU64::new(0),
         clipboard_wait_ms: Mutex::new(HashMap::new()),
@@ -499,6 +508,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             set_paused,
+            commands::set_channel_paused,
             allow_pairing,
             cancel_pairing,
             show_pairing_code,
@@ -512,6 +522,14 @@ fn main() {
             get_log_path,
             open_log_file,
             open_log_contents,
+            developer::get_mappings,
+            developer::save_mappings,
+            developer::read_path,
+            developer::set_cli_enabled,
+            handoff::open_inbox,
+            handoff::configure_handoff,
+            handoff::send_handoff,
+            handoff::cancel_handoff,
             open_sync_folder,
             get_sync_folder_health,
             open_project_site,

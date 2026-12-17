@@ -167,3 +167,14 @@ progress { display: block; width: 100%; height: 7px; accent-color: var(--accent)
 
 .legacy-backdrop { position: fixed; inset: 0; z-index: 4; background: var(--backdrop); }
 .legacy-modal { z-index: 5; position: fixed; top: 50%; left: 50%; margin: 0; transform: translate(-50%, -50%); overflow: auto; }
+.handoff-peer { max-width: min(220px, 35vw); }
+.transfer-meter { padding: 10px 0; border-bottom: 1px solid var(--border); }
+.transfer-caption { display: flex; align-items: baseline; gap: 12px; font-variant-numeric: tabular-nums; }
+.transfer-caption strong { min-width: 0; flex: 1; font-weight: 600; }
+.transfer-caption b { min-width: 4ch; text-align: right; color: var(--accent); }
+.transfer-meter progress { height: 7px; margin: 6px 0 0; border: 0; border-radius: 4px; overflow: hidden; background: var(--accent-soft); }
+.transfer-meter progress::-webkit-progress-bar { background: var(--accent-soft); }
+.transfer-meter progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
+.transfer-meter[data-saved="true"] progress::-webkit-progress-value { background: var(--success); }
+.transfer-meter[data-saved="true"] b { color: var(--success); }
+.converted { display: block; white-space: pre-wrap; overflow-wrap: anywhere; padding: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px; }

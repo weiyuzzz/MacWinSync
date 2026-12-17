@@ -58,6 +58,7 @@ pub const CAP_HEARTBEAT_ACK: u32 = 0x04;
 /// A one-shot reachability Hello. Never install this socket as a sync session.
 /// An explicit bit keeps legacy, capability-free sync clients working.
 pub const CAP_PROBE_ONLY: u32 = 0x08;
+pub const CAP_HANDOFF: u32 = 0x10;
 
 /// Largest clipboard image we will send, in raw PNG bytes (v0.4).
 /// The wire frame cap is 4 MiB and base64 inflates by 4/3, so a 2 MiB
@@ -189,7 +190,7 @@ pub fn paginate_manifest(
 pub fn envelope_frame_bytes(env: &Envelope) -> usize {
     const OVERHEAD: usize = 256;
     let payload = match env.msg_type {
-        MessageType::FileChunk | MessageType::ClipboardImage => {
+        MessageType::FileChunk | MessageType::HandoffChunk | MessageType::ClipboardImage => {
             env.data.as_ref().map(|d| d.len()).unwrap_or(0)
         }
         MessageType::ClipboardText => env.text.as_ref().map(|t| t.len()).unwrap_or(0),
@@ -249,6 +250,12 @@ pub enum MessageType {
     /// sent to peers that advertised the capability.
     Pong,
     ClipboardText,
+    HandoffStart,
+    HandoffChunk,
+    HandoffEnd,
+    HandoffCancel,
+    HandoffSaved,
+    HandoffRejected,
     /// One clipboard image, PNG bytes base64'd in `data` (v0.4).
     /// `size` is the PNG byte length, `hash` its SHA-256 hex.
     ClipboardImage,

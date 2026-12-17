@@ -124,6 +124,11 @@ pub(crate) struct AppState {
     pub(crate) store: Store,
     pub(crate) identity: DeviceIdentity,
     pub(crate) engine: Mutex<SyncEngine>,
+    pub(crate) progress: Mutex<crate::progress::Progress>,
+    pub(crate) cli: Mutex<Option<macwinsync_core::cli::Server>>,
+    pub(crate) handoff: Mutex<crate::handoff::Session>,
+    pub(crate) pauses: Mutex<crate::session::Pauses>,
+    pub(crate) oversized_image_ms: AtomicU64,
     /// peer id -> all known socket addresses, IPv4 first (finding 6)
     pub(crate) peers: Mutex<HashMap<String, Vec<SocketAddr>>>,
     /// Current mDNS announcements for the UI, separate from remembered dial addresses.
@@ -190,12 +195,7 @@ pub(crate) struct AppState {
     /// demand instead of one envelope per chunk. Producers: the file
     /// scanner (local Upsert) and the reader threads (FileRequest).
     pub(crate) file_task_tx: std::sync::mpsc::Sender<FileTransferRequest>,
-    /// Files whose FileDone we wrote but whose FileAck has not
-    /// arrived yet (Round 2, #36): (peer id, path). "Sent" is not
-    /// "saved by the peer" until the ack clears the entry; a peer
-    /// that never acks (an old build) leaves the entry until the
-    /// next manifest cycle re-drives the file.
-    pub(crate) files_awaiting_save: Mutex<std::collections::HashSet<(String, String)>>,
+    pub(crate) files_awaiting_save: Mutex<crate::session::Receipts>,
     /// Files fully sent (FileDone written) since start (Round 2, #36).
     pub(crate) files_sent_total: AtomicU64,
     /// Files the peer confirmed saved (FileAck) since start.
@@ -303,8 +303,12 @@ pub(crate) struct AppState {
 }
 
 impl AppState {
+    pub(crate) fn pauses(&self) -> crate::session::Pauses {
+        *lock_or_recover(&self.pauses, "pauses", &self.file_logger)
+    }
+
     pub(crate) fn is_paused(&self) -> bool {
-        lock_or_recover(&self.engine, "engine", &self.file_logger).is_paused()
+        self.pauses().all
     }
 
     /// Append a line to the in-app log (oldest drops off past the cap)
@@ -434,6 +438,8 @@ impl AppState {
             }
         };
         if removed {
+            self.progress.lock().unwrap().forget(peer_id);
+            self.handoff.lock().unwrap().disconnected(peer_id);
             self.unmark_peer_live(peer_id);
             // Review fix (v0.3.0): capability is per-connection, not
             // per-process. A peer that reconnects as an older build
@@ -642,6 +648,7 @@ impl AppState {
     /// liveness signal.
     pub(crate) fn note_peer_hello(&self, peer_id: &str, env: &Envelope) {
         let caps = env.caps();
+        self.handoff.lock().unwrap().hello(peer_id, caps);
         self.peer_file_caps
             .lock()
             .unwrap()
@@ -782,7 +789,7 @@ impl AppState {
         // after resume (last_manifest_sent is stale while paused, so
         // a manifest goes out on the first post-resume scan once the
         // 60 s cadence is due).
-        if self.is_paused() {
+        if self.pauses().files_paused() {
             return;
         }
         // Capability gating (A1): a v0.1 peer cannot parse file
@@ -837,28 +844,27 @@ impl AppState {
     /// 2, #36): the file is "sent" now, and stays in
     /// `files_awaiting_save` until the peer's FileAck confirms it
     /// actually saved the file.
-    pub(crate) fn note_file_sent(&self, peer_id: &str, path: &str) {
+    pub(crate) fn note_file_sent(&self, peer_id: &str, path: &str, hash: &str) {
         self.files_sent_total.fetch_add(1, Ordering::SeqCst);
         lock_or_recover(
             &self.files_awaiting_save,
             "files_awaiting_save",
             &self.file_logger,
         )
-        .insert((peer_id.to_string(), path.to_string()));
+        .sent(peer_id, path, hash);
     }
 
-    /// Record that the peer confirmed it saved this file (FileAck,
-    /// Round 2, #36). Returns true when the file was awaiting its
-    /// ack — a duplicate or unexpected ack returns false and is
-    /// still counted as saved.
-    pub(crate) fn note_file_saved(&self, peer_id: &str, path: &str) -> bool {
-        self.files_saved_total.fetch_add(1, Ordering::SeqCst);
-        lock_or_recover(
+    pub(crate) fn note_file_saved(&self, peer_id: &str, path: &str, hash: &str) -> bool {
+        let matched = lock_or_recover(
             &self.files_awaiting_save,
             "files_awaiting_save",
             &self.file_logger,
         )
-        .remove(&(peer_id.to_string(), path.to_string()))
+        .confirm(peer_id, path, hash);
+        if matched {
+            self.files_saved_total.fetch_add(1, Ordering::SeqCst);
+        }
+        matched
     }
 
     /// Drop the awaiting-save entries for peers that are no longer
@@ -869,7 +875,7 @@ impl AppState {
             "files_awaiting_save",
             &self.file_logger,
         )
-        .retain(|(peer_id, _)| paired_ids.contains(peer_id.as_str()));
+        .prune(paired_ids);
     }
 
     /// Record one clipboard queue-wait sample for this peer (Round 2,

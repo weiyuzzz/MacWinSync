@@ -1665,3 +1665,48 @@ No wire change, no TLS change. The engine sees the same
 `ScanReport` shape from a different producer; `on_local_scan`,
 tombstones, and the #31/#32/#38 rules are untouched. A peer
 running the old build interoperates exactly as before.
+
+## v0.7.0 development · session controls and acknowledgments
+
+The tray and set_paused control a session-wide override. set_channel_paused
+accepts clipboard or files and a paused boolean. Status exposes the raw
+channel choices separately. Effective pause is the OR of the override and
+the channel flag. Restart resets all three. Clipboard resume requests a
+baseline before the watcher sends anything. Queued copies wait behind
+the pause while heartbeat messages continue. File traffic resumes through
+the existing scanner and manifest reconciliation. oversized_image_ms marks
+the latest oversized PNG for a dismissible in-app warning.
+
+After FileDone is written, track only the most recent hash per peer/path.
+Only the matching FileAck consumes that entry and increments files_saved.
+A delayed receipt for superseded content is ignored. Identical content
+retransmissions have no unique transfer ID in the current wire format.
+
+## v0.8.0 development · clipboard handoff
+
+Each authenticated Hello advertises CAP_HANDOFF (0x10). Both peers have to
+select each other in the current session. Each direction uses the existing
+paired stream. The handoff sequence number identifies a batch. Start carries
+a JSON manifest in text (relative paths, directory flags, sizes, image flag,
+SHA-256 of the concatenated payload). Chunk carries a byte offset and up to
+128 KiB encoded as base64 in data. End triggers validation and writes to a
+new UUID folder in Inbox. Saved reports successful persistence, independently
+of applying the clipboard. Rejected, Cancel, disconnect or a missing receipt
+never count as saved. Retry uses the buffered snapshot and a new sequence.
+Old peers get no new message types. This feature adds no listener.
+
+One batch is buffered in memory per direction (32 MiB, 256 entries,
+32 levels). Native file lists use arboard. An incoming batch only replaces
+an unchanged clipboard when the OS generation is available. Automatic sending
+requires an observed change after startup and excludes Inbox paths.
+The receiving side keeps saved files if native clipboard application fails.
+
+Status includes handoff byte counts and the latest active folder file per
+peer and direction. Folder counts use accepted chunks and successful writes,
+including resume offsets. Samples expire after 15 seconds without progress.
+Overview and Files request status every 250 ms during visible transfers.
+Brief transfers can complete within the normal one-second polling interval.
+
+## Developer workflow · v0.9.0
+
+Directory mappings live in path-mappings.json and are applied only on explicit conversion. The desktop owns peer selection and pause checks. A session-only mutual TLS endpoint on loopback accepts mws commands from the same user via cli-session.json. See [developer workflow](docs/DEVELOPER_WORKFLOW.md).

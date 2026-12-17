@@ -46,3 +46,21 @@ cargo build --locked -p macwinsync-desktop --features tauri/custom-protocol
 ```
 
 原生存储回归使用独立 macOS 测试账户或隔离钥匙串。已有版本的核心加密测试会请求固定 `MacWinSync` 服务的钥匙串条目，即使测试数据目录位于临时目录。
+
+## v0.7.0 开发版
+
+Linux Chromium 隔离预览通过配对码取消、手动地址、发现设备预填、模拟配对、示例写入模拟剪贴板、独立暂停、全局恢复及超限提示关闭。截图见[首次启动](visual-tests/11-first-run-light-1200.png)、[首次复制](visual-tests/15-first-copy-600.png)和[设置](visual-tests/07-settings-light-900.png)。原生双机验收见 [ACCEPTANCE.md](../ACCEPTANCE.md) 第 7 节，尚待执行。
+
+## v0.8.0 开发版
+
+Linux Chromium 模拟 IPC 检查已覆盖设备选择、页内快捷键、取消、重试、发送完成与保存回执、收件箱、两种传输方向及窄窗口。预览数据不代表实机吞吐量。
+
+- [整批与逐文件进度](visual-tests/16-handoff-900.png)
+- [接收文件和发送目录变更](visual-tests/17-incoming-900.png)
+- [中文深色进度条](visual-tests/18-progress-dark-zh-600.png)
+
+原生剪贴板与真实网络场景见 [ACCEPTANCE.md](../ACCEPTANCE.md) 第 8 节。
+
+## Developer workflow · v0.9.0
+
+Chromium fixture evidence covers the [handoff panel](visual-tests/19-handoff-panel.png), [mapping editor](visual-tests/20-path-mappings.png) and [Chinese dark theme](visual-tests/21-panel-dark-zh.png). Native keyboard and clipboard verification remains pending.

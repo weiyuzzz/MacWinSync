@@ -28,6 +28,7 @@ use tauri::{AppHandle, Manager, State};
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PairedDeviceInfo {
+    handoff_capable: bool,
     name: String,
     /// Full device id; the UI shows the first 8 chars.
     id: String,
@@ -70,6 +71,9 @@ pub(crate) struct NearbyDevice {
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
+    cli_enabled: bool,
+    handoff: crate::handoff::View,
+    folder_progress: Vec<crate::progress::Transfer>,
     platform: &'static str,
     discovery_available: bool,
     discovered: Vec<NearbyDevice>,
@@ -81,6 +85,9 @@ pub(crate) struct Status {
     /// header from this field on each poll instead.
     version: String,
     paused: bool,
+    clipboard_paused: bool,
+    files_paused: bool,
+    oversized_image_ms: u64,
     paired: Vec<PairedDeviceInfo>,
     sync_folder: String,
     /// Whether this machine starts at login (v0.4). The OS mechanism
@@ -261,14 +268,24 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
         Vec::new()
     };
     discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+    let pauses = state.pauses();
+    let handoff = state.handoff.lock().unwrap().snapshot();
+    let folder_progress = state.progress.lock().unwrap().snapshot();
+    let cli_enabled = state.cli.lock().unwrap().is_some();
     Ok(Status {
+        cli_enabled,
+        folder_progress,
+        handoff,
         platform: std::env::consts::OS,
         discovery_available,
         discovered,
         device_id: state.identity.id.clone(),
         device_name: state.identity.name.clone(),
         version,
-        paused: state.is_paused(),
+        paused: pauses.all,
+        clipboard_paused: pauses.clipboard,
+        files_paused: pauses.files,
+        oversized_image_ms: state.oversized_image_ms.load(Ordering::Relaxed),
         paired: paired
             .into_iter()
             .map(|d| {
@@ -279,6 +296,7 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
                 // wait behind file traffic, for the status window.
                 let (clipboard_wait_ms, _) = state.clipboard_wait_for(&d.id);
                 PairedDeviceInfo {
+                    handoff_capable: state.handoff.lock().unwrap().supports(&d.id),
                     addresses: {
                         // IPv4 only, same-LAN-segment addresses first.
                         let mut ips: Vec<IpAddr> = peers
@@ -485,6 +503,7 @@ pub(crate) fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
     // Take the connection out of the map and replace its stream with a
     // dead one: dropping the original shuts the socket down.
+    state.handoff.lock().unwrap().forget(&id);
     let live = lock_or_recover(&state.conns, "conns", &state.file_logger).remove(&id);
     if let Some(conn) = live {
         if let Ok(mut guard) = conn.lock() {
@@ -975,17 +994,39 @@ pub(crate) fn set_paused(app: AppHandle, state: State<'_, Arc<AppState>>, paused
     apply_paused(&app, &state, paused);
 }
 
+fn update_pauses(state: &AppState, update: impl FnOnce(&mut crate::session::Pauses)) {
+    let mut pauses = lock_or_recover(&state.pauses, "pauses", &state.file_logger);
+    let previous = pauses.clipboard_paused();
+    update(&mut pauses);
+    if previous != pauses.clipboard_paused() {
+        let mut engine = lock_or_recover(&state.engine, "engine", &state.file_logger);
+        if previous {
+            state.rebaseline_clipboard.store(true, Ordering::SeqCst);
+            engine.resume();
+        } else {
+            engine.pause();
+        }
+    }
+}
+
+#[tauri::command]
+pub(crate) fn set_channel_paused(
+    state: State<'_, Arc<AppState>>,
+    channel: String,
+    paused: bool,
+) -> Result<(), String> {
+    match channel.as_str() {
+        "clipboard" => update_pauses(&state, |p| p.clipboard = paused),
+        "files" => update_pauses(&state, |p| p.files = paused),
+        _ => return Err("Unknown sync channel".into()),
+    }
+    Ok(())
+}
+
 /// Set the paused state and keep the tray menu/tooltip in sync, whether
 /// the pause came from the tray menu or the status window (NEW-6).
 pub(crate) fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool) {
-    {
-        let mut engine = lock_or_recover(&state.engine, "engine", &state.file_logger);
-        if paused {
-            engine.pause();
-        } else {
-            engine.resume();
-        }
-    }
+    update_pauses(state, |p| p.all = paused);
     state.push_log(
         "info",
         if paused {

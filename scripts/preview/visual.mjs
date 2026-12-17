@@ -31,7 +31,7 @@ const server = createServer(async (req, res) => {
     }).end(body);
   } catch { res.writeHead(404).end(); }
 });
-const browser = await chromium.launch({ args: process.env.MACWINSYNC_SINGLE_PROCESS
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH, args: process.env.MACWINSYNC_SINGLE_PROCESS
   ? ['--single-process', '--no-zygote', '--disable-gpu'] : [] });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const url = 'http://127.0.0.1:' + server.address().port + '/';
@@ -56,7 +56,7 @@ const hasCall = (cmd, arg) => page.waitForFunction(([cmd, arg]) =>
   window.preview.calls.some(([name, args]) => name === cmd && Object.entries(arg).every(([key, value]) => args[key] === value)), [cmd, arg ?? {}]);
 const setScenario = async scenario => {
   await page.goto(url + '?fixture=' + encodeURIComponent(scenario));
-  await heading('Overview');
+  await heading(scenario === 'first-run' ? 'Connect your computers' : 'Overview');
 };
 const verifyLayout = async label => {
   const over = await page.locator('.main').evaluate(el => el.scrollWidth - el.clientWidth);
@@ -75,6 +75,76 @@ try {
   await page.goto(url);
   await text('Sync ready');
   await screenshot('01-overview-light-900');
+  await page.keyboard.press('Meta+k');
+  await heading('Handoff panel');
+  await text('Clipboard history');
+  await screenshot('19-handoff-panel');
+  await page.getByRole('searchbox').fill('travel');
+  await text('Travel laptop');
+  assert.equal(await page.getByRole('dialog').getByRole('button', { name: 'Select' }).isDisabled(), true);
+  await page.getByRole('searchbox').fill('checklist');
+  await text('Release checklist — verify both installers');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.locator('dialog').waitFor({ state: 'detached' });
+  await page.keyboard.press('Meta+Shift+p');
+  await page.getByText(/No matching path mapping/).waitFor();
+  await click('Path mappings');
+  await heading('Path mappings');
+  await page.getByLabel('Mac folder').fill('/Users/alex/Work');
+  await page.getByLabel('Windows folder').fill('D:\\Work');
+  await click('Add mapping');
+  await text('Saved on this computer.');
+  await screenshot('20-path-mappings');
+  await click('Done');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await page.locator('dialog').waitFor({ state: 'detached' });
+  await page.keyboard.press('Meta+Shift+p');
+  await text('/Users/alex/Work/设计 稿.png');
+  await click('Copy converted path');
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), '/Users/alex/Work/设计 稿.png');
+  await page.keyboard.press('Escape');
+  await nav('Settings');
+  await page.getByRole('switch', { name: 'Local CLI' }).click();
+  await hasCall('set_cli_enabled', { enabled: true });
+  await nav('Overview');
+  await nav('Files');
+  await page.getByLabel('Handoff device').selectOption('studio-win');
+  await page.getByRole('switch', { name: 'Send copied files automatically' }).click();
+  await hasCall('configure_handoff', { peer: 'studio-win', automatic: true });
+  await page.keyboard.press('Meta+Shift+s');
+  await text('25%');
+  await text('50%');
+  assert.equal(await page.getByRole('progressbar', { name: 'Walkthrough.mp4' }).evaluate(el => el.position), 0.25);
+  await screenshot('16-handoff-900');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await verifyLayout('handoff progress');
+  await page.setViewportSize({ width: 900, height: 620 });
+  await click('Cancel transfer');
+  await click('Retry batch');
+  await hasCall('send_handoff', { retry: true });
+  await page.evaluate(() => { window.preview.status.handoff.phase = 'sent'; window.preview.status.handoff.done = 12 * 1048576; });
+  await text('Sent · awaiting save confirmation');
+  await page.evaluate(() => { window.preview.status.handoff.phase = 'saved'; });
+  await text('Saved in the other computer’s inbox');
+  await page.evaluate(() => {
+    const s = window.preview.status;
+    Object.assign(s.handoff, { phase: '', items: [], incoming_active: true,
+      incoming: [{ name: 'Preview.png', size: 8388608 }], incoming_done: 5242880 });
+    s.folder_progress = [{ path: 'Projects/Render.mov', peer: 'studio-win', receiving: false, done: 1048576, total: 4194304 }];
+  });
+  await text('Receiving from Studio PC');
+  await text('Sending to Studio PC · Projects/Render.mov');
+  await nav('Overview');
+  await text('Receiving from Studio PC');
+  await text('Syncing');
+  await screenshot('17-incoming-900');
+  await page.evaluate(() => { window.preview.status.handoff.incoming_active = false; window.preview.status.folder_progress = []; });
+  await nav('Files');
+  await click('Open Inbox');
+  await hasCall('open_inbox');
+  await page.getByLabel('Handoff device').selectOption('');
+  await nav('Overview');
   await page.evaluate(() => window.preview.emit('macwinsync:pairing-code'));
   await text('Pairing code is inactive');
   await page.keyboard.press('Escape');
@@ -196,6 +266,20 @@ try {
   await nav('概览');
   await verifyLayout('Chinese overview');
   await screenshot('10-overview-dark-zh-600');
+  await click('接力面板');
+  await heading('接力面板');
+  await page.getByRole('searchbox').fill('Office');
+  await verifyLayout('Chinese handoff panel');
+  await screenshot('21-panel-dark-zh');
+  await page.keyboard.press('Escape');
+  await page.locator('dialog').waitFor({ state: 'detached' });
+  await page.evaluate(() => { window.preview.status.folder_progress = [
+    { path: '设计/演示视频.mp4', peer: 'workstation', receiving: true, done: 6 * 1048576, total: 8 * 1048576 }
+  ]; });
+  await text('75%');
+  await verifyLayout('Chinese progress');
+  await screenshot('18-progress-dark-zh-600');
+  await page.evaluate(() => { window.preview.status.folder_progress = []; });
   for (const label of ['设备', '文件同步', '剪贴板', '设置']) { await nav(label); await verifyLayout(label); }
   await page.getByLabel('语言').selectOption('en');
   await heading('Settings');
@@ -205,6 +289,40 @@ try {
   await setScenario('first-run');
   await text('No paired devices');
   await screenshot('11-first-run-light-1200');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await verifyLayout('first run');
+  await page.keyboard.press('Tab');
+  await click('Show a pairing code');
+  await text('042 691');
+  await page.keyboard.press('Escape');
+  await hasCall('cancel_pairing');
+  await click('Enter IP manually');
+  assert.equal(await page.getByRole('textbox', { name: 'IP address', exact: true }).inputValue(), '');
+  await page.keyboard.press('Escape');
+  await click('Connect');
+  assert.equal(await page.getByRole('textbox', { name: 'IP address', exact: true }).inputValue(), '192.168.1.64');
+  await page.getByLabel('Six-digit code').fill('042691');
+  await click('Pair device');
+  await click('Done');
+  await verifyLayout('first copy');
+  await screenshot('15-first-copy-600');
+  await click('Copy sample');
+  assert.match(await page.evaluate(() => navigator.clipboard.readText()), /^MacWinSync · /);
+  await click('Dismiss test');
+  await nav('Settings');
+  await page.getByRole('switch', { name: 'Clipboard sync' }).click();
+  await hasCall('set_channel_paused', { channel: 'clipboard', paused: true });
+  await click('Pause sync');
+  await click('Resume sync');
+  assert.equal(await page.getByRole('switch', { name: 'Clipboard sync' }).isChecked(), false);
+  assert.equal(await page.getByRole('switch', { name: 'File sync' }).isChecked(), true);
+  await page.getByRole('switch', { name: 'File sync' }).click();
+  await hasCall('set_channel_paused', { channel: 'files', paused: true });
+  await nav('Overview');
+  await text('Both channels are off. Turn them on in Settings.');
+  await setScenario('oversized');
+  await click('Dismiss');
+  await present(page.getByText(/A PNG exceeded/), false);
   await page.setViewportSize({ width: 600, height: 500 });
   await setScenario('offline');
   await text('Your paired devices are offline.');
