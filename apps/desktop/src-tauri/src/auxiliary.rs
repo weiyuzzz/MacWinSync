@@ -36,6 +36,9 @@ pub(crate) fn open(
             if handshake(&mut stream, &state.identity.id, id, fp, caps).is_ok() {
                 return Ok(stream);
             }
+            if caps == crate::input::REQUEST {
+                break;
+            }
         }
     }
     Err("not_ready".into())
@@ -50,7 +53,9 @@ pub(crate) fn handshake(
 ) -> io::Result<()> {
     let socket = stream.get_ref();
     socket.set_nodelay(true)?;
-    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+    socket.set_read_timeout(Some(Duration::from_secs(
+        if caps == crate::input::REQUEST { 60 } else { 2 },
+    )))?;
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     transport::send_envelope(
         stream,

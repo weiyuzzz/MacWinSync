@@ -74,7 +74,9 @@ export function installPreview(scenario = 'connected') {
         status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name });
         status.discovered = [];
         return { accepted: true, fingerprint: 'a3'.repeat(32) };
-      case 'start_input': status.input = { id: args.id, phase: status.platform === 'macos' ? 'waiting' : 'active' }; return;
+      case "configure_sharing": status.sharing=args.options;status.input=null;return;
+      case "drop_target": return;
+      case 'start_input': status.input = { id: args.id, phase: !args.control ? 'waiting' : 'active' }; return;
       case 'stop_input': status.input = null; return;
       case 'set_paused': status.paused = args.paused; if (args.paused) status.input = null; return;
       case 'set_auto_start': status.auto_start = args.enabled; return args.enabled;

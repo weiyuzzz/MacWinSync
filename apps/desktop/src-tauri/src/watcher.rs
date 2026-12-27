@@ -183,8 +183,14 @@ pub(crate) fn spawn_sync_loop(
             // Never treat a Finder/Explorer selection as text or expose
             // the local absolute paths that some apps also put on the clipboard.
             if let Some(paths) = clipboard.files() {
-                if !startup && !rebaseline && !paused && counter_changed && last_count.is_some() {
-                    crate::streamed::files(&watcher_state, &streamed, paths);
+                if !startup
+                    && !rebaseline
+                    && !paused
+                    && counter_changed
+                    && last_count.is_some()
+                    && crate::streamed::files(&watcher_state, &streamed, paths.clone()).is_none()
+                {
+                    crate::handoff::suggest(watcher_state.clone(), paths, true);
                 }
                 last_text = None;
                 last_image = None;

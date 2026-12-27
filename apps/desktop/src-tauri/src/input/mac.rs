@@ -9,7 +9,7 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use macwinsync_core::{
-    input::{mac_key, Event, INPUT_V1},
+    input::{mac_key, Event},
     protocol::Envelope,
     transport::send_envelope,
 };
@@ -22,17 +22,26 @@ extern "C" {
 
 pub(super) fn allowed() -> bool {
     // Only check existing consent. Never attempt to change system settings.
-    unsafe { AXIsProcessTrusted() }
+    (unsafe { AXIsProcessTrusted() }) && unlocked()
 }
 
 fn native<T>(r: Result<T, ()>) -> io::Result<T> {
     r.map_err(|_| io::Error::other("Core Graphics event creation failed"))
 }
 
-pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> io::Result<()> {
-    let screen = CGDisplay::main().bounds().size;
-    let (w, h) = (screen.width as u16, screen.height as u16);
+pub(super) fn receive(
+    local: &str,
+    t: &Ticket,
+    stream: &mut TlsServerStream,
+    caps: u32,
+) -> io::Result<()> {
+    let screen = desktop();
+    if !(8..=65535).contains(&screen.w) || !(8..=65535).contains(&screen.h) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let (w, h) = (screen.w as u16, screen.h as u16);
     let mut sink = Sink {
+        screen,
         source: native(CGEventSource::new(CGEventSourceStateID::Private))?,
         point: CGPoint::new(0., 0.),
         buttons: [false; 3],
@@ -44,8 +53,8 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
     socket.set_read_timeout(Some(LINK_TIMEOUT))?;
     socket.set_write_timeout(Some(Duration::from_secs(1)))?;
     send_envelope(
-        &mut stream,
-        &Envelope::hello_caps(local, 0, macwinsync_core::now_ms(), INPUT_V1),
+        stream,
+        &Envelope::hello_caps(local, 0, macwinsync_core::now_ms(), caps),
     )
     .map_err(io::Error::other)?;
     stream.write_all(&[w.to_be_bytes(), h.to_be_bytes()].concat())?;
@@ -53,9 +62,12 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
     let mut active = false;
     let mut heartbeat = Instant::now();
     while t.valid() {
-        let event = Event::read(&mut stream)?;
+        let event = Event::read(stream)?;
         if !t.valid() {
             break;
+        }
+        if !unlocked() {
+            return Err(io::ErrorKind::PermissionDenied.into());
         }
         if heartbeat.elapsed() >= LINK_TIMEOUT {
             return Err(io::Error::new(
@@ -64,15 +76,19 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
             ));
         }
         match event {
+            Event::Stop => {
+                t.stop();
+                break;
+            }
             Event::Ping => {
-                let size = CGDisplay::main().bounds().size;
+                let size = desktop();
                 if !allowed() {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "Accessibility permission lost",
                     ));
                 }
-                if (size.width, size.height) != (screen.width, screen.height) {
+                if size != screen {
                     return Err(io::Error::other("Mac display size changed"));
                 }
                 heartbeat = Instant::now();
@@ -113,6 +129,7 @@ pub(super) fn receive(local: &str, t: &Ticket, mut stream: TlsServerStream) -> i
 }
 
 struct Sink {
+    screen: Desktop,
     source: CGEventSource,
     point: CGPoint,
     keys: [bool; 128],
@@ -170,7 +187,10 @@ impl Sink {
             Some(_) => (Kind::OtherMouseDragged, 2),
             None => (Kind::MouseMoved, 0),
         };
-        self.point = CGPoint::new(x as f64, y as f64);
+        self.point = CGPoint::new(
+            x as f64 + self.screen.x as f64,
+            y as f64 + self.screen.y as f64,
+        );
         let e = native(CGEvent::new_mouse_event(
             self.source.clone(),
             kind,
@@ -246,4 +266,172 @@ fn command_does_not_swallow_terminal_control() {
     keys[55] = false;
     keys[mac_key(0xa3, true).unwrap() as usize] = true;
     assert_eq!(flags(&keys), Flags::CGEventFlagControl);
+}
+
+use core_foundation::{
+    base::TCFType,
+    dictionary::{CFDictionary, CFDictionaryRef},
+    runloop::{kCFRunLoopDefaultMode, CFRunLoop},
+    string::CFString,
+};
+use core_graphics::event::{CGEventTap, CGEventTapOptions, CGEventTapPlacement, CallbackResult};
+use macwinsync_core::input::Desktop;
+extern "C" {
+    fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+}
+fn unlocked() -> bool {
+    unsafe {
+        let ptr = CGSessionCopyCurrentDictionary();
+        if ptr.is_null() {
+            return false;
+        }
+        let session =
+            CFDictionary::<CFString, core_foundation::base::CFType>::wrap_under_create_rule(ptr);
+        let locked = session
+            .find(CFString::new("CGSSessionScreenIsLocked"))
+            .is_some_and(|v| *v == core_foundation::boolean::CFBoolean::true_value().as_CFType());
+        !locked
+    }
+}
+pub(super) fn desktop() -> Desktop {
+    let mut bounds = CGDisplay::main().bounds();
+    for id in CGDisplay::active_displays().unwrap_or_default() {
+        let r = CGDisplay::new(id).bounds();
+        let right = (bounds.origin.x + bounds.size.width).max(r.origin.x + r.size.width);
+        let bottom = (bounds.origin.y + bounds.size.height).max(r.origin.y + r.size.height);
+        bounds.origin.x = bounds.origin.x.min(r.origin.x);
+        bounds.origin.y = bounds.origin.y.min(r.origin.y);
+        bounds.size.width = right - bounds.origin.x;
+        bounds.size.height = bottom - bounds.origin.y;
+    }
+    Desktop {
+        x: bounds.origin.x as i32,
+        y: bounds.origin.y as i32,
+        w: bounds.size.width as i32,
+        h: bounds.size.height as i32,
+    }
+}
+pub(super) fn cursor() -> Option<(i32, i32)> {
+    if (0..3).any(|b| unsafe { CGEventSourceButtonState(0, b) }) {
+        return None;
+    }
+    let p = CGEvent::new(CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?)
+        .ok()?
+        .location();
+    Some((p.x as i32, p.y as i32))
+}
+pub(super) fn warp((x, y): (i32, i32)) {
+    let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x as f64, y as f64));
+}
+
+fn virtual_key(code: u16) -> Option<u8> {
+    if code == 111 {
+        return Some(0x7b);
+    }
+    (0..=255u8).find(|v| mac_key(*v, true) == Some(code))
+}
+pub(super) fn forward(forward: &mut control::Forward<'_>) -> io::Result<()> {
+    use Kind::*;
+    let state = std::cell::RefCell::new(forward);
+    let display = CGDisplay::main();
+    let result = CGEventTap::with_enabled(
+        CGEventTapLocation::Session,
+        CGEventTapPlacement::HeadInsertEventTap,
+        CGEventTapOptions::Default,
+        vec![
+            MouseMoved,
+            LeftMouseDragged,
+            RightMouseDragged,
+            OtherMouseDragged,
+            LeftMouseDown,
+            LeftMouseUp,
+            RightMouseDown,
+            RightMouseUp,
+            OtherMouseDown,
+            OtherMouseUp,
+            ScrollWheel,
+            KeyDown,
+            KeyUp,
+            FlagsChanged,
+        ],
+        |_, kind, e| {
+            let mut f = state.borrow_mut();
+            if f.done || !f.t.valid() {
+                return CallbackResult::Keep;
+            }
+            let value = |field| e.get_integer_value_field(field) as i32;
+            match kind {
+                TapDisabledByTimeout | TapDisabledByUserInput => {
+                    f.done = true;
+                    return CallbackResult::Keep;
+                }
+                MouseMoved | LeftMouseDragged | RightMouseDragged | OtherMouseDragged => f.motion(
+                    value(EventField::MOUSE_EVENT_DELTA_X),
+                    value(EventField::MOUSE_EVENT_DELTA_Y),
+                ),
+                LeftMouseDown | LeftMouseUp => {
+                    f.event(Event::Button(0, matches!(kind, LeftMouseDown)))
+                }
+                RightMouseDown | RightMouseUp => {
+                    f.event(Event::Button(1, matches!(kind, RightMouseDown)))
+                }
+                OtherMouseDown | OtherMouseUp => {
+                    f.event(Event::Button(2, matches!(kind, OtherMouseDown)))
+                }
+                ScrollWheel => {
+                    let wheel =
+                        |field| value(field).saturating_mul(120).clamp(-32767, 32767) as i16;
+                    f.event(Event::Wheel(
+                        -wheel(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_2),
+                        wheel(EventField::SCROLL_WHEEL_EVENT_DELTA_AXIS_1),
+                    ))
+                }
+                KeyDown | KeyUp | FlagsChanged => {
+                    let code = value(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                    if let Some(vk) = virtual_key(code) {
+                        let down = if matches!(kind, FlagsChanged) {
+                            let mask = match code {
+                                54 | 55 => Flags::CGEventFlagCommand,
+                                56 | 60 => Flags::CGEventFlagShift,
+                                58 | 61 => Flags::CGEventFlagAlternate,
+                                59 | 62 => Flags::CGEventFlagControl,
+                                _ => return CallbackResult::Keep,
+                            };
+                            e.get_flags().contains(mask)
+                        } else {
+                            matches!(kind, KeyDown)
+                        };
+                        f.event(Event::Key(vk, down))
+                    }
+                }
+                _ => return CallbackResult::Keep,
+            }
+            CallbackResult::Drop
+        },
+        || {
+            let hidden = display.hide_cursor().is_ok();
+            loop {
+                {
+                    let f = state.borrow();
+                    if f.done || !f.t.valid() || !allowed() {
+                        break;
+                    }
+                }
+                CFRunLoop::run_in_mode(
+                    unsafe { kCFRunLoopDefaultMode },
+                    Duration::from_millis(20),
+                    false,
+                );
+            }
+            if hidden {
+                let _ = display.show_cursor();
+            }
+        },
+    );
+    if result.is_err() {
+        state.borrow().t.stop();
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }

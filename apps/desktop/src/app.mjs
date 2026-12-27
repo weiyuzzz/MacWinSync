@@ -137,6 +137,8 @@ function context() {
       render();
     },
     input: () => dialogs.input(context()),
+    reverse: () => dialogs.input(context(), true),
+    sharing: () => dialogs.sharing(context()),
     add: () => dialogs.pair(context()),
     connect: peer => dialogs.pair(context(), 'connect', peer),
     detail: peer => {

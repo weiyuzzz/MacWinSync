@@ -85,15 +85,33 @@ function inputSharing(ctx) {
     : mac ? t('Allow a Windows PC to control this Mac.', '允许一台 Windows 电脑控制这台 Mac。')
     : t('Use this PC’s mouse and keyboard on a Mac.', '使用这台电脑的键鼠操作 Mac。');
   const phases = {
+    prompting: t('Confirm the request on this computer', '请在本机确认控制请求'),
+    recovering: t('Reconnecting automatically · Up to 12 hours', '正在自动重连 · 最长 12 小时'),
     waiting: mac ? t('Waiting for Windows · 60 s to connect', '等待 Windows 在 60 秒内连接') : t('Connecting…', '连接中…'),
-    ready: t('Connected · Pointer on Windows', '已连接 · 鼠标在 Windows 上'),
-    active: t('Controlling Mac · F12 on Windows to stop', '正在控制 Mac · Windows 按 F12 结束'),
+    ready: t('Connected · Move to the shared edge', '已连接 · 移到共享边缘可跨屏'),
+    active: t('Sharing input · F12 to stop', '正在共享键鼠 · F12 结束'),
+  };
+  const saved = s.paired.find(item => item.id === s.sharing?.id && item.fingerprint === s.sharing.fingerprint);
+  const details = saved && [saved.name, s.sharing.allow && t('Trusted controller','已允许控制本机'), s.sharing.connect && t('Connect at launch','启动时连接'), s.sharing.files && t('Files enabled','已开启文件传输')].filter(Boolean).join(' · ');
+  const transfer = {
+    sending: t('Sending…','正在发送…'), receiving: t('Receiving…','正在接收…'),
+    copied: t('Ready to paste · Saved in Downloads/MacWinSync','可以粘贴 · 已存到下载/MacWinSync'),
+    received: t('Saved in Downloads/MacWinSync','已存到下载/MacWinSync'),
+    sent: t('The other device saved the files.','对端已保存文件。'),
+    failed: t('Transfer failed. Check both devices and resend to resume.','传输失败。检查两端设置后重新发送以续传。'),
   };
   return group(t('Mouse and keyboard', '鼠标与键盘'),
     s.input ? row(peer?.name ?? s.input.id, phases[s.input.phase],
       button(t('Stop sharing', '停止共享'), () => run('stop_input'), { key: 'stop-input' }))
       : row(mac ? t('Control this Mac', '控制这台 Mac') : t('Control a Mac', '控制 Mac'), hint,
-        button(t('Set up…', '设置…'), ctx.input, { key: 'setup-input', disabled: !ready || ctx.busy })));
+        button(t('Set up…', '设置…'), ctx.input, { key: 'setup-input', disabled: !ready || ctx.busy })),
+    mac && !s.input && row(t('Control Windows','控制 Windows'),t('Use this Mac’s keyboard and pointer.','使用这台 Mac 的键鼠。'),
+      button(t('Connect PC…','连接电脑…'),ctx.reverse,{disabled:!ready || ctx.busy})),
+    row(t('Layout and permissions','屏幕排列与权限'),details || t('Choose an edge, startup behavior and file access.','设置跨屏方向、自动连接和文件权限。'),
+      button(t('Configure…','配置…'),ctx.sharing,{key:'sharing'})),
+    saved && s.sharing.files && row(t('Drop files here','将文件拖到窗口内'), transfer[s.handoff] || t('Confirm before sending. Open a drop target at the shared edge.','发送前需确认。可在共享边缘显示投放区。'),
+      ['sending','receiving'].includes(s.handoff) ? button(t('Cancel','取消'),()=>run('cancel_handoff')) :
+      button(t('Toggle drop target','显示或隐藏投放区'),()=>run('drop_target'),{disabled:!ready})));
 }
 
 export function devices(ctx) {

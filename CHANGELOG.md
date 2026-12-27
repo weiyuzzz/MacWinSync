@@ -10,6 +10,14 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [1.0.0] - Hardware validation pending
+
+- Request control from either paired desktop, optionally pin one controller, restore after wake and connect at app startup.
+- Forward input only after crossing a configurable edge, without bringing up a Windows focus window. Use F12 or the tray to stop.
+- Set position, delay, speed and permissions in Devices. Use virtual desktop bounds across monitors.
+- Send confirmed selections over a dedicated TLS stream. Verify hashes, resume partial files on resend, and preserve name collisions.
+- Native platform test plan and known limitations are in docs/INPUT-SHARING.md.
+
 ## [0.7.0-beta.3] - 2026-12-16
 
 ### Fixed

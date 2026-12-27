@@ -4,6 +4,8 @@
 <dict>
     <key>NSLocalNetworkUsageDescription</key>
     <string>MacWinSync needs access to your local network to discover and sync with your other devices on the same Wi-Fi.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Save files from your selected paired device in Downloads/MacWinSync.</string>
     <key>NSBonjourServices</key>
     <array>
         <string>_macwinsync._tcp</string>

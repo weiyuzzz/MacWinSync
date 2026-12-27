@@ -1,4 +1,4 @@
-# MacWinSync — DESIGN.md (v0.7.0-beta.3)
+# MacWinSync — DESIGN.md (v1.0.0)
 
 ## Goal
 Seamless clipboard TEXT sync + LAN device pairing between macOS and Windows,

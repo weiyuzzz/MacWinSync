@@ -20,6 +20,7 @@ mod commands;
 mod consts;
 mod dial;
 mod discovery;
+mod handoff;
 mod input;
 mod logger;
 mod pairing;
@@ -504,6 +505,9 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             get_status,
             input::start_input,
+            input::configure_sharing,
+            handoff::drop_target,
+            handoff::cancel_handoff,
             input::stop_input,
             set_paused,
             allow_pairing,
@@ -536,6 +540,9 @@ fn main() {
             set_auto_start
         ])
         .setup(move |app| {
+            #[cfg(any(windows, target_os = "macos"))]
+            input::startup(app.state::<Arc<AppState>>().inner().clone());
+            let _ = input::APP.set(app.handle().clone());
             // Status window (finding 1): hosts the pairing form and shows
             // this device's pairing code. Visible at startup (v0.2.1):
             // a window created hidden and shown later from the tray did
@@ -551,6 +558,7 @@ fn main() {
                     .min_inner_size(600.0, 500.0)
                     .build()?;
 
+            handoff::bind(&_window);
             let show_item = MenuItem::with_id(app, "show", "Show status", true, None::<&str>)?;
             let pause_item = MenuItem::with_id(app, "pause", "Pause sync", true, None::<&str>)?;
             let code_item =
@@ -570,12 +578,20 @@ fn main() {
                 true,
                 None::<&str>,
             )?;
+            let stop_input_item = MenuItem::with_id(
+                app,
+                "stop_input",
+                "Stop mouse and keyboard sharing",
+                true,
+                None::<&str>,
+            )?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit MacWinSync", true, None::<&str>)?;
             let menu = Menu::with_items(
                 app,
                 &[
                     &show_item,
                     &pause_item,
+                    &stop_input_item,
                     &code_item,
                     &allow_item,
                     &folder_item,
@@ -658,6 +674,7 @@ fn main() {
                     state.push_log("warn", format!("could not open sync folder: {error}"));
                 }
             }
+            "stop_input" => input::stop_input(app.clone()),
             "quit" => {
                 let state: State<'_, Arc<AppState>> = app.state();
                 state.input.stop(None);

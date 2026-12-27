@@ -1,226 +1,62 @@
-//! A dedicated, visible foreground window receives ordinary key messages
-//! and foreground-only Raw Input. No global keyboard or mouse hooks.
-use super::Ticket;
-use macwinsync_core::input::{mac_key, Event, Pointer};
-use std::{io, mem::size_of, ptr::null_mut, sync::atomic::Ordering, time::Duration};
+//! No focus window. Install the filters on the forwarding thread only while
+//! the pointer is on the remote desktop. Never persist keystrokes.
+use super::*;
+use macwinsync_core::{
+    input::{mac_key, Desktop, Event},
+    protocol::Envelope,
+    transport::send_envelope,
+};
+use std::{
+    cell::RefCell,
+    io::{self, Write},
+    mem::size_of,
+    ptr::null_mut,
+};
 use windows_sys::Win32::{
-    Foundation::{HWND, POINT, RECT},
-    UI::{Input::*, WindowsAndMessaging::*},
+    Foundation::POINT,
+    System::StationsAndDesktops::*,
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-#[link(name = "imm32")]
-extern "system" {
-    fn ImmAssociateContextEx(hwnd: HWND, context: *mut std::ffi::c_void, flags: u32) -> i32;
-    fn ImmGetVirtualKey(hwnd: HWND) -> u32;
-}
-
-struct Window(HWND);
-impl Drop for Window {
-    fn drop(&mut self) {
-        // SAFETY: this thread owns the window and its mouse registration.
-        unsafe {
-            let remove = RAWINPUTDEVICE {
-                usUsagePage: 1,
-                usUsage: 2,
-                dwFlags: RIDEV_REMOVE,
-                hwndTarget: null_mut(),
-            };
-            RegisterRawInputDevices(&remove, 1, size_of::<RAWINPUTDEVICE>() as u32);
-            DestroyWindow(self.0);
-        }
-    }
-}
-
-// Raw Input reports relative motion but does not constrain the system
-// pointer. Only own the clip while our visible control window has focus.
-struct CursorGuard {
-    restore: POINT,
-    clip: RECT,
-}
-
-impl CursorGuard {
-    fn acquire(window: &Window) -> io::Result<Self> {
-        let mut restore = POINT::default();
-        let mut bounds = RECT::default();
-        // SAFETY: the window lives on this thread and both outputs are valid.
-        unsafe {
-            if GetCursorPos(&mut restore) == 0 || GetWindowRect(window.0, &mut bounds) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let x = (bounds.left + bounds.right) / 2;
-            let y = (bounds.top + bounds.bottom) / 2;
-            let clip = RECT {
-                left: x,
-                top: y,
-                right: x + 1,
-                bottom: y + 1,
-            };
-            if GetForegroundWindow() != window.0 {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            if ClipCursor(&clip) == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            ShowCursor(0);
-            SetCursor(null_mut());
-            Ok(Self { restore, clip })
-        }
-    }
-
-    fn owns_clip(&self) -> bool {
-        let mut r = RECT::default();
-        // SAFETY: r is a writable RECT for this call.
-        (unsafe { GetClipCursor(&mut r) != 0 })
-            && r.left == self.clip.left
-            && r.top == self.clip.top
-            && r.right == self.clip.right
-            && r.bottom == self.clip.bottom
-    }
-}
-
-impl Drop for CursorGuard {
-    fn drop(&mut self) {
-        // SAFETY: balance ShowCursor on the acquiring thread. Never remove a
-        // replacement clip installed by a different foreground application.
-        unsafe {
-            if self.owns_clip() {
-                ClipCursor(null_mut());
-                SetCursorPos(self.restore.x, self.restore.y);
-            }
-            ShowCursor(1);
-            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
-        }
-    }
-}
-
-fn foreground(t: &Ticket, edge: i32, y: i32, log: &impl Fn(&str)) -> io::Result<Window> {
-    let label: Vec<_> = "MacWinSync    •    Mac    |    F12  →  Windows\0"
-        .encode_utf16()
-        .collect();
-    // SAFETY: system STATIC class, NUL-terminated text copied during creation.
+pub(super) fn allowed() -> bool {
     unsafe {
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
-            windows_sys::w!("STATIC"),
-            label.as_ptr(),
-            WS_POPUP | WS_BORDER | WS_VISIBLE | 0x301, // center, center image, notify
-            (GetSystemMetrics(SM_CXSCREEN) - 340) / 2,
-            24,
-            340,
-            44,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            null_mut(),
-        );
-        if hwnd.is_null() {
-            return Err(io::Error::last_os_error());
+        let h = OpenInputDesktop(0, 0, DESKTOP_READOBJECTS);
+        if h.is_null() {
+            return false;
         }
-        let window = Window(hwnd);
-        // The temporary capture window has no text field. Leave composition
-        // to the Mac, without changing the Windows user's input source.
-        if ImmAssociateContextEx(hwnd, null_mut(), 0) == 0 {
-            log("Input: IME isolation unavailable; using virtual-key recovery");
-        }
-        SetForegroundWindow(hwnd);
-        // Allow pending activation messages to settle. Never synthesize input.
-        for delay in [12, 24, 48] {
-            if GetForegroundWindow() == hwnd || !t.valid() {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(delay));
-            let mut pos = POINT::default();
-            if GetCursorPos(&mut pos) == 0 || (pos.x - edge).abs() > 4 {
-                break;
-            }
-            SetForegroundWindow(hwnd);
-        }
-        if GetForegroundWindow() != hwnd {
-            log("Input on Windows: click edge prompt to activate Mac");
-            let x = (edge - 219).max(0);
-            let top = (y - 22).clamp(0, (GetSystemMetrics(SM_CYSCREEN) - 44).max(0));
-            SetWindowTextW(hwnd, windows_sys::w!("点击切换到 Mac  /  Click for Mac"));
-            SetWindowPos(hwnd, HWND_TOPMOST, x, top, 220, 44, SWP_NOACTIVATE);
-            let start = std::time::Instant::now();
-            let mut pressed = false;
-            let mut clicked = false;
-            while t.valid() && start.elapsed() < Duration::from_secs(3) {
-                let mut pos = POINT::default();
-                if GetCursorPos(&mut pos) == 0
-                    || pos.x < x
-                    || pos.x >= x + 220
-                    || pos.y < top
-                    || pos.y >= top + 44
-                {
-                    break;
-                }
-                let mut msg = MSG::default();
-                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
-                    std::thread::sleep(Duration::from_millis(10));
-                    continue;
-                }
-                if msg.message == WM_QUIT
-                    || msg.message == WM_CLOSE
-                    || (msg.message == WM_KEYDOWN && msg.wParam == 0x7b)
-                {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                if msg.hwnd == hwnd && msg.message == WM_LBUTTONDOWN {
-                    pressed = true;
-                }
-                if msg.hwnd == hwnd && msg.message == WM_LBUTTONUP && pressed {
-                    SetForegroundWindow(hwnd);
-                    clicked = true;
-                    break;
-                }
-                DispatchMessageW(&msg);
-            }
-            if !clicked || GetForegroundWindow() != hwnd {
-                return Err(io::ErrorKind::PermissionDenied.into());
-            }
-            SetWindowTextW(hwnd, label.as_ptr());
-            SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                (GetSystemMetrics(SM_CXSCREEN) - 340) / 2,
-                24,
-                340,
-                44,
-                SWP_NOACTIVATE,
-            );
-        }
-        if !t.valid() {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let mouse = RAWINPUTDEVICE {
-            usUsagePage: 1,
-            usUsage: 2,
-            dwFlags: RIDEV_NOLEGACY,
-            hwndTarget: hwnd,
-        };
-        if RegisterRawInputDevices(&mouse, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(window)
+        let mut name = [0u16; 64];
+        let ok =
+            GetUserObjectInformationW(h, UOI_NAME, name.as_mut_ptr().cast(), 128, null_mut()) != 0;
+        CloseDesktop(h);
+        ok && name[7] == 0
+            && name[..7]
+                .iter()
+                .zip(b"default")
+                .all(|(a, b)| *a <= 127 && (*a as u8).eq_ignore_ascii_case(b))
     }
 }
-
-fn raw_mouse(msg: &MSG) -> Option<RAWMOUSE> {
-    let mut raw = RAWINPUT::default();
-    let mut size = size_of::<RAWINPUT>() as u32;
-    // SAFETY: only called for WM_INPUT; check size and union tag first.
+pub(super) fn desktop() -> Desktop {
     unsafe {
-        let n = GetRawInputData(
-            msg.lParam as _,
-            RID_INPUT,
-            (&mut raw as *mut RAWINPUT).cast(),
-            &mut size,
-            size_of::<RAWINPUTHEADER>() as u32,
-        );
-        if n != size_of::<RAWINPUT>() as u32 || raw.header.dwType != RIM_TYPEMOUSE {
+        Desktop {
+            x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        }
+    }
+}
+pub(super) fn cursor() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pos = POINT::default();
+        if GetCursorPos(&mut pos) == 0 || [1, 2, 4].iter().any(|k| GetAsyncKeyState(*k) < 0) {
             return None;
         }
-        Some(raw.data.mouse)
+        Some((pos.x, pos.y))
+    }
+}
+pub(super) fn warp((x, y): (i32, i32)) {
+    unsafe {
+        SetCursorPos(x, y);
     }
 }
 
@@ -266,190 +102,287 @@ fn input_shift_tap() {
     }
 }
 
-fn key(msg: &MSG) -> u8 {
-    let extended = msg.lParam & (1 << 24) != 0;
-    let vk = if msg.wParam == 0xe5 && msg.message == WM_KEYDOWN {
-        // SAFETY: this is the current input message on the window's own thread.
-        unsafe { ImmGetVirtualKey(msg.hwnd) as u8 }
-    } else {
-        msg.wParam as u8
-    };
-    match vk {
-        0x11 if extended => 0xa3,
-        0x12 if extended => 0xa5,
-        0x10 if (msg.lParam >> 16) & 255 == 0x36 => 0xa1,
-        other => other,
+enum Action {
+    Event(Event),
+    Motion(i32, i32),
+}
+#[derive(Default)]
+struct Queue {
+    items: Vec<Action>,
+    anchor: (i32, i32),
+    shift: ShiftTap,
+    buttons: u8,
+}
+thread_local! {static QUEUE:RefCell<Queue>=RefCell::default();}
+fn queue(f: impl FnOnce(&mut Queue)) {
+    QUEUE.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.items.len() > 256 {
+            q.items.clear();
+            q.items.push(Action::Event(Event::Stop));
+        } else {
+            f(&mut q)
+        }
+    });
+}
+unsafe extern "system" fn key(code: i32, msg: usize, data: isize) -> isize {
+    if code < 0 {
+        return CallNextHookEx(null_mut(), code, msg, data);
+    }
+    let k = &*(data as *const KBDLLHOOKSTRUCT);
+    if k.flags & LLKHF_INJECTED != 0 {
+        return CallNextHookEx(null_mut(), code, msg, data);
+    }
+    let vk = k.vkCode as u8;
+    let down = matches!(msg as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+    queue(|q| {
+        let tap = q.shift.update(vk, down, k.time, q.buttons);
+        if vk == 0x7b || mac_key(vk, true).is_some() {
+            q.items.push(Action::Event(Event::Key(vk, down)))
+        }
+        if tap {
+            for (v, d) in [(0xa3, true), (32, true), (32, false), (0xa3, false)] {
+                q.items.push(Action::Event(Event::Key(v, d)))
+            }
+        }
+    });
+    1
+}
+unsafe extern "system" fn mouse(code: i32, msg: usize, data: isize) -> isize {
+    if code < 0 {
+        return CallNextHookEx(null_mut(), code, msg, data);
+    }
+    let m = &*(data as *const MSLLHOOKSTRUCT);
+    if m.flags & LLMHF_INJECTED != 0 {
+        return CallNextHookEx(null_mut(), code, msg, data);
+    }
+    queue(|q| {
+        let delta = (m.mouseData >> 16) as i16;
+        let event = match msg as u32 {
+            WM_MOUSEMOVE => {
+                q.items
+                    .push(Action::Motion(m.pt.x - q.anchor.0, m.pt.y - q.anchor.1));
+                return;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => Event::Button(0, msg as u32 == WM_LBUTTONDOWN),
+            WM_RBUTTONDOWN | WM_RBUTTONUP => Event::Button(1, msg as u32 == WM_RBUTTONDOWN),
+            WM_MBUTTONDOWN | WM_MBUTTONUP => Event::Button(2, msg as u32 == WM_MBUTTONDOWN),
+            WM_MOUSEWHEEL => Event::Wheel(0, delta),
+            WM_MOUSEHWHEEL => Event::Wheel(delta, 0),
+            _ => return,
+        };
+        if let Event::Button(i, d) = event {
+            if d {
+                q.buttons |= 1 << i
+            } else {
+                q.buttons &= !(1 << i)
+            }
+        }
+        q.shift.candidate = None;
+        q.items.push(Action::Event(event))
+    });
+    1
+}
+struct Hooks(HHOOK, HHOOK);
+impl Drop for Hooks {
+    fn drop(&mut self) {
+        unsafe {
+            UnhookWindowsHookEx(self.0);
+            UnhookWindowsHookEx(self.1);
+            QUEUE.with(|q| *q.borrow_mut() = Queue::default());
+        }
     }
 }
-
-pub(super) fn capture(
-    t: &Ticket,
-    mut p: Pointer,
-    tx: super::send::Outbox,
-    log: impl Fn(&str),
-) -> io::Result<()> {
-    let send = |event| tx.send(event);
-    // SAFETY: message processing stays on the creating thread. No input is
-    // forwarded in local mode. All handles are released on every return path.
+pub(super) fn forward(f: &mut control::Forward<'_>) -> io::Result<()> {
     unsafe {
-        let width = GetSystemMetrics(SM_CXSCREEN);
-        let height = GetSystemMetrics(SM_CYSCREEN);
-        if width < 8 || height < 8 {
-            return Err(io::ErrorKind::InvalidData.into());
+        let anchor = (
+            GetSystemMetrics(SM_CXSCREEN) / 2,
+            GetSystemMetrics(SM_CYSCREEN) / 2,
+        );
+        warp(anchor);
+        queue(|q| q.anchor = anchor);
+        let hooks = Hooks(
+            SetWindowsHookExW(WH_KEYBOARD_LL, Some(key), null_mut(), 0),
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), null_mut(), 0),
+        );
+        if hooks.0.is_null() || hooks.1.is_null() {
+            f.t.stop();
+            return Err(io::Error::last_os_error());
         }
-        let edge = if p.mac_left { 0 } else { width - 1 };
-        let mut first = true;
-        let mut armed = false;
-        let mut reported_absolute = false;
-        while t.valid() {
-            if !first {
-                let mut pos = POINT::default();
-                let visible = GetCursorPos(&mut pos) != 0 && (0..height).contains(&pos.y);
-                if visible && (2..width - 2).contains(&pos.x) {
-                    armed = true;
-                }
-                if !visible || !armed || pos.x != edge {
-                    std::thread::sleep(Duration::from_millis(12));
-                    continue;
-                }
-                p.x = if p.mac_left { p.width - 3 } else { 2 };
-                p.y = (i64::from(pos.y) * i64::from(p.height) / i64::from(height)) as u16;
-            }
-            armed = false;
-            let mut entry = POINT::default();
-            GetCursorPos(&mut entry);
-            let window = match foreground(t, edge, entry.y, &log) {
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                    first = false;
-                    log("Input on Windows: focus denied, move away from edge to retry");
-                    continue;
-                }
-                result => result?,
-            };
-            first = false;
-            let mut cursor = CursorGuard::acquire(&window)?;
-            let mut crossed = false;
-            let mut buttons = 0u8;
-            let mut shift = ShiftTap::default();
-            send(Event::Enter(p.x, p.y))?;
-            t.active.store(true, Ordering::Release);
-            log("Input controlling Mac");
-            'active: while t.valid() {
-                if GetForegroundWindow() != window.0 || !cursor.owns_clip() {
+        let mut msg = MSG::default();
+        while f.t.valid() && !f.done && allowed() {
+            MsgWaitForMultipleObjectsEx(0, null_mut(), 25, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.message == WM_QUIT {
+                    f.t.stop();
                     break;
                 }
-                let mut msg = MSG::default();
-                if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) == 0 {
-                    MsgWaitForMultipleObjectsEx(
-                        0,
-                        null_mut(),
-                        30,
-                        QS_ALLINPUT,
-                        MWMO_INPUTAVAILABLE,
-                    );
-                    continue;
+                DispatchMessageW(&msg);
+            }
+            let batch = QUEUE.with(|q| std::mem::take(&mut q.borrow_mut().items));
+            for a in batch {
+                match a {
+                    Action::Motion(x, y) => f.motion(x, y),
+                    Action::Event(e) => f.event(e),
                 }
-                if msg.message == WM_QUIT || msg.message == WM_CLOSE {
-                    t.stop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn inject(input: INPUT) -> io::Result<()> {
+    if unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) } != 1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[derive(Default)]
+struct Sink {
+    keys: std::collections::BTreeSet<u8>,
+    buttons: [bool; 3],
+}
+impl Sink {
+    fn apply(&mut self, e: Event) -> io::Result<()> {
+        let mut input = INPUT::default();
+        match e {
+            Event::Key(k, down) => {
+                if !down && !self.keys.contains(&k) {
                     return Ok(());
                 }
-                if GetForegroundWindow() != window.0 {
-                    break;
-                }
-                if msg.hwnd != window.0 {
-                    DispatchMessageW(&msg);
-                    continue;
-                }
-                match msg.message {
-                    WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
-                        let vk = key(&msg);
-                        if vk == 0x7b {
-                            log("Input stopped with F12");
-                            t.stop();
-                            return Ok(());
-                        }
-                        let down = matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN);
-                        let tap = shift.update(vk, down, msg.time, buttons);
-                        if mac_key(vk, true).is_some() {
-                            send(Event::Key(vk, down))?;
-                        }
-                        if tap {
-                            // Right Control always maps to Mac Control, regardless of swap.
-                            for (key, pressed) in
-                                [(0xa3, true), (0x20, true), (0x20, false), (0xa3, false)]
-                            {
-                                send(Event::Key(key, pressed))?;
-                            }
-                        }
-                    }
-                    WM_INPUT => {
-                        let mouse = raw_mouse(&msg);
-                        DefWindowProcW(window.0, msg.message, msg.wParam, msg.lParam);
-                        let Some(m) = mouse else { continue };
-                        if m.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
-                            if !reported_absolute {
-                                log("Input ignored absolute pointing device");
-                                reported_absolute = true;
-                            }
-                            continue;
-                        }
-                        let b = m.Anonymous.Anonymous;
-                        let flags = u32::from(b.usButtonFlags);
-                        if flags != 0 {
-                            shift.candidate = None;
-                        }
-                        if m.lLastX != 0 || m.lLastY != 0 {
-                            let event =
-                                p.advance(m.lLastX, m.lLastY, buttons != 0 || flags & 0x15 != 0);
-                            if event == Event::Leave {
-                                crossed = true;
-                                break 'active;
-                            }
-                            send(event)?;
-                        }
-                        for i in 0..3 {
-                            for down in [true, false] {
-                                if flags & (1 << (2 * i + u8::from(!down))) != 0 {
-                                    if down {
-                                        buttons |= 1 << i;
-                                    } else {
-                                        buttons &= !(1 << i);
-                                    }
-                                    send(Event::Button(i, down))?;
-                                }
-                            }
-                        }
-                        let delta = b.usButtonData as i16;
-                        if flags & RI_MOUSE_WHEEL != 0 {
-                            send(Event::Wheel(0, delta))?
-                        }
-                        if flags & RI_MOUSE_HWHEEL != 0 {
-                            send(Event::Wheel(delta, 0))?
-                        }
-                    }
-                    _ => {
-                        DispatchMessageW(&msg);
-                    }
-                }
-            }
-            t.active.store(false, Ordering::Release);
-            if crossed {
-                cursor.restore = POINT {
-                    x: if p.mac_left { 4 } else { width - 5 },
-                    y: (i64::from(p.y) * i64::from(height) / i64::from(p.height)) as i32,
-                };
-            }
-            drop(cursor);
-            drop(window);
-            if t.valid() {
-                send(Event::Leave)?;
-                log(if crossed {
-                    "Input returned to Windows at edge"
+                input.r#type = INPUT_KEYBOARD;
+                let ext = if matches!(k, 0x21..=0x28 | 0x2e | 0x5b | 0x5c | 0xa3 | 0xa5) {
+                    KEYEVENTF_EXTENDEDKEY
                 } else {
-                    "Input returned to Windows: focus or cursor confinement lost"
-                });
+                    0
+                };
+                input.Anonymous.ki = KEYBDINPUT {
+                    wVk: k.into(),
+                    dwFlags: ext | if down { 0 } else { KEYEVENTF_KEYUP },
+                    ..Default::default()
+                };
+                inject(input)?;
+                if down {
+                    self.keys.insert(k);
+                } else {
+                    self.keys.remove(&k);
+                }
             }
+            Event::Button(i, d) => {
+                let j = i as usize;
+                if self.buttons[j] == d {
+                    return Ok(());
+                }
+                input.Anonymous.mi = MOUSEINPUT {
+                    dwFlags: if d {
+                        [
+                            MOUSEEVENTF_LEFTDOWN,
+                            MOUSEEVENTF_RIGHTDOWN,
+                            MOUSEEVENTF_MIDDLEDOWN,
+                        ][j]
+                    } else {
+                        [
+                            MOUSEEVENTF_LEFTUP,
+                            MOUSEEVENTF_RIGHTUP,
+                            MOUSEEVENTF_MIDDLEUP,
+                        ][j]
+                    },
+                    ..Default::default()
+                };
+                inject(input)?;
+                self.buttons[j] = d;
+            }
+            Event::Wheel(x, y) => {
+                for (n, flag) in [(x, MOUSEEVENTF_HWHEEL), (y, MOUSEEVENTF_WHEEL)] {
+                    if n != 0 {
+                        input.Anonymous.mi = MOUSEINPUT {
+                            dwFlags: flag,
+                            mouseData: n as u32,
+                            ..Default::default()
+                        };
+                        inject(input)?
+                    }
+                }
+            }
+            _ => return Err(io::ErrorKind::InvalidData.into()),
         }
+        Ok(())
+    }
+    fn release(&mut self) {
+        for k in self.keys.clone() {
+            let _ = self.apply(Event::Key(k, false));
+        }
+        for i in 0..3 {
+            let _ = self.apply(Event::Button(i, false));
+        }
+    }
+}
+impl Drop for Sink {
+    fn drop(&mut self) {
+        self.release()
+    }
+}
+pub(super) fn receive(
+    local: &str,
+    t: &Ticket,
+    s: &mut TlsServerStream,
+    caps: u32,
+) -> io::Result<()> {
+    let d = desktop();
+    if !(8..=65535).contains(&d.w) || !(8..=65535).contains(&d.h) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut sink = Sink::default();
+    s.get_ref().set_nodelay(true)?;
+    s.get_ref().set_read_timeout(Some(LINK_TIMEOUT))?;
+    s.get_ref()
+        .set_write_timeout(Some(Duration::from_secs(1)))?;
+    send_envelope(
+        s,
+        &Envelope::hello_caps(local, 0, macwinsync_core::now_ms(), caps),
+    )
+    .map_err(io::Error::other)?;
+    s.write_all(&[(d.w as u16).to_be_bytes(), (d.h as u16).to_be_bytes()].concat())?;
+    s.flush()?;
+    let mut active = false;
+    let mut pulse = Instant::now();
+    while t.valid() {
+        let event = Event::read(s)?;
+        if !t.valid() {
+            break;
+        }
+        if !allowed() || pulse.elapsed() > LINK_TIMEOUT {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match event {
+            Event::Stop => {
+                t.stop();
+                break;
+            }
+            Event::Ping => {
+                if d != desktop() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                pulse = Instant::now();
+                s.write_all(&[1])?;
+                s.flush()?
+            }
+            Event::Leave if active => {
+                sink.release();
+                active = false;
+            }
+            Event::Enter(x, y) | Event::Move(x, y)
+                if active == matches!(event, Event::Move(..))
+                    && i32::from(x) < d.w
+                    && i32::from(y) < d.h =>
+            {
+                active = true;
+                warp((d.x + i32::from(x), d.y + i32::from(y)))
+            }
+            _ if active => sink.apply(event)?,
+            _ => return Err(io::ErrorKind::InvalidData.into()),
+        }
+        t.active.store(active, Ordering::Release);
     }
     Ok(())
 }

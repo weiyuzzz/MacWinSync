@@ -18,6 +18,7 @@ pub enum Event {
     Wheel(i16, i16),
     Key(u8, bool),
     Leave,
+    Stop,
 }
 
 impl Event {
@@ -29,6 +30,7 @@ impl Event {
             Self::Button(b, d) => (3, b as u16, d as u16),
             Self::Wheel(x, y) => (4, x as u16, y as u16),
             Self::Key(k, d) => (5, k as u16, d as u16),
+            Self::Stop => (7, 0, 0),
             Self::Leave => (6, 0, 0),
         };
         let [a, b] = x.to_be_bytes();
@@ -49,6 +51,7 @@ impl Event {
             (3, 0..=2, 0..=1) => Self::Button(b, d != 0),
             (4, _, _) => Self::Wheel(x as i16, y as i16),
             (5, 0..=255, 0..=1) if mac_key(b, true).is_some() => Self::Key(b, d != 0),
+            (7, 0, 0) => Self::Stop,
             (6, 0, 0) => Self::Leave,
             _ => return Err(io::ErrorKind::InvalidData.into()),
         })
@@ -173,6 +176,7 @@ mod tests {
             Event::Move(3000, 2000),
             Event::Ping,
             Event::Leave,
+            Event::Stop,
         ] {
             let mut bytes = vec![];
             event.write(&mut bytes).unwrap();
@@ -213,5 +217,100 @@ mod tests {
         p.mac_left = true;
         assert_eq!(p.advance(-1, -80, false), Event::Move(0, 0));
         assert_eq!(p.advance(100, 1, false), Event::Leave);
+    }
+}
+
+/// Virtual desktop coordinates, including monitors left of or above the primary.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Desktop {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+impl Desktop {
+    /// 0 right, 1 left, 2 above, 3 below.
+    pub fn edge(self, side: u8, x: i32, y: i32) -> Option<f64> {
+        let (x, y) = (x - self.x, y - self.y);
+        if !(0..self.w).contains(&x) || !(0..self.h).contains(&y) {
+            return None;
+        }
+        match side {
+            0 if x == self.w - 1 => Some(y as f64 / self.h as f64),
+            1 if x == 0 => Some(y as f64 / self.h as f64),
+            2 if y == 0 => Some(x as f64 / self.w as f64),
+            3 if y == self.h - 1 => Some(x as f64 / self.w as f64),
+            _ => None,
+        }
+    }
+    pub fn inset(self, side: u8, f: f64) -> (i32, i32) {
+        let f = f.clamp(0., 0.999999);
+        let (x, y) = match side {
+            0 => (self.w - 5, (self.h as f64 * f) as i32),
+            1 => (4, (self.h as f64 * f) as i32),
+            2 => ((self.w as f64 * f) as i32, 4),
+            _ => ((self.w as f64 * f) as i32, self.h - 5),
+        };
+        (self.x + x, self.y + y)
+    }
+}
+impl Pointer {
+    pub fn enter(&mut self, side: u8, f: f64) -> Event {
+        let (x, y) = Desktop {
+            x: 0,
+            y: 0,
+            w: self.width.into(),
+            h: self.height.into(),
+        }
+        .inset(side ^ 1, f);
+        self.x = x as u16;
+        self.y = y as u16;
+        Event::Enter(self.x, self.y)
+    }
+    pub fn motion(&mut self, side: u8, dx: i32, dy: i32, drag: bool) -> Event {
+        let y = i32::from(self.y).saturating_add(dy);
+        self.mac_left = side == 1;
+        let event = self.advance(dx, dy, drag || side >= 2);
+        if !drag && ((side == 2 && y >= self.height.into()) || (side == 3 && y < 0)) {
+            Event::Leave
+        } else {
+            event
+        }
+    }
+    pub fn fraction(&self, side: u8) -> f64 {
+        if side < 2 {
+            self.y as f64 / self.height as f64
+        } else {
+            self.x as f64 / self.width as f64
+        }
+    }
+}
+#[test]
+fn four_edges_with_negative_origin() {
+    let d = Desktop {
+        x: -1920,
+        y: -200,
+        w: 3840,
+        h: 1280,
+    };
+    let mut p = Pointer {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+        mac_left: false,
+    };
+    for (side, x, y, dx, dy) in [
+        (0, 1919, 440, -10, 0),
+        (1, -1920, 440, 10, 0),
+        (2, 0, -200, 0, 10),
+        (3, 0, 1079, 0, -10),
+    ] {
+        let f = d.edge(side, x, y).unwrap();
+        assert_eq!(f, 0.5);
+        p.enter(side, f);
+        assert_ne!(p.motion(side, dx, dy, true), Event::Leave);
+        assert_eq!(p.motion(side, dx, dy, false), Event::Leave);
+        assert_eq!(p.fraction(side), f);
     }
 }

@@ -71,6 +71,8 @@ pub(crate) struct NearbyDevice {
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct Status {
     input: Option<crate::input::Status>,
+    sharing: macwinsync_core::store::Sharing,
+    handoff: &'static str,
     platform: &'static str,
     discovery_available: bool,
     discovered: Vec<NearbyDevice>,
@@ -264,6 +266,8 @@ pub(crate) async fn get_status(app: AppHandle) -> Result<Status, String> {
     discovered.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(Status {
         input: state.input.status(),
+        sharing: state.store.sharing(),
+        handoff: crate::handoff::status(),
         platform: std::env::consts::OS,
         discovery_available,
         discovered,
@@ -485,7 +489,7 @@ pub(crate) fn open_log_file(state: State<'_, Arc<AppState>>) -> Result<String, S
 #[tauri::command]
 pub(crate) fn remove_peer(app: AppHandle, id: String) -> Result<(), String> {
     let state: Arc<AppState> = app.state::<Arc<AppState>>().inner().clone();
-    state.input.stop(Some(&id));
+    crate::input::forget(&state, &id)?;
     // Take the connection out of the map and replace its stream with a
     // dead one: dropping the original shuts the socket down.
     let live = lock_or_recover(&state.conns, "conns", &state.file_logger).remove(&id);
@@ -992,6 +996,7 @@ pub(crate) fn apply_paused(app: &AppHandle, state: &Arc<AppState>, paused: bool)
     if paused {
         state.input.stop(None);
         state.streamed.cancel();
+        crate::handoff::cancel_handoff();
     }
     state.push_log(
         "info",

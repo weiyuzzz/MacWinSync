@@ -499,7 +499,7 @@ impl AppState {
     /// holds its connection lock for at most `READ_POLL_TIMEOUT`
     /// (50 ms), so the blocking take below is bounded.
     pub(crate) fn drop_all_conns(&self) {
-        self.input.stop(None);
+        self.input.wake();
         self.streamed.cancel();
         let conns: Vec<(String, SharedConn)> =
             lock_or_recover(&self.conns, "conns", &self.file_logger)

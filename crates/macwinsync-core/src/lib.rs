@@ -16,6 +16,7 @@ pub mod protocol;
 pub mod store;
 pub mod sync;
 pub mod syncfolder;
+pub mod transfer;
 pub mod transport;
 pub mod wake;
 

@@ -332,7 +332,7 @@ pub(crate) fn sync_autostart_on_startup(state: &Arc<AppState>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
 

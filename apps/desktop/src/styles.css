@@ -167,3 +167,33 @@ progress { display: block; width: 100%; height: 7px; accent-color: var(--accent)
 
 .legacy-backdrop { position: fixed; inset: 0; z-index: 4; background: var(--backdrop); }
 .legacy-modal { z-index: 5; position: fixed; top: 50%; left: 50%; margin: 0; transform: translate(-50%, -50%); overflow: auto; }
+
+.display-map { position:relative; height:148px; background:var(--subtle); border:1px solid var(--border); border-radius:var(--radius); }
+.display-map span { position:absolute; left:50%; top:50%; transform:translate(-50%,-50%); width:28%; height:40px; display:grid; place-items:center; font-size:12px; border:1px solid var(--rail); border-radius:4px; background:var(--surface); }
+.display-map .remote-screen { background:var(--accent-soft); color:var(--accent); border-color:var(--accent); cursor:grab; touch-action:none; user-select:none; }
+.display-map[data-side="0"] .remote-screen {left:81%}
+.display-map[data-side="1"] .remote-screen {left:19%}
+.display-map[data-side="2"] .remote-screen {top:18%}
+.display-map[data-side="3"] .remote-screen {top:82%}
+.share-numbers {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px}
+.share-numbers .field {margin-top:0}
+.share-check {display:flex;align-items:center;gap:8px;margin:6px 0}
+.share-check input {min-height:18px;width:16px;accent-color:var(--accent)}
+.share-tabs {display:flex;gap:16px;margin:0 0 12px;border-bottom:1px solid var(--border)}
+.share-tabs .button {border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:0;color:var(--secondary)}
+.share-tabs [aria-pressed="true"] {color:var(--accent);border-color:var(--accent)}
+.sharing-dialog .dialog-head, .sharing-dialog .dialog-footer {position:sticky;background:var(--background);z-index:1}
+.sharing-dialog .dialog-head {top:0;padding:10px 0;margin:0}
+.sharing-dialog .dialog-inner {padding-block:0}
+.sharing-dialog .dialog-footer {bottom:0;padding:10px 0;margin:0;border-top:1px solid var(--border)}
+.sharing-dialog .field {margin:8px 0}
+.sharing-dialog p {font-size:12px;margin:8px 0}
+.sharing-dialog {scroll-padding-block:56px}
+@media (max-height:550px) {
+  .sharing-dialog {max-height:calc(100vh - 18px)}
+  .sharing-dialog .dialog-head,.sharing-dialog .dialog-footer {padding:6px 0}
+  .sharing-dialog .display-map {height:114px}
+  .sharing-dialog .display-map span {height:30px}
+  .sharing-dialog .share-tabs {margin-bottom:8px}
+  .sharing-dialog .share-tabs .button {min-height:28px}
+}

@@ -30,11 +30,9 @@
 </p>
 <p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
-## Download (v0.7.0-beta.3)
+## Download (v1.0.0)
 
-- **v0.7.0-beta.3 (pre-release):** [Test mouse and keyboard sharing](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.7.0-beta.3). Install the beta on both computers.
-
-- **v0.6.0 (latest release):** [MacWinSync 0.6.0](https://github.com/weiyuzzz/MacWinSync/releases/tag/v0.6.0). Update both devices for the new desktop UI and automatic reconnection after sleep.
+- **v1.0.0 (latest release):** [Download the macOS and Windows installers](https://github.com/weiyuzzz/MacWinSync/releases/tag/v1.0.0). Update both computers for bidirectional input, automatic reconnection, screen placement and file handoff. [Setup and verification guide](docs/INPUT-SHARING.md). Physical two-device and long-duration validation are pending.
 
 Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/releases/latest) for your computer below.
 
@@ -54,16 +52,11 @@ The current installers are unsigned. Check the release's `SHA256SUMS.txt` before
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.
 
-## Input sharing preview (v0.7.0-beta.3)
+## Input sharing
 
-Both devices need a build containing these changes. The v0.6.0 installers do not include this preview.
+Pair both devices. Enable Accessibility on macOS and Input Monitoring if requested. In Devices, choose the remote computer and its position. Confirm the first request on the receiving computer. Move to the edge to switch, or press F12 during control to stop.
 
-- In **Devices → Mouse and keyboard**, allow one paired Windows PC on the Mac. Start control on Windows within 60 seconds and choose the Mac’s side. The Mac needs Accessibility permission for MacWinSync.
-- Tap either Shift key within 400 ms to send Control + Space to the Mac. Enable this shortcut for the previous input source in macOS. Shift shortcuts still work. If Windows denies focus at the shared edge, click the temporary prompt to retry.
-- Left Ctrl maps to Command by default. Right Ctrl stays Control. While controlling the Mac, the Windows pointer is hidden and confined. Crossing the shared edge or losing focus returns control to Windows and keeps the session open. Press F12 during control or stop sharing from Devices to end the session.
-- Online peers can exchange PNGs up to 20 MiB and lists of up to 32 files already synced on both machines. Large images and file lists skip history and offline recovery. Files outside the sync folder remain local.
-
-The preview supports a Windows mouse and keyboard controlling the primary Mac display. [Testing notes and limitations](docs/INPUT-SHARING.md).
+In Layout and permissions, choose one trusted controller on the receiver and connect at launch on the sender. Enable Start at login on both computers. File sharing is a separate opt-in. Drop files onto the window or the edge target. Confirm the outgoing selection and look in Downloads/MacWinSync on the receiving device.
 
 ## Features
 

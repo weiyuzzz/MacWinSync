@@ -51,6 +51,7 @@ pub(super) fn run(
     mac_left: bool,
     capture: impl FnOnce(&Ticket, Pointer, Outbox) -> io::Result<()>,
 ) -> io::Result<()> {
+    stream.get_ref().set_read_timeout(Some(LINK_TIMEOUT))?;
     let mut size = [0; 4];
     stream.read_exact(&mut size)?;
     let [a, b, c, d] = size;
@@ -65,7 +66,6 @@ pub(super) fn run(
         height,
         mac_left,
     };
-    stream.get_ref().set_read_timeout(Some(LINK_TIMEOUT))?;
     stream
         .get_ref()
         .set_write_timeout(Some(Duration::from_secs(1)))?;
@@ -75,7 +75,11 @@ pub(super) fn run(
     std::thread::scope(|scope| {
         let worker = scope.spawn(move || {
             let result = pump(&mut stream, t, rx, events);
-            t.stopped.store(true, Ordering::Release);
+            if t.stopped.load(Ordering::Acquire) {
+                let _ = stream.get_ref().set_nonblocking(false);
+                let _ = Event::Stop.write(&mut stream).and_then(|_| stream.flush());
+            }
+            t.interrupt();
             result
         });
         capture(t, pointer, tx)?;
@@ -108,6 +112,10 @@ fn pump(
                 match stream.read(&mut ack) {
                     Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
                     Ok(n) if ack[..n].iter().all(|&b| b == 1) => last_ack = Instant::now(),
+                    Ok(n) if ack[..n].contains(&2) => {
+                        t.stop();
+                        return Ok(());
+                    }
                     Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                     Err(e) => return Err(e),
@@ -117,7 +125,7 @@ fn pump(
             if last_ack.elapsed() >= LINK_TIMEOUT {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "no heartbeat replies from Mac",
+                    "no heartbeat replies from peer",
                 ));
             }
             Event::Ping.write(stream)?;

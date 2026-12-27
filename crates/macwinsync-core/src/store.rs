@@ -1222,3 +1222,75 @@ mod tests {
         assert_eq!(s.load_filesync_state(&root_b).unwrap(), Some(state_b));
     }
 }
+
+/// Separate opt-in grants, pinned to a single pairing. No path or secret is
+/// accepted from a peer. Removing a pairing also deletes these permissions.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct Sharing {
+    pub id: String,
+    pub fingerprint: String,
+    pub allow: bool,
+    pub connect: bool,
+    pub files: bool,
+    pub clipboard_files: bool,
+    pub swap: bool,
+    pub side: u8,
+    pub dwell: u16,
+    pub speed: u16,
+}
+impl Default for Sharing {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            fingerprint: String::new(),
+            allow: false,
+            connect: false,
+            files: false,
+            clipboard_files: false,
+            swap: true,
+            side: 0,
+            dwell: 100,
+            speed: 100,
+        }
+    }
+}
+impl Sharing {
+    pub fn matches(&self, id: &str, fp: &str) -> bool {
+        !id.is_empty() && !fp.is_empty() && self.id == id && self.fingerprint == fp
+    }
+}
+impl Store {
+    pub fn sharing(&self) -> Sharing {
+        std::fs::read(self.dir().join("sharing.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+    pub fn save_sharing(&self, s: &Sharing) -> Result<()> {
+        self.atomic_write_private("sharing.json", &serde_json::to_vec(s)?)
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+    #[test]
+    fn separate_consent_is_pinned_and_revocable() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Store::new(dir.path().into());
+        assert!(!db.sharing().allow);
+        let s = Sharing {
+            id: "pc".into(),
+            fingerprint: "abc".into(),
+            allow: true,
+            ..Default::default()
+        };
+        db.save_sharing(&s).unwrap();
+        assert!(db.sharing().matches("pc", "abc"));
+        assert!(!db.sharing().matches("pc", "changed"));
+        assert!(!db.sharing().files);
+        db.save_sharing(&Sharing::default()).unwrap();
+        assert!(!db.sharing().matches("pc", "abc"));
+    }
+}
