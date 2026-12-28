@@ -43,6 +43,9 @@ export function overview(ctx) {
   return [
     heading(t('Overview', '概览'), description[state],
       s.paired.length ? addButton : null),
+    ctx.updates?.state.phase === 'available' && row(
+      t(`MacWinSync ${ctx.updates.state.version} is available`, `发现新版本 ${ctx.updates.state.version}`), null,
+      button(t('View update', '查看更新'), () => go('about'), { symbol: 'arrow', kind: 'plain' })),
     h('section', { class: 'topology', 'aria-label': t('Device links', '设备连接') },
       h('div', { class: 'topology-head' }, h('h2', {}, t('Device links', '设备连接')), status(statusLabel(t, state), state)),
       h('div', { class: 'network' },

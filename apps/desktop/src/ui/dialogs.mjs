@@ -271,7 +271,7 @@ export function createDialogs(ipc, origin) {
     else choose();
   }
 
-  function confirm(ctx, title, description, label, action) {
+  function confirm(ctx, title, description, label, action, kind = 'danger') {
     const view = open(ctx, title);
     if (!view) return;
     const cancel = button(ctx.t('Cancel', '取消'), () => view.finish());
@@ -281,7 +281,7 @@ export function createDialogs(ipc, origin) {
         try { await action(); await view.finish(true); }
         catch (error) { view.report(String(error), true); }
         finally { view.lock(false); }
-      }, { kind: 'danger' })));
+      }, { kind })));
     cancel.focus();
   }
 

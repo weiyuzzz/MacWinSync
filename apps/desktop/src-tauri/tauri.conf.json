@@ -38,5 +38,13 @@
   },
   "identifier": "com.macwinsync.app",
   "productName": "MacWinSync",
-  "version": "1.0.0"
+  "version": "1.0.1",
+  "plugins": {
+    "updater": {
+      "endpoints": ["https://github.com/weiyuzzz/MacWinSync/releases/latest/download/latest.json"],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJBRUEzNzFFQjBBMjM1MjgKUldRb05hS3dIamZxS29sY2xsK0NBc3lKWXZsUTlTQkk3MXhXYzVqbWxaQTNPRmlVZURWcWtCRWUK",
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
+    }
+  }
 }

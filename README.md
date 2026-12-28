@@ -30,9 +30,10 @@
 </p>
 <p align="center"><sub>MacWinSync running on Windows, connected to a Mac (Chinese UI; private details redacted).</sub></p>
 
-## Download (v1.0.0)
+## Download (v1.0.1)
 
-- **v1.0.0 (latest release):** [Download the macOS and Windows installers](https://github.com/weiyuzzz/MacWinSync/releases/tag/v1.0.0). Update both computers for bidirectional input, automatic reconnection, screen placement and file handoff. [Setup and verification guide](docs/INPUT-SHARING.md). Physical two-device and long-duration validation are pending.
+- **v1.0.1 (latest release):** Once [v1.0.1](https://github.com/weiyuzzz/MacWinSync/releases/tag/v1.0.1) is published, install it manually on each computer running 1.0.0 or earlier. For subsequent stable versions, choose **Settings → Check for updates**. Startup checks are optional. Downloads and restarts require confirmation.
+- **v1.0.0:** Bidirectional input, automatic reconnection, screen placement and file handoff. [Setup and verification guide](docs/INPUT-SHARING.md). Physical two-device and long-duration validation are pending.
 
 Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/releases/latest) for your computer below.
 
@@ -41,7 +42,7 @@ Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/re
 | macOS 11+ (Apple Silicon & Intel) | Universal `.dmg` |
 | Windows (x64) | `-setup.exe` |
 
-The current installers are unsigned. Check the release's `SHA256SUMS.txt` before installing; see [installation and security notes](docs/USER_GUIDE.md#installation). No GitHub account is needed.
+In-app updates verify a dedicated update signature. The installers still lack OS code signing. Check the release's `SHA256SUMS.txt` before manual installation. See [installation and security notes](docs/USER_GUIDE.md#installation). No GitHub account is needed.
 
 ## Quick start
 

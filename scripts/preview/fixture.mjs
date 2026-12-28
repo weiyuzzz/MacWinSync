@@ -56,6 +56,13 @@ export function installPreview(scenario = 'connected') {
       throw new Error(reason);
     }
     switch (command) {
+      case 'check_update': return window.preview.update ?? null;
+      case 'install_update':
+        handlers.get('macwinsync:update-progress')?.({ payload: 42 });
+        await new Promise(resolve => setTimeout(resolve, 500));
+        if (window.preview.installFailure) throw window.preview.installFailure;
+        handlers.get('macwinsync:update-progress')?.({ payload: 'installing' });
+        return;
       case 'get_status':
         if (scenario === 'unavailable') throw new Error('Backend unavailable');
         status.pairing_seconds_left = Math.max(0, Math.ceil((expiry - Date.now()) / 1000));

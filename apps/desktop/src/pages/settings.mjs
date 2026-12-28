@@ -24,7 +24,11 @@ export function settings(ctx) {
       row(appearance, null, select(appearance, preferences.theme,
         [['system', t('System', '跟随系统')], ['light', t('Light', '浅色')], ['dark', t('Dark', '深色')]], value => prefer('theme', value))),
       row(language, null, select(language, preferences.language,
-        [['system', t('System', '跟随系统')], ['en', 'English'], ['zh', '简体中文']], value => prefer('language', value)))),
+        [['system', t('System', '跟随系统')], ['en', 'English'], ['zh', '简体中文']], value => prefer('language', value))),
+      row(t('Software update', '软件更新'), s?.version && t(`Version ${s.version}`, `版本 ${s.version}`),
+        ctx.updates?.state.version ? link(t('View update', '查看更新'), 'about') :
+          button(t('Check for updates', '检查更新'), () => { go('about'); void ctx.updates.check(); },
+            { disabled: !s || ctx.updates?.busy() }))),
     group(t('Sync', '同步'),
       row(t('Clipboard and file sync', '剪贴板与文件同步'), t('Pause or resume both sync channels.', '同时暂停或恢复两个同步通道。'),
         button(s?.paused ? t('Resume sync', '恢复同步') : t('Pause sync', '暂停同步'), toggle, { disabled: ctx.busy || !s })),
@@ -84,13 +88,47 @@ export function privacy(ctx) {
   ];
 }
 
+function softwareUpdate(ctx) {
+  const { t, updates, preferences, prefer, s } = ctx;
+  const { phase, version, percent, error } = updates.state;
+  const available = phase === 'available';
+  const failure = {
+    manifest: t('No valid update for this platform on GitHub. Try again later.', 'GitHub 暂无适用于本机的有效更新清单，请稍后重试。'),
+    signature: t('Signature verification failed. Nothing was installed.', '更新签名校验失败，已停止安装。'),
+    download: t('Download failed. Check your connection and try again.', '下载失败，请检查网络后重试。'),
+    install: t('Installation failed. Check permissions and try again.', '安装未完成，请检查系统权限后重试。'),
+  };
+  const detail = {
+    idle: t('Check GitHub for stable releases.', '从 GitHub 检查最新正式版。'),
+    checking: t('Checking GitHub…', '正在检查 GitHub 发布版本…'),
+    current: t('No newer stable version available.', '暂无更新的正式版。'),
+    available: t(`Version ${version} is available.`, `发现新版本 ${version}。`),
+    downloading: t('Downloading update…', '正在下载更新…') + (percent == null ? '' : ` ${percent}%`),
+    installing: t('Installing and restarting…', '正在安装，即将重启…'),
+    failed: failure[error] ?? t('Could not check for updates. Check your connection and retry.', '检查更新失败，请检查网络后重试。'),
+  };
+  const auto = preferences.checkOnStart === 'on';
+  const label = t('Check at startup', '启动时检查更新');
+  return group(t('Software update', '软件更新'),
+    row(t(`Current version ${s?.version ?? '—'}`, `当前版本 ${s?.version ?? '—'}`),
+      h('span', { role: 'status', class: phase === 'failed' ? 'update-error' : null }, detail[phase]),
+      button(available ? t('Download and install', '下载并安装') :
+        phase === 'failed' ? t('Retry', '重试') : t('Check for updates', '检查更新'),
+        available ? ctx.confirmUpdate : updates.check,
+        { kind: available ? 'primary' : '', disabled: !s || updates.busy(), key: 'update' })),
+    row(label, t('Check GitHub for stable releases. Ask before downloading.', '从 GitHub 检查正式版，确认后才会下载。'),
+      h('button', { type: 'button', class: 'switch', role: 'switch', 'aria-label': label,
+        'aria-checked': String(auto), 'data-focus': 'checkOnStart',
+        onclick: () => prefer('checkOnStart', auto ? 'off' : 'on') })));
+}
+
 export function about(ctx) {
   const { heading, t, s } = ctx;
   return [
     heading(t('About MacWinSync', '关于 MacWinSync'),
       t('Peer-to-peer clipboard and folder sync for macOS and Windows.', '适用于 macOS 和 Windows 的点对点剪贴板与文件夹同步工具。')),
+    softwareUpdate(ctx),
     group(t('Application', '应用'),
-      row(t('Version', '版本'), null, h('span', { class: 'mono' }, s?.version ?? t('Unknown', '未知'))),
       row(t('License', '许可证'), null, h('strong', {}, 'MIT')),
       row(t('Source code', '源代码'), 'weiyuzzz/MacWinSync',
         button('GitHub', () => ctx.run('open_project_site'), { symbol: 'external', disabled: ctx.busy || !s }))),

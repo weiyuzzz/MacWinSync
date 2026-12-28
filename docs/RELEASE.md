@@ -8,7 +8,7 @@ missing (code signing). Round 2, Issue #41.
 1. Bump the app version in `apps/desktop/src-tauri/tauri.conf.json`,
    `README.md`, `DESIGN.md`, and `CHANGELOG.md` (CI's `version-check`
    job enforces that they agree), and add the CHANGELOG entry.
-2. Push a tag `vX.Y.Z` on `main`. The `Release` workflow
+2. Push a tag `vX.Y.Z` on the reviewed release commit containing the updater workflow. The `Release` workflow
    (`.github/workflows/release.yml`) builds the macOS universal `.dmg`
    and the Windows NSIS `.exe` from that exact tag, gated on the
    status-window JS syntax check, the macOS `NSBonjourServices` gate,
@@ -18,6 +18,39 @@ missing (code signing). Round 2, Issue #41.
 3. Nothing is built by hand. A release built from a working tree
    instead of the tag is how v0.3.4 shipped without
    `NSBonjourServices` and could not connect to a Mac.
+
+## Online updates
+
+The first update-capable release is 1.0.1. Install it manually on each
+older device. For this branch, after review, push a matching tag from the
+release commit with `git tag v1.0.1` and `git push origin v1.0.1`. For later
+releases, bump the version and tag the new commit. Let Actions create the
+release. Uploading only an EXE and DMG by hand leaves clients without the
+manifest. Check that GitHub marks the new stable release as **Latest**.
+
+The repository Actions secret `TAURI_SIGNING_PRIVATE_KEY` must match the
+public key embedded in `tauri.conf.json`. Keep the original private key
+backed up outside the checkout. To restore the secret from that backup,
+use `gh secret set TAURI_SIGNING_PRIVATE_KEY < /path/to/updater.key` in Bash.
+This key was generated for noninteractive signing with an empty password.
+Never print it, commit it, or run a release from untrusted code. Replacing
+the key would prevent existing clients from accepting the new signatures.
+Ordinary development and CI builds omit the release-only
+`src-tauri/updater-build.json` override and need no private key.
+
+The workflow signs the Windows x64 NSIS installer and a universal macOS
+`.app.tar.gz` for both CPU architectures. It verifies the packages, key
+and signed version before writing `latest.json` for stable tags. Both
+packages, their `.sig` files, the DMG and the manifest are included in
+checksums and provenance. This updater signature is separate from
+Apple Developer ID and Windows Authenticode.
+
+After publishing, check
+`https://github.com/weiyuzzz/MacWinSync/releases/latest/download/latest.json`
+and verify that all three platform entries resolve to that tag. Test from
+an older updater-enabled app on each OS. Confirm the new version, pairing,
+sync directory and preferences after restart. Check cancellation before
+download, denied elevation, offline retry, and a same-version check.
 
 ## Pre-releases
 

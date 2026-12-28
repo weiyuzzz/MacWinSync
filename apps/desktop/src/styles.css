@@ -45,6 +45,8 @@ a { color: var(--accent); }
 .row:last-child { border-bottom-color: transparent; }
 .row-icon { display: grid; place-items: center; width: 33px; height: 33px; background: var(--subtle); color: var(--accent); border-radius: 7px; flex: none; }
 .row-body { flex: 1; }
+.update-error { color: var(--error); }
+.row + .topology { margin-top: var(--s3); }
 .row-title { font-weight: 610; overflow-wrap: anywhere; }
 .row-detail { color: var(--secondary); font-size: 12px; overflow-wrap: anywhere; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

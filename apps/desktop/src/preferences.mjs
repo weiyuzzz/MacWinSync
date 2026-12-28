@@ -8,6 +8,7 @@ function saved(key, allowed) {
 export const preferences = {
   theme: saved('theme', ['light', 'dark']),
   language: saved('language', ['en', 'zh']),
+  checkOnStart: saved('checkOnStart', ['on', 'off']) === 'on' ? 'on' : 'off',
 };
 
 export function applyPreferences(systemTheme) {

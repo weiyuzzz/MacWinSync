@@ -29,6 +29,7 @@ mod scanner;
 mod sender;
 mod state;
 mod streamed;
+mod updates;
 mod util;
 mod watcher;
 
@@ -501,8 +502,12 @@ fn main() {
 
     let run_result = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(updates::Pending::default())
         .manage(state)
         .invoke_handler(tauri::generate_handler![
+            updates::check_update,
+            updates::install_update,
             get_status,
             input::start_input,
             input::configure_sharing,

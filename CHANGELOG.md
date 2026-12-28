@@ -10,6 +10,12 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
+## [1.0.1]
+
+- Check for stable releases in Settings, with optional startup checks.
+- Confirm before downloading, verifying the signed package and restarting on Windows or macOS.
+- Publish signed update packages and a GitHub Releases manifest from tagged builds.
+
 ## [1.0.0] - Hardware validation pending
 
 - Request control from either paired desktop, optionally pin one controller, restore after wake and connect at app startup.

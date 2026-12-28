@@ -1,4 +1,18 @@
-# MacWinSync — DESIGN.md (v1.0.0)
+# MacWinSync — DESIGN.md (v1.0.1)
+
+## Online updates (v1.0.1)
+
+The main window can request a stable release check from Settings or About.
+Startup checks are opt-in and stored locally with the UI preferences. The
+native updater fetches the project's GitHub Releases manifest over HTTPS.
+File and clipboard sync continue to work offline. No sync data is sent
+to GitHub. See [the release process](docs/RELEASE.md#online-updates).
+
+The Rust side retains the selected update and checks the requested version
+against it. Concurrent checks and installs are excluded. The webview cannot
+supply a key, URL, or installer. The updater verifies both the payload and
+signed version before installation. NSIS relaunches the Windows app and
+the macOS app requests a restart after replacing its bundle.
 
 ## Goal
 Seamless clipboard TEXT sync + LAN device pairing between macOS and Windows,

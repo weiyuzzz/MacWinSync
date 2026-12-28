@@ -30,6 +30,7 @@ tauri-plugin-dialog = "2"
 # features. The watcher only delivers changed paths; the scan
 # itself stays in macwinsync-core (`scan_changed`).
 notify = "8"
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["native-tls", "system-proxy", "zip"] }
 
 # macOS only: App Nap exemption for the clipboard watcher (main.rs,
 # `prevent_app_nap`). Without it macOS coalesces the 300 ms poll to
@@ -41,4 +42,4 @@ core-graphics = { version = "0.25", features = ["highsierra"] }
 core-foundation = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi","Win32_System_StationsAndDesktops","Win32_Security"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops", "Win32_Security"] }

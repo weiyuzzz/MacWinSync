@@ -1,4 +1,5 @@
 import { connectIpc } from './ipc.mjs';
+import { createUpdates } from './updates.mjs';
 import { applyPreferences, preferences, savePreference } from './preferences.mjs';
 import { syncStatus } from './status.mjs';
 import { overview, devices, files } from './pages/sync.mjs';
@@ -48,6 +49,9 @@ document.getElementById('app').append(skip, shell, toast);
 const thumbnails = createThumbnails(ipc, main);
 let logPath;
 const dialogs = createDialogs(ipc, () => nav.querySelector('[aria-current]'));
+const updates = createUpdates(ipc, () => {
+  if (['about', 'settings', 'overview'].includes(current)) render();
+});
 
 function renderShell() {
   const labels = [t('Overview', '概览'), t('Devices', '设备'), t('Files', '文件同步'),
@@ -126,7 +130,12 @@ function context() {
   return {
     t, s: lastError ? null : snapshot, state: snapshot && syncStatus(snapshot), heading, go, when, copy, run,
     busy: busy || settingsBusy, preferences, filters, history: resources.clipboard, logs: resources.logs,
-    folderHealth: resources.files.data, logPath,
+    folderHealth: resources.files.data, logPath, updates,
+    confirmUpdate: () => dialogs.confirm(context(),
+      t(`Install MacWinSync ${updates.state.version}?`, `安装 MacWinSync ${updates.state.version}？`),
+      t('MacWinSync will verify the download and restart. Finish file transfers and stop input sharing first.',
+        '下载并验证更新后，MacWinSync 将重启。请先等待文件传输完成，并停止键鼠共享。'),
+      t('Install and restart', '安装并重启'), () => { void updates.install(); }, 'primary'),
     filter(key, value) { filters[key] = value; render(); },
     prefer(key, value) {
       try {
@@ -323,3 +332,4 @@ async function poll() {
   setTimeout(poll, document.hidden ? 3500 : 1000);
 }
 void poll();
+if (preferences.checkOnStart === 'on') void updates.check();

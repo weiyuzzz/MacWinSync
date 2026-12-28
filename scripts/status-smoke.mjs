@@ -3,7 +3,8 @@
 import assert from 'node:assert/strict';
 import { peerStatus, syncStatus } from '../apps/desktop/src/status.mjs';
 import { overview, devices, files } from '../apps/desktop/src/pages/sync.mjs';
-import { settings, privacy } from '../apps/desktop/src/pages/settings.mjs';
+import { settings, privacy, about } from '../apps/desktop/src/pages/settings.mjs';
+import { createUpdates } from '../apps/desktop/src/updates.mjs';
 import { clipboard, logs } from '../apps/desktop/src/pages/library.mjs';
 import { installPreview } from './preview/fixture.mjs';
 
@@ -26,6 +27,7 @@ const s = await invoke('get_status');
 const history = { data: await invoke('get_history') };
 const events = { data: await invoke('get_logs') };
 const ctx = {
+  updates: createUpdates({ invoke, listen: window.__TAURI__.event.listen }, () => {}),
   t: en => en, s, state: syncStatus(s), heading: (title, description) => [title, description],
   history, logs: events, when: () => '10:42', preferences: { theme: 'system', language: 'system' },
   filters: { clipboard: '', logs: '', level: 'all' },
@@ -67,6 +69,22 @@ assert.equal(elements(clipboard(ctx)).filter(el => el.tag === 'canvas').length, 
 assert.doesNotMatch(content(clipboard({ ...ctx, filters: { ...ctx.filters, clipboard: 'checklist' } })), /Meeting notes/);
 assert.match(content(logs({ ...ctx, filters: { ...ctx.filters, level: 'warn' } })), /did not respond/);
 assert.match(content(settings(ctx)), /General.*Sync.*Privacy & security.*Advanced.*About/);
+assert.match(content(about(ctx)), /Check for updates/);
+await ctx.updates.check();
+assert.match(content(about(ctx)), /No newer stable/);
+window.preview.fail('check_update', 'Offline');
+await ctx.updates.check();
+assert.match(content(about(ctx)), /Could not check.*Retry/);
+window.preview.update = '1.2.0';
+await Promise.all([ctx.updates.check(), ctx.updates.check()]);
+assert.equal(window.preview.calls.filter(([name]) => name === 'check_update').length, 3);
+assert.match(content(about(ctx)), /1\.2\.0.*Download and install/);
+assert(!window.preview.calls.some(([name]) => name === 'install_update'));
+window.preview.installFailure = 'signature';
+await Promise.all([ctx.updates.install(), ctx.updates.install()]);
+assert.deepEqual(window.preview.calls.filter(([name]) => name === 'install_update'),
+  [['install_update', { version: '1.2.0' }]]);
+assert.match(content(about(ctx)), /Signature verification failed/);
 assert.deepEqual(elements(privacy(ctx)).filter(el => el.attrs.role === 'switch').map(el => el.attrs['data-focus']),
   ['set_history_paused', 'set_history_filter_secrets', 'set_offline_clipboard_recovery', 'set_pending_filter_secrets']);
 console.log('Status and page smoke checks passed');
