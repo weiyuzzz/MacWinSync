@@ -1,7 +1,7 @@
 # Release process (MacWinSync)
 
 How a release is cut, how to verify an installer, and what is still
-missing (code signing). Round 2, Issue #41.
+missing (publisher verification). Round 2, Issue #41.
 
 ## How a release is cut
 
@@ -13,8 +13,7 @@ missing (code signing). Round 2, Issue #41.
    and the Windows NSIS `.exe` from that exact tag, gated on the
    status-window JS syntax check, the macOS `NSBonjourServices` gate,
    and the Windows GUI-subsystem gate — and publishes them to the
-   GitHub release for the tag. `workflow_dispatch` with a tag input
-   builds the same way (the input tag is checked out, not the branch).
+   GitHub release for the tag. `workflow_dispatch` requires a tag ref and the same tag as input.
 3. Nothing is built by hand. A release built from a working tree
    instead of the tag is how v0.3.4 shipped without
    `NSBonjourServices` and could not connect to a Mac.
@@ -70,20 +69,20 @@ A rebuild from the same tag and commit must produce the same
 digests; if it does not, the build is not reproducible and the
 difference needs investigating before the release is trusted.
 
-## Code signing — NOT done yet
+## Code signing
 
-The `.dmg` and the `.exe` are **unsigned**. The digests and the
-provenance attestation above prove *which* build a file came from;
-they do not prove anything to the OS. What a user sees today:
+Use the fixed self-signed MacWinSync Release Signing identity for every Mac build delivered to users. Keep `com.macwinsync.app` and certificate SHA-256
+`151C23BFBCB6EC3B38115A2A5716406CD1539281CC3A44B0E2ED1883358C2E93`.
+The Release workflow signs the completed bundle, checks each architecture and its designated requirement, then verifies the app inside each image or update archive. The Tauri updater signs the final archive independently on updater-enabled branches.
 
-- **macOS:** Gatekeeper warns (or blocks, depending on settings)
-  that the app is from an unidentified developer; the user must
-  right-click → Open, or remove the quarantine attribute. The app is
-  not notarized.
+The GitHub environment `macos-signing` holds `MACOS_SIGNING_P12` (base64 encrypted PKCS#12) and `MACOS_SIGNING_PASSWORD`. Only trusted release tags and authorized signing branches may use it. Keep an encrypted backup outside the checkout. To restore the secrets, use the **original** certificate and private key. A replacement certificate requires a deliberate migration and fresh user consent. Never change the pins to work around failed verification.
+
+Run **Verify macOS signing** manually on an authorized branch to check both package formats without publishing. For a release, push a reviewed new `v*` tag. For manual reruns choose that tag as the workflow ref and enter the identical tag name. Never republish an old tag built before these checks. For local builds, use the original identity in a keychain or the same two variables with `bash scripts/sign-macos.sh /path/to/MacWinSync.app`. Validate with `bash scripts/verify-macos.sh /path/to/MacWinSync.app universal` for a universal build.
+
+- **macOS:** First migration from ad hoc signing may require renewed consent. Reusing this certificate preserves the designated requirement across builds. This does not confer Apple Developer ID verification or notarization. Gatekeeper may still warn or block launch.
 - **Windows:** SmartScreen warns that the publisher is unknown.
 
-What signing needs (nobody has set this up yet — this is the
-checklist, not a claim that it exists):
+Requirements for future Apple or Microsoft publisher verification:
 
 1. **macOS — Apple Developer ID.** An Apple Developer Program
    membership, a "Developer ID Application" certificate installed as

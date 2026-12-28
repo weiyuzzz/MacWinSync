@@ -109,12 +109,8 @@ jobs:
       - name: Build universal app
         run: |
           cd apps/desktop
-          cargo tauri build --target universal-apple-darwin
-      - name: Upload dmg
-        uses: actions/upload-artifact@v4
-        with:
-          name: macwinsync-macos
-          path: target/universal-apple-darwin/release/bundle/dmg/*.dmg
+          # PRs only compile. Distributable Mac artifacts require the release identity.
+          cargo tauri build --target universal-apple-darwin --bundles app
 
   build-windows:
     name: Build Windows app
