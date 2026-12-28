@@ -1,0 +1,3 @@
+# Preserve executable macOS scripts in Windows checkouts and source archives.
+*.sh text eol=lf
+*.command text eol=lf
