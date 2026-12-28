@@ -9,17 +9,10 @@ Get the current macOS universal DMG or Windows x64 NSIS installer from [GitHub R
 
 ## Pairing
 
-
-
-1. Install MacWinSync on both machines and connect both to the same Wi-Fi.
-2. On machine B, tray menu → **Allow pairing for 60s** (this opens the
-   status window and shows a fresh 6-digit code — the code changes every
-   time you open the window).
-3. On machine A, open the status window (tray → Show status), enter B's
-   IP and B's 6-digit code, click **Pair**.
-4. Done. Copy text on A, paste on B — and vice versa. No further clicks.
-
-Approve the pairing request on the receiving device if prompted. Pair only with a trusted peer on a trusted network.
+1. Connect both computers to the same trusted network and open **Add device** on both.
+2. On one computer, select **Show a pairing code**.
+3. On the other, check the selected device, enter the six-digit code within 60 seconds and press Enter. Choose the device if several are nearby. Enter its IP manually if needed.
+4. Check the certificate fingerprint on both screens. Use **Set up input** to configure mouse and keyboard access separately.
 
 ## Daily use
 
@@ -28,9 +21,9 @@ Approve the pairing request on the receiving device if prompted. Pair only with 
 - Use the tray menu to pause/resume sync and the status window or tray to manage startup at login.
 - Use clipboard history to restore recent local entries (up to 100). History is not shared as a database; restoring a value to the active clipboard can sync it while sync is enabled.
 
-## Beta builds only
+## Mouse and keyboard
 
-See [input sharing and extended clipboard](INPUT-SHARING.md) for the v0.7.0-beta.3 Windows-to-Mac controls, large PNG and synced-file clipboard workflow. The daily-use limits above describe v0.6.0.
+On either computer, choose **Devices → Share input → Control other computer**. Select the other screen’s position and start control. Approve the request on the other computer if prompted. An established session can reconnect for up to 12 hours after a disconnect while both apps remain running. See [input sharing](INPUT-SHARING.md) for startup permissions, shortcuts and file handoff.
 
 ## Local paths
 

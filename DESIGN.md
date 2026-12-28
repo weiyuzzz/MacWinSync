@@ -877,16 +877,12 @@ on Android/iOS — never on macOS, Windows or Linux. A `RunEvent`
 handler would compile and never fire on desktop, so it was not
 used.
 
-Instead, `macwinsync-core::wake::WakeDetector` watches the
-monotonic clock in the two short-interval loops (clipboard
-watcher 300 ms, network watcher 5 s). While the machine sleeps
-the thread is frozen; on wake the sleep returns and the elapsed
-monotonic time is the whole sleep duration. A gap over 10 s is a
-wake. False positives are harmless: recovery is idempotent
-(drop conns, re-register, re-probe). Real platform hooks remain
-possible follow-up work if this ever proves insufficient — each
-needs a new platform dependency and cannot be exercised on a
-Linux VM.
+The clipboard and network watchers share one
+`macwinsync-core::wake::WakeDetector`. A gap over 10 s on either the
+monotonic or wall clock triggers recovery. This covers clocks that
+pause during suspend. The first watcher advances both timestamps so
+the second watcher cannot immediately tear down the new connection.
+A forward wall clock adjustment can also trigger a reconnect.
 
 No suspend-side hook: with no platform event there is nothing
 to log before sleep; the wake log line ("woke after ~Ns asleep")

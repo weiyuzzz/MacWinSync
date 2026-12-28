@@ -7,7 +7,7 @@ import { installPreview } from './fixture.mjs';
 
 const moduleUrl = process.env.PLAYWRIGHT_MODULE
   ? pathToFileURL(path.resolve(process.env.PLAYWRIGHT_MODULE)).href : 'playwright';
-const { chromium } = await import(moduleUrl);
+const { chromium, webkit } = await import(moduleUrl);
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const output = process.argv[2] ?? path.join(root, 'docs/ui/visual-tests');
 const frontend = path.join(root, 'apps/desktop/src');
@@ -31,7 +31,8 @@ const server = createServer(async (req, res) => {
     }).end(body);
   } catch { res.writeHead(404).end(); }
 });
-const browser = await chromium.launch({ executablePath: process.env.MACWINSYNC_BROWSER, args: process.env.MACWINSYNC_SINGLE_PROCESS
+const engine = process.env.MACWINSYNC_ENGINE === 'webkit' ? webkit : chromium;
+const browser = await engine.launch({ executablePath: process.env.MACWINSYNC_BROWSER, args: process.env.MACWINSYNC_SINGLE_PROCESS
   ? ['--single-process', '--no-zygote', '--disable-gpu'] : [] });
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
 const url = 'http://127.0.0.1:' + server.address().port + '/';
@@ -88,9 +89,15 @@ try {
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   assert(!await page.evaluate(() => window.preview.calls.some(([cmd]) => cmd === 'install_update')));
-  await page.keyboard.press('Enter');
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Enter');
+  // WebKit does not focus clicked buttons with the default platform Tab setting.
+  if (engine === webkit) {
+    await click('Download and install');
+    await page.getByRole('dialog').locator('button.primary').click();
+  } else {
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Enter');
+  }
   await hasCall('install_update', { version: '1.1.0' });
   await text('Signature verification failed. Nothing was installed.');
   await page.setViewportSize({ width: 390, height: 650 });
@@ -118,8 +125,8 @@ try {
     await page.goto(url + 'baseline/');
     await page.waitForFunction(() => document.querySelector('#device_name')?.textContent === 'MacBook Pro');
     await screenshot('00-before-status', { fullPage: true });
-    await page.setViewportSize({ width: 900, height: 620 });
   }
+  await page.setViewportSize({ width: 900, height: 620 });
   await page.goto(url);
   await text('Sync ready');
   await screenshot('01-overview-light-900');
@@ -143,8 +150,16 @@ try {
   await hasCall('cancel_pairing');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await click('Add device');
-  await click('Connect to another device');
-  await page.getByLabel('Nearby device').selectOption('workstation');
+  assert.equal(await page.getByLabel('Nearby device').inputValue(), 'peer:workstation');
+  await present(page.locator('input[name=ip]'), false);
+  assert(await page.getByLabel('Six-digit code').evaluate(el => el === document.activeElement));
+  await page.getByLabel('Nearby device').selectOption('manual');
+  await page.locator('input[name=ip]').fill('::1');
+  await page.getByLabel('Six-digit code').fill('111-111');
+  await page.keyboard.press('Enter');
+  await hasCall('request_pairing', { ip: '::1', code: '111111' });
+  await page.getByText(/Pairing was declined/).waitFor();
+  await page.getByLabel('Nearby device').selectOption('peer:workstation');
   await page.getByLabel('Six-digit code').fill('111111');
   await click('Pair device');
   await page.getByText(/Pairing was declined/).waitFor();
@@ -154,7 +169,12 @@ try {
   await page.getByLabel('Six-digit code').fill('042 691');
   await page.getByLabel('Six-digit code').press('Enter');
   await text('Device paired.');
-  await click('Done');
+  await hasCall('request_pairing', { ip: '192.168.1.64', code: '042691' });
+  await click('Set up input…');
+  await heading('Layout and permissions');
+  assert.equal(await page.getByLabel('Paired device').inputValue(), 'workstation');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await heading('Devices');
   await screenshot('02-devices-light-900');
   await click('Check connections');
@@ -264,6 +284,28 @@ try {
   await page.setViewportSize({ width: 390, height: 650 });
   for (const label of ['Overview', 'Devices', 'Files', 'Clipboard', 'Settings']) { await nav(label); await verifyLayout(label); }
   await screenshot('13-settings-compact-390');
+  await setScenario('first-run');
+  await click('Add device');
+  await page.getByLabel('Six-digit code').fill('123456');
+  await page.evaluate(() => { window.preview.status.discovered = [{ id: 'new', name: 'Another device', addresses: ['192.168.1.74'] }]; });
+  await page.getByText(/Device changed/).waitFor();
+  assert.equal(await page.getByLabel('Six-digit code').inputValue(), '');
+  assert.equal(await page.getByLabel('Nearby device').inputValue(), '');
+  await click('Show a pairing code');
+  await text('042 691');
+  await click('Enter code');
+  await hasCall('cancel_pairing');
+  await click('Show a pairing code');
+  await text('042 691');
+  await page.evaluate(() => {
+    window.preview.status.paired.push({ id: 'new', name: 'Another device', fingerprint: 'bb'.repeat(32) });
+    window.preview.expire();
+  });
+  await text('Device paired.');
+  await click('Set up input…');
+  await heading('Layout and permissions');
+  assert.equal(await page.getByLabel('Paired device').inputValue(), 'new');
+  await page.keyboard.press('Escape');
   await setScenario('windows');
   await nav('Clipboard');
   await page.keyboard.press('Control+f');
@@ -279,36 +321,61 @@ try {
   await screenshot('14-backend-unavailable-390');
   await setScenario('windows');
   await nav('Devices');
-  await click('Set up…');
-  await page.getByLabel('Mac position').selectOption('left');
+  await click('Share input…');
+  await page.getByLabel('Other screen position').selectOption('1');
   await verifyLayout('Windows input');
   await screenshot('15-input-windows-390');
   await click('Start control');
   await hasCall('start_input', { id: 'studio-mac', macLeft: true });
   await click('Stop sharing');
   await hasCall('stop_input');
+  await click('Share input…');
+  await click('Allow control');
+  await click('Allow once');
+  await hasCall('start_input', { id: 'studio-mac', control: false });
+  await text('Waiting for the other device · 60 s to connect');
+  await click('Stop sharing');
   await page.setViewportSize({ width: 900, height: 620 });
   await setScenario('connected');
   await nav('Devices');
-  await click('Set up…');
+  await click('Share input…');
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
-  await click('Set up…');
+  await click('Share input…');
   await screenshot('16-input-mac-900');
+  await click('Allow control');
   await page.evaluate(() => window.preview.fail('start_input', 'accessibility'));
   await click('Allow once');
   await page.getByText(/In System Settings/).waitFor();
+  for (const [reason, message] of [
+    ['mac_locked', 'Unlock this Mac'],
+    ['mac_session_unavailable', 'Could not check whether this Mac is locked'],
+    ['app_protection', 'System & App Protection Override'],
+    ['device_control', 'Device Control & Data Access'],
+  ]) {
+    await page.evaluate(reason => window.preview.fail('start_input', reason), reason);
+    await click('Allow once');
+    await page.getByRole('dialog').getByText(message).waitFor();
+    assert(await page.getByRole('button', { name: 'Allow once' }).isEnabled());
+  }
+  await screenshot('24-device-control-900');
+  await page.setViewportSize({ width: 1200, height: 800 });
+  await screenshot('25-device-control-1200');
+  await page.setViewportSize({ width: 900, height: 620 });
   await page.getByLabel('Keyboard mapping').focus();
   await page.getByLabel('Keyboard mapping').selectOption('native');
-  await page.keyboard.press('Tab');
-  await page.keyboard.press('Tab');
+  if (engine === webkit) await page.getByRole('button', { name: 'Allow once' }).focus();
+  else {
+    await page.keyboard.press('Tab');
+    await page.keyboard.press('Tab');
+  }
   await page.keyboard.press('Enter');
   await hasCall('start_input', { id: 'studio-win', swap: false });
-  await text('Waiting for Windows · 60 s to connect');
+  await text('Waiting for the other device · 60 s to connect');
   await click('Stop sharing');
   await setScenario('offline');
   await nav('Devices');
-  assert(await page.getByRole('button', { name: 'Set up…' }).isDisabled());
+  assert(await page.getByRole('button', { name: 'Share input…' }).isDisabled());
   await setScenario('connected');
   await nav('Settings');
   await page.getByLabel('Appearance').selectOption('dark');
@@ -316,15 +383,37 @@ try {
   await heading('设置');
   await page.setViewportSize({ width: 600, height: 500 });
   await nav('设备');
-  await click('设置…');
+  await click('添加设备');
+  await screenshot('29-pair-zh-600');
+  await click('显示配对码');
+  await text('042 691');
+  await screenshot('30-show-code-zh-600');
+  await page.keyboard.press('Escape');
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+  await click('共享键鼠…');
+  await screenshot('31-share-input-zh-600');
+  await click('允许对方控制');
+  await page.evaluate(() => window.preview.fail('start_input', 'device_control'));
   await click('允许一次');
-  await text('等待 Windows 在 60 秒内连接');
+  await page.getByText(/设备控制和数据访问/).waitFor();
+  await verifyLayout('device control');
+  await screenshot('26-device-control-zh-600');
+  await page.setViewportSize({ width: 390, height: 650 });
+  await verifyLayout('device control narrow');
+  await screenshot('27-device-control-zh-390');
+  await page.setViewportSize({ width: 600, height: 500 });
+  await click('允许一次');
+  await text('等待对方在 60 秒内连接');
   await screenshot('17-input-dark-zh-600');
   await click('停止共享');
-  await click('连接电脑…');
-  await page.getByLabel('电脑位置').selectOption('above');
+  await click('共享键鼠…');
+  await page.getByLabel('对方屏幕位置').selectOption('2');
   await click('开始控制');
   await hasCall('start_input', { control: true, side: 2 });
+  await click('停止共享');
+  await page.evaluate(() => { window.preview.status.input = { id: 'studio-win', phase: 'recovering', outbound: true }; });
+  await text('正在自动重连 · 最长 12 小时');
+  await screenshot('28-recovering-zh-600');
   await click('停止共享');
   await click('配置…');
   await page.getByLabel('控制权限').selectOption('1');

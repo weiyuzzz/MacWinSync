@@ -45,6 +45,7 @@ pub(super) struct Ticket {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     swap: bool,
     expires: Instant,
+    wall_expires: std::time::SystemTime,
     recovering: bool,
     prompting: bool,
     outbound: AtomicBool,
@@ -84,7 +85,9 @@ impl Ticket {
     fn valid(&self) -> bool {
         !self.stopped.load(Ordering::Acquire)
             && !self.interrupted.load(Ordering::Acquire)
-            && (self.connected.load(Ordering::Acquire) || Instant::now() < self.expires)
+            && (self.connected.load(Ordering::Acquire)
+                || (Instant::now() < self.expires
+                    && std::time::SystemTime::now() < self.wall_expires))
     }
 }
 
@@ -92,6 +95,7 @@ impl Ticket {
 pub(crate) struct Status {
     id: String,
     phase: &'static str,
+    outbound: bool,
 }
 
 impl Gate {
@@ -143,6 +147,7 @@ impl Gate {
         recovering: bool,
         prompting: bool,
     ) -> Arc<Ticket> {
+        let window = Duration::from_secs(if recovering { 12 * 3600 } else { 60 });
         Arc::new(Ticket {
             recovering,
             prompting,
@@ -151,7 +156,8 @@ impl Gate {
             id,
             fingerprint,
             swap,
-            expires: Instant::now() + Duration::from_secs(if recovering { 12 * 3600 } else { 60 }),
+            expires: Instant::now() + window,
+            wall_expires: std::time::SystemTime::now() + window,
             stopped: AtomicBool::new(false),
             connected: AtomicBool::new(false),
             active: AtomicBool::new(false),
@@ -234,6 +240,7 @@ impl Gate {
         let t = current.as_ref().filter(|t| t.valid())?;
         Some(Status {
             id: t.id.clone(),
+            outbound: t.outbound.load(Ordering::Acquire),
             phase: if t.active.load(Ordering::Acquire) {
                 "active"
             } else if t.connected.load(Ordering::Acquire) {
@@ -328,6 +335,15 @@ pub(crate) fn startup(state: Arc<AppState>) {
     });
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn mac_permission_error(major: isize, minor: isize) -> &'static str {
+    match (major, minor) {
+        (..=26, _) => "accessibility",
+        (27, 0..=2) => "device_control",
+        _ => "app_protection",
+    }
+}
+
 #[tauri::command]
 pub(crate) async fn start_input(
     app: AppHandle,
@@ -350,9 +366,7 @@ pub(crate) async fn start_input(
     #[cfg(not(any(windows, target_os = "macos")))]
     let _ = (side, mac_left, control);
     #[cfg(target_os = "macos")]
-    if !mac::allowed() {
-        return Err("accessibility".into());
-    }
+    mac::check_access(true)?;
     let peer = state
         .store
         .load_paired()
@@ -370,8 +384,14 @@ pub(crate) async fn start_input(
 
 #[cfg(any(windows, target_os = "macos"))]
 fn launch(state: Arc<AppState>, id: String, side: u8, auto: bool) -> Result<(), String> {
-    if side > 3 || !native::allowed() {
-        return Err("accessibility".into());
+    if side > 3 {
+        return Err("invalid_side".into());
+    }
+    #[cfg(target_os = "macos")]
+    mac::check_access(!auto)?;
+    #[cfg(windows)]
+    if !native::allowed() {
+        return Err("desktop_unavailable".into());
     }
     let peer = state
         .store
@@ -390,7 +410,7 @@ fn launch(state: Arc<AppState>, id: String, side: u8, auto: bool) -> Result<(), 
     prefs.side = side;
     let mut ticket = state
         .input
-        .reserve(id, peer.fingerprint, true, false, true)?;
+        .reserve(id, peer.fingerprint, prefs.swap, false, true)?;
     if state.is_paused()
         || state.get_conn(&ticket.id).is_none()
         || (auto && state.input.suspend_auto.load(Ordering::Acquire))
@@ -419,7 +439,7 @@ fn launch(state: Arc<AppState>, id: String, side: u8, auto: bool) -> Result<(), 
                 ticket.stop();
                 return;
             }
-            if state.get_conn(&ticket.id).is_some() {
+            if state.get_conn(&ticket.id).is_some() && native::allowed() {
                 if let Ok(s) = dial(&state, &ticket, RESUME) {
                     stream = s;
                     break;
@@ -479,7 +499,9 @@ pub(crate) fn receive(state: &AppState, id: &str, fp: &str, stream: TlsServerStr
         let Some(peer) = state.paired_by_fingerprint(fp) else {
             return;
         };
-        let Ok(pending) = gate.reserve(id.into(), fp.into(), true, true, false) else {
+        let prefs = state.store.sharing();
+        let swap = !prefs.matches(id, fp) || prefs.swap;
+        let Ok(pending) = gate.reserve(id.into(), fp.into(), swap, true, false) else {
             return;
         };
         // Reserve the slot without making it claimable during the prompt.
@@ -522,6 +544,14 @@ pub(crate) fn receive(state: &AppState, id: &str, fp: &str, stream: TlsServerStr
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_privacy_settings_follow_os_version() {
+        assert_eq!(mac_permission_error(26, 6), "accessibility");
+        assert_eq!(mac_permission_error(27, 0), "device_control");
+        assert_eq!(mac_permission_error(27, 2), "device_control");
+        assert_eq!(mac_permission_error(27, 3), "app_protection");
+    }
+
     #[test]
     fn recovery_requires_the_same_peer_and_a_live_session() {
         let g = Gate::default();
@@ -593,6 +623,25 @@ mod tests {
         drop(slot);
         g.wake();
         assert!(g.claim("a", "fp", true).is_none());
+        assert!(g.status().is_none());
+    }
+
+    #[test]
+    fn wall_deadline_limits_recovery_even_if_monotonic_time_pauses() {
+        let g = Gate::default();
+        let old = g
+            .reserve("a".into(), "fp".into(), false, false, true)
+            .unwrap();
+        assert!(g.status().unwrap().outbound);
+        old.connected.store(true, Ordering::Release);
+        g.wake();
+        drop(g.recover(&old).unwrap());
+        assert!(g.status().unwrap().outbound);
+        let mut slot = g.current();
+        let ticket = Arc::get_mut(slot.as_mut().unwrap()).unwrap();
+        assert!(!ticket.swap);
+        ticket.wall_expires = std::time::SystemTime::now();
+        drop(slot);
         assert!(g.status().is_none());
     }
 

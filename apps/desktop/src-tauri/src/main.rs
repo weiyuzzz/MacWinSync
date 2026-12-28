@@ -305,6 +305,9 @@ fn main() {
         // Seeded with the current addresses; spawn_discovery refreshes
         // it once the session is up (Phase 1, #2).
         advertised_addrs: Mutex::new(advertise_addresses()),
+        wake_detector: Mutex::new(macwinsync_core::wake::WakeDetector::new(
+            macwinsync_core::wake::WAKE_JUMP_THRESHOLD,
+        )),
         reconnecting_until_ms: AtomicU64::new(0),
         reset_backoff: AtomicBool::new(false),
         scan_now: AtomicBool::new(false),

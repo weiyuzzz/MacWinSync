@@ -10,8 +10,12 @@ Rust crates' own version and is intentionally not tied to the app version.
 
 ## [Unreleased]
 
-## [1.0.1]
+## [1.0.1] - 2026-12-28
 
+- Use the same mouse and keyboard controls on macOS and Windows. Honor the Mac shortcut mapping preference in both directions.
+- Select nearby devices and enter a six-digit code directly. Open sharing preferences after pairing.
+- Share wake detection between watchers and recognize sleep when the monotonic clock pauses.
+- Improve Mac permission guidance and use a fixed self-signed identity for Mac releases.
 - Check for stable releases in Settings, with optional startup checks.
 - Confirm before downloading, verifying the signed package and restarting on Windows or macOS.
 - Publish signed update packages and a GitHub Releases manifest from tagged builds.

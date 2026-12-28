@@ -132,6 +132,17 @@ pub fn mac_key(vk: u8, swap: bool) -> Option<u16> {
     })
 }
 
+/// Mac capture uses the same mapping preference as Mac playback.
+/// F12 is consumed locally by the controller. Right Command has no
+/// inverse in the swapped mac_key table, so map it explicitly.
+pub fn windows_key(code: u16, swap: bool) -> Option<u8> {
+    match code {
+        111 => Some(0x7b),
+        54 if swap => Some(0xa3),
+        _ => (0..=255u8).find(|v| mac_key(*v, swap) == Some(code)),
+    }
+}
+
 #[derive(Debug)]
 pub struct Pointer {
     pub x: u16,
@@ -203,6 +214,19 @@ mod tests {
         assert_eq!(mac_key(b'V', true), Some(9));
         assert_eq!(mac_key(0x7b, true), None);
     }
+    #[test]
+    fn shortcuts_work_in_both_directions() {
+        for swap in [false, true] {
+            for vk in [b'C', b'V', b'Z', 0x11, 0x5b, 0xa3, 0x12] {
+                assert_eq!(windows_key(mac_key(vk, swap).unwrap(), swap), Some(vk));
+            }
+            assert_eq!(windows_key(111, swap), Some(0x7b));
+        }
+        assert_eq!(windows_key(55, true), Some(0x11));
+        assert_eq!(windows_key(54, true), Some(0xa3));
+        assert_eq!(windows_key(54, false), Some(0x5c));
+    }
+
     #[test]
     fn edge_and_drag() {
         let mut p = Pointer {

@@ -281,6 +281,7 @@ pub(crate) struct AppState {
     /// a mismatch means the Wi-Fi / DHCP address changed and the
     /// service must be re-registered.
     pub(crate) advertised_addrs: Mutex<Vec<IpAddr>>,
+    pub(crate) wake_detector: Mutex<macwinsync_core::wake::WakeDetector>,
     /// ms until which the status window shows "Waking up…
     /// reconnecting" (Phase 1, #1). Set by the wake handler; read
     /// by `get_status`. A deadline, not a flag, so no thread ever

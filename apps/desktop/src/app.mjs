@@ -146,8 +146,8 @@ function context() {
       render();
     },
     input: () => dialogs.input(context()),
-    reverse: () => dialogs.input(context(), true),
     sharing: () => dialogs.sharing(context()),
+    setupPeer: (peer, s) => dialogs.sharing({ ...context(), s }, peer),
     add: () => dialogs.pair(context()),
     connect: peer => dialogs.pair(context(), 'connect', peer),
     detail: peer => {
@@ -263,6 +263,7 @@ function refresh() {
         folder.lastRead = 0;
       }
       snapshot = response;
+      dialogs.updateNearby(response.discovered ?? []);
       lastError = undefined;
       if (wantTrayCode && !dialogs.active) {
         wantTrayCode = false;

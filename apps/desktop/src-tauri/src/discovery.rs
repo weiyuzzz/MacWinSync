@@ -13,7 +13,6 @@ use macwinsync_core::discovery::{
 };
 use macwinsync_core::store::PairedDevice;
 use macwinsync_core::transport::{build_client_config, probe_round_trip, SYNC_PORT};
-use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -314,10 +313,8 @@ fn re_register_discovery(state: &Arc<AppState>, restart_if_missing: bool) {
     }
 }
 
-/// Wake recovery (Phase 1, #1). Called when a polling loop's
-/// monotonic clock jumps — the machine slept and woke — and runs
-/// the four recovery steps immediately instead of waiting out the
-/// passive timeouts:
+/// A gap across both polling loops triggers one wake recovery. Release
+/// the detector lock before doing any network or storage work.
 ///
 /// 1. Drop all connections (no 60 s read timeout) and clear
 ///    `peer_last_activity`, so the status stops claiming a stale
@@ -335,7 +332,9 @@ fn re_register_discovery(state: &Arc<AppState>, restart_if_missing: bool) {
 /// `RECONNECTING_WINDOW_MS` from now. The probe runs on its own
 /// thread: a probe pass can take seconds per peer and must not
 /// stall the loop that detected the wake.
-pub(crate) fn handle_wake(state: &Arc<AppState>, slept: std::time::Duration) {
+pub(crate) fn check_wake(state: &Arc<AppState>) -> bool {
+    let gap = lock_or_recover(&state.wake_detector, "wake_detector", &state.file_logger).tick();
+    let Some(slept) = gap else { return false };
     state.push_log(
         "info",
         format!("woke after ~{}s asleep; reconnecting", slept.as_secs()),
@@ -357,6 +356,7 @@ pub(crate) fn handle_wake(state: &Arc<AppState>, slept: std::time::Duration) {
     state.rebaseline_clipboard.store(true, Ordering::SeqCst);
     let probe_state = state.clone();
     std::thread::spawn(move || probe_all(&probe_state));
+    true
 }
 
 /// Network-change recovery (Phase 1, #2). The advertised address
@@ -364,7 +364,7 @@ pub(crate) fn handle_wake(state: &Arc<AppState>, slept: std::time::Duration) {
 /// mDNS so peers learn the new addresses, reset the sender's
 /// retry backoff, and probe immediately.
 ///
-/// Deliberately lighter than `handle_wake`: no connection drop —
+/// Deliberately lighter than wake recovery: no connection drop —
 /// our own address change does not break outbound connections
 /// (the peer's address is unchanged), and a dead inbound socket
 /// fails its next write within 1.5 s and redials on its own. No
@@ -391,12 +391,10 @@ fn handle_network_change(state: &Arc<AppState>) {
 /// so a persistently broken mDNS does not spam the log every 5 s.
 pub(crate) fn spawn_network_watcher(state: Arc<AppState>) {
     std::thread::spawn(move || {
-        let mut detector = WakeDetector::new(WAKE_JUMP_THRESHOLD);
         let mut last_action_ms = 0u64;
         loop {
             std::thread::sleep(Duration::from_secs(5));
-            if let Some(slept) = detector.tick() {
-                handle_wake(&state, slept);
+            if check_wake(&state) {
                 continue;
             }
             let current = advertise_addresses();

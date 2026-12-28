@@ -9,20 +9,37 @@ use core_graphics::{
     geometry::CGPoint,
 };
 use macwinsync_core::{
-    input::{mac_key, Event},
+    input::{mac_key, windows_key, Event},
     protocol::Envelope,
     transport::send_envelope,
 };
 use std::io::{self, Write};
 
-#[link(name = "ApplicationServices", kind = "framework")]
+#[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
 }
 
 pub(super) fn allowed() -> bool {
-    // Only check existing consent. Never attempt to change system settings.
-    (unsafe { AXIsProcessTrusted() }) && unlocked()
+    check_access(false).is_ok()
+}
+
+pub(super) fn check_access(interactive: bool) -> Result<(), &'static str> {
+    check_session()?;
+    // Posting CGEvents and filtering with a default tap require PostEvent.
+    // Never prompt on incoming requests, reconnects or heartbeats.
+    if unsafe { CGPreflightPostEventAccess() } {
+        return Ok(());
+    }
+    if interactive && unsafe { CGRequestPostEventAccess() } {
+        return check_session();
+    }
+    let version = objc2_foundation::NSProcessInfo::processInfo().operatingSystemVersion();
+    Err(super::mac_permission_error(
+        version.majorVersion,
+        version.minorVersion,
+    ))
 }
 
 fn native<T>(r: Result<T, ()>) -> io::Result<T> {
@@ -66,9 +83,8 @@ pub(super) fn receive(
         if !t.valid() {
             break;
         }
-        if !unlocked() {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        check_session()
+            .map_err(|reason| io::Error::new(io::ErrorKind::PermissionDenied, reason))?;
         if heartbeat.elapsed() >= LINK_TIMEOUT {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
@@ -82,10 +98,10 @@ pub(super) fn receive(
             }
             Event::Ping => {
                 let size = desktop();
-                if !allowed() {
+                if !unsafe { CGPreflightPostEventAccess() } {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "Accessibility permission lost",
+                        "PostEvent permission lost",
                     ));
                 }
                 if size != screen {
@@ -280,18 +296,22 @@ extern "C" {
     fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
 }
-fn unlocked() -> bool {
+fn check_session() -> Result<(), &'static str> {
     unsafe {
         let ptr = CGSessionCopyCurrentDictionary();
         if ptr.is_null() {
-            return false;
+            return Err("mac_session_unavailable");
         }
         let session =
             CFDictionary::<CFString, core_foundation::base::CFType>::wrap_under_create_rule(ptr);
         let locked = session
             .find(CFString::new("CGSSessionScreenIsLocked"))
             .is_some_and(|v| *v == core_foundation::boolean::CFBoolean::true_value().as_CFType());
-        !locked
+        if locked {
+            Err("mac_locked")
+        } else {
+            Ok(())
+        }
     }
 }
 pub(super) fn desktop() -> Desktop {
@@ -325,12 +345,6 @@ pub(super) fn warp((x, y): (i32, i32)) {
     let _ = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x as f64, y as f64));
 }
 
-fn virtual_key(code: u16) -> Option<u8> {
-    if code == 111 {
-        return Some(0x7b);
-    }
-    (0..=255u8).find(|v| mac_key(*v, true) == Some(code))
-}
 pub(super) fn forward(forward: &mut control::Forward<'_>) -> io::Result<()> {
     use Kind::*;
     let state = std::cell::RefCell::new(forward);
@@ -389,7 +403,7 @@ pub(super) fn forward(forward: &mut control::Forward<'_>) -> io::Result<()> {
                 }
                 KeyDown | KeyUp | FlagsChanged => {
                     let code = value(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
-                    if let Some(vk) = virtual_key(code) {
+                    if let Some(vk) = windows_key(code, f.t.swap) {
                         let down = if matches!(kind, FlagsChanged) {
                             let mask = match code {
                                 54 | 55 => Flags::CGEventFlagCommand,

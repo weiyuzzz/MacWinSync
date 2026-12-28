@@ -1,5 +1,17 @@
 # UI 验收记录
 
+## 统一键鼠与配对
+
+Windows 上运行实际前端，使用 Playwright 和模拟 IPC 检查 Chromium 与 WebKit。覆盖附近设备预选、手动 IPv6、输码时设备变化、拒绝与超时、切换模式取消配对码、两端成功后打开新设备配置、双向控制、停止、自动重连提示和离线禁用。Chromium 使用 Tab、Enter、Esc 验证键盘流程，WebKit 对默认不参与 Tab 的按钮使用显式聚焦或点击。第二轮调整输码字号和小窗口间距。尚需 Mac 和 Windows 双机验证真实授权、跨屏及休眠恢复。
+
+[输入配对码](visual-tests/29-pair-zh-600.png) · [显示配对码](visual-tests/30-show-code-zh-600.png) · [选择方向](visual-tests/31-share-input-zh-600.png) · [断线重连](visual-tests/28-recovering-zh-600.png) · [WebKit 控制方向](visual-tests/32-webkit-share-zh-600.png)
+
+## Mac 键鼠权限提示
+
+在 Windows 上用 Playwright 和隔离 IPC 预览验证中英文提示、失败后重试与键盘提交。模拟了三种系统权限名称、锁屏和无法读取会话的返回值。第二轮缩短中文提示，在 600×500 下可显示为两行。实际系统授权、升级后重启与锁屏保护仍需 Mac 实机验证。
+
+[浅色英文 900×620](visual-tests/24-device-control-900.png) · [1200×800](visual-tests/25-device-control-1200.png) · [深色中文 600×500](visual-tests/26-device-control-zh-600.png) · [390×650](visual-tests/27-device-control-zh-390.png)
+
 ## 1.0.1 在线更新
 
 在 Windows 上通过 Playwright 和隔离 IPC 预览验证两轮。覆盖手动检查、启动检查偏好、无更新、发现新版、取消、键盘确认、签名失败和重试。图中 1.1.0 为模拟版本。原生安装、系统提权和重启需在发布后用两版签名包验证。

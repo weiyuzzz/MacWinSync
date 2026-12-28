@@ -32,7 +32,7 @@
 
 ## Download (v1.0.1)
 
-- **v1.0.1 (latest release):** Once [v1.0.1](https://github.com/weiyuzzz/MacWinSync/releases/tag/v1.0.1) is published, install it manually on each computer running 1.0.0 or earlier. For subsequent stable versions, choose **Settings → Check for updates**. Startup checks are optional. Downloads and restarts require confirmation.
+- **v1.0.1 (latest release):** Install [v1.0.1](https://github.com/weiyuzzz/MacWinSync/releases/tag/v1.0.1) manually on each computer running 1.0.0 or earlier. For subsequent stable versions, choose **Settings → Check for updates**. Startup checks are optional. Downloads and restarts require confirmation.
 - **v1.0.0:** Bidirectional input, automatic reconnection, screen placement and file handoff. [Setup and verification guide](docs/INPUT-SHARING.md). Physical two-device and long-duration validation are pending.
 
 Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/releases/latest) for your computer below.
@@ -47,8 +47,8 @@ In-app updates verify a dedicated update signature. New Mac builds use a fixed s
 ## Quick start
 
 1. Install MacWinSync on both computers and connect them to the same local network.
-2. On one computer, open the tray menu and choose **Allow pairing for 60s** to get a six-digit code.
-3. On the other computer, open the status window, enter the first computer's IP and code, then select **Pair**. Approve pairing if prompted.
+2. On one computer, select **Add device → Show a pairing code** or choose **Allow pairing for 60s** in the tray.
+3. On the other, select **Add device**, verify the nearby device, and enter the six-digit code. If discovery fails, enter the IP manually. Check that the fingerprints match.
 4. Copy on one computer and paste on the other, or place a file in the sync folder.
 
 Default folders: `~/MacWinSync` on macOS and `~/Documents/MacWinSync` on Windows.

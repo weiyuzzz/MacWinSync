@@ -1,10 +1,10 @@
 //! The clipboard watcher: polls the OS clipboard and feeds the
 //! engine; emitted envelopes go to the sender worker thread
 //! (finding 3 — the watcher never blocks on a network connect).
-//! Also owns the wake detector that spots a sleep between polls
+//! Also ticks the shared wake detector that spots a sleep between polls
 //! (Phase 1, #1).
 
-use crate::discovery::handle_wake;
+use crate::discovery::check_wake;
 use crate::logger::lock_or_recover;
 use crate::reader::spawn_tls_server;
 use crate::sender::spawn_sender_worker;
@@ -15,7 +15,6 @@ use macwinsync_core::clipboard::{
 use macwinsync_core::history::{HistoryEntry, HistorySource};
 use macwinsync_core::protocol::{Envelope, MessageType, MAX_CLIPBOARD_IMAGE_BYTES};
 use macwinsync_core::sync::{hash_bytes, hash_text};
-use macwinsync_core::wake::{WakeDetector, WAKE_JUMP_THRESHOLD};
 use std::net::TcpListener;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -94,11 +93,6 @@ pub(crate) fn spawn_sync_loop(
         // a CPU core. Only a changed image is PNG-encoded, and only
         // once per copy.
         let mut last_image: Option<arboard::ImageData<'static>> = None;
-        // Wake detector (Phase 1, #1): this loop sleeps ~100 ms per
-        // pass, so a gap far past that means the machine slept —
-        // the wake recovery runs on the spot. See `wake.rs` for why
-        // this is a clock jump and not a `RunEvent`.
-        let mut wake_detector = WakeDetector::new(WAKE_JUMP_THRESHOLD);
         // Phase 3, #15: probe once for a cheap generation counter.
         // With one (macOS/Windows) the tick is 100 ms and the
         // clipboard is only opened when the counter moved; without
@@ -126,9 +120,7 @@ pub(crate) fn spawn_sync_loop(
         };
         loop {
             std::thread::sleep(std::time::Duration::from_millis(tick_ms));
-            if let Some(slept) = wake_detector.tick() {
-                handle_wake(&watcher_state, slept);
-            }
+            check_wake(&watcher_state);
             // Consume the wake re-baseline flag and the pause state
             // up front: both need a clipboard read when set, even
             // on a tick where the counter did not move.

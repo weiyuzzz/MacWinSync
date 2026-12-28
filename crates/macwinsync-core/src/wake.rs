@@ -16,30 +16,20 @@
 //!   exercised on this Linux VM at all; they are follow-up work if
 //!   the portable detector ever proves insufficient.
 //!
-//! The portable detector instead watches the monotonic clock: every
-//! polling loop in the app sleeps for a known short interval (the
-//! clipboard watcher 300 ms, the network watcher 5 s). While the
-//! machine sleeps, the thread is frozen; when it wakes, the sleep
-//! returns and the elapsed monotonic time is the whole sleep
-//! duration — minutes, not milliseconds. A gap far beyond the
-//! loop's own interval therefore means "we just woke up".
-//!
-//! False positives are harmless by design: a spurious wake only
-//! triggers the idempotent recovery (drop conns, re-register mDNS,
-//! re-probe), never a destructive action. The threshold (10 s) is
-//! far above any normal scheduling delay for a 300 ms / 5 s loop,
-//! and each loop's detector threshold must exceed that loop's own
-//! sleep interval — a 30 s probe loop must NOT use this detector
-//! with a 10 s threshold, or every tick would look like a wake.
+//! Compare both clocks since some monotonic clocks pause during sleep.
+//! A forward clock adjustment may also trigger safe recovery. A backwards
+//! adjustment must not hide an actual gap in monotonic time.
+//! The desktop watchers share one detector so the slower watcher doesn't
+//! tear down a link that the faster one just re-established.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// A gap between loop iterations longer than this is treated as a
 /// sleep/wake cycle. 10 s: far above the 300 ms clipboard poll and
 /// the 5 s network watch, far below any real lid-closed sleep.
 pub const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
 
-/// Monotonic clock-jump detector for one polling loop.
+/// Clock-jump detector shared by short-interval polling loops.
 ///
 /// Call `tick()` once per iteration, after the loop's sleep. It
 /// returns `Some(slept)` when the time since the previous tick
@@ -47,6 +37,7 @@ pub const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(10);
 /// and `None` otherwise.
 pub struct WakeDetector {
     last_tick: Instant,
+    last_wall: SystemTime,
     threshold: Duration,
 }
 
@@ -54,6 +45,7 @@ impl WakeDetector {
     pub fn new(threshold: Duration) -> Self {
         Self {
             last_tick: Instant::now(),
+            last_wall: SystemTime::now(),
             threshold,
         }
     }
@@ -64,7 +56,11 @@ impl WakeDetector {
     /// exactly once.
     pub fn tick(&mut self) -> Option<Duration> {
         let now = Instant::now();
-        let gap = now.duration_since(self.last_tick);
+        let wall = SystemTime::now();
+        let gap = now
+            .duration_since(self.last_tick)
+            .max(wall.duration_since(self.last_wall).unwrap_or_default());
+        self.last_wall = wall;
         self.last_tick = now;
         if gap > self.threshold {
             Some(gap)
@@ -82,6 +78,24 @@ impl WakeDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paused_monotonic_clock_and_two_watchers_trigger_one_recovery() {
+        let mut d = WakeDetector::new(WAKE_JUMP_THRESHOLD);
+        d.last_wall = SystemTime::now() - Duration::from_secs(600);
+        assert!(d.tick().unwrap() >= Duration::from_secs(600));
+        d.set_last_tick(Instant::now() - Duration::from_secs(5));
+        assert_eq!(d.tick(), None);
+    }
+
+    #[test]
+    fn backwards_wall_clock_does_not_hide_a_gap() {
+        let mut d = WakeDetector::new(WAKE_JUMP_THRESHOLD);
+        d.last_wall = SystemTime::now() + Duration::from_secs(60);
+        d.set_last_tick(Instant::now() - Duration::from_secs(30));
+        assert!(d.tick().is_some());
+        assert_eq!(d.tick(), None);
+    }
 
     #[test]
     fn tick_is_quiet_on_short_gaps() {

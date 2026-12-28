@@ -66,8 +66,8 @@ Use a separate branch and a matching SemVer tag such as `v0.7.0-beta.1`. Include
   (the `# vN` comment records the tag the SHA was taken from), and
   the tools are pinned too: Rust `1.100.1`, Tauri CLI `2.13.0`.
   Bumping one is a deliberate diff in `release.yml`. The runner
-  labels (`macos-latest`, `windows-latest`) intentionally stay
-  floating: GitHub rejects the pinned `macos-14` label on this repo.
+  labels are `macos-26-intel` and `windows-latest`. The Intel Mac host
+  builds and verifies both arm64 and x86_64 slices.
 - **Immutable assets.** `gh release upload` runs without `--clobber`:
   re-running the workflow for a tag whose assets already exist fails
   loudly instead of silently replacing a shipped installer. To

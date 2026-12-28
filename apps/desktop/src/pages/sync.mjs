@@ -80,19 +80,21 @@ export function overview(ctx) {
 function inputSharing(ctx) {
   const { s, t, run } = ctx;
   if (!s.paired.length || !['macos', 'windows'].includes(s.platform)) return null;
-  const mac = s.platform === 'macos';
   const peer = s.paired.find(item => item.id === s.input?.id);
   const ready = !s.paused && !s.reconnecting && s.paired.some(item => item.connected);
-  const hint = !ready ? (s.paused ? t('Resume sync to share input.', '恢复同步后可共享键鼠。')
-    : t('Connect a paired device first.', '请先连接已配对的设备。'))
-    : mac ? t('Allow a Windows PC to control this Mac.', '允许一台 Windows 电脑控制这台 Mac。')
-    : t('Use this PC’s mouse and keyboard on a Mac.', '使用这台电脑的键鼠操作 Mac。');
+  const hint = s.paused ? t('Resume sync to share input.', '恢复同步后可共享键鼠。')
+    : s.reconnecting ? t('Restoring the device connection…', '正在恢复设备连接…')
+    : !ready ? t('Connect a paired device first.', '请先连接已配对的设备。')
+    : t('Start from either computer. An existing session reconnects after wake.', '任一端都能发起控制，已有会话在唤醒后自动重连。');
+  const outbound = s.input?.outbound;
   const phases = {
     prompting: t('Confirm the request on this computer', '请在本机确认控制请求'),
     recovering: t('Reconnecting automatically · Up to 12 hours', '正在自动重连 · 最长 12 小时'),
-    waiting: mac ? t('Waiting for Windows · 60 s to connect', '等待 Windows 在 60 秒内连接') : t('Connecting…', '连接中…'),
-    ready: t('Connected · Move to the shared edge', '已连接 · 移到共享边缘可跨屏'),
-    active: t('Sharing input · F12 to stop', '正在共享键鼠 · F12 结束'),
+    waiting: outbound ? t('Waiting for approval…', '等待对方确认…') : t('Waiting for the other device · 60 s to connect', '等待对方在 60 秒内连接'),
+    ready: outbound ? t('Connected · Move to the shared edge', '已连接 · 移到共享边缘可跨屏')
+      : t('Connected · Waiting for the other pointer', '已连接 · 等待对方鼠标移入'),
+    active: outbound ? t('Sharing input · F12 to stop', '正在控制对方 · F12 结束')
+      : t('This computer is being controlled', '对方正在控制本机'),
   };
   const saved = s.paired.find(item => item.id === s.sharing?.id && item.fingerprint === s.sharing.fingerprint);
   const details = saved && [saved.name, s.sharing.allow && t('Trusted controller','已允许控制本机'), s.sharing.connect && t('Connect at launch','启动时连接'), s.sharing.files && t('Files enabled','已开启文件传输')].filter(Boolean).join(' · ');
@@ -104,12 +106,10 @@ function inputSharing(ctx) {
     failed: t('Transfer failed. Check both devices and resend to resume.','传输失败。检查两端设置后重新发送以续传。'),
   };
   return group(t('Mouse and keyboard', '鼠标与键盘'),
-    s.input ? row(peer?.name ?? s.input.id, phases[s.input.phase],
+    s.input ? row(peer?.name ?? s.input.id, phases[s.input.phase] ?? t('Checking session…', '正在检查会话…'),
       button(t('Stop sharing', '停止共享'), () => run('stop_input'), { key: 'stop-input' }))
-      : row(mac ? t('Control this Mac', '控制这台 Mac') : t('Control a Mac', '控制 Mac'), hint,
-        button(t('Set up…', '设置…'), ctx.input, { key: 'setup-input', disabled: !ready || ctx.busy })),
-    mac && !s.input && row(t('Control Windows','控制 Windows'),t('Use this Mac’s keyboard and pointer.','使用这台 Mac 的键鼠。'),
-      button(t('Connect PC…','连接电脑…'),ctx.reverse,{disabled:!ready || ctx.busy})),
+      : row(t('Control either computer', '跨屏控制'), hint,
+        button(t('Share input…', '共享键鼠…'), ctx.input, { key: 'setup-input', disabled: !ready || ctx.busy })),
     row(t('Layout and permissions','屏幕排列与权限'),details || t('Choose an edge, startup behavior and file access.','设置跨屏方向、自动连接和文件权限。'),
       button(t('Configure…','配置…'),ctx.sharing,{key:'sharing'})),
     saved && s.sharing.files && row(t('Drop files here','将文件拖到窗口内'), transfer[s.handoff] || t('Confirm before sending. Open a drop target at the shared edge.','发送前需确认。可在共享边缘显示投放区。'),
@@ -136,7 +136,7 @@ export function devices(ctx) {
     inputSharing(ctx),
     group(t('Nearby devices', '附近设备'),
       (s.discovered ?? []).map(peer => row(peer.name, t('Discovered on the local network', '通过局域网发现'),
-        button(t('Connect', '连接'), () => connect(peer), { key: 'discover:' + peer.id }), 'screen')),
+        button(t('Pair…', '配对…'), () => connect(peer), { key: 'discover:' + peer.id }), 'screen')),
       !s.discovered?.length && h('p', { class: 'section-note' }, s.discovery_available === false
         ? t('Network discovery is unavailable. You can pair using an IP address.', '设备发现不可用。可以使用 IP 地址配对。')
         : t('Listening for devices on your network… Pair by IP if a device does not appear.', '正在监听局域网设备。也可以通过 IP 地址配对。')),

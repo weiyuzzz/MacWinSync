@@ -73,11 +73,9 @@ jobs:
     name: Build macOS (universal)
     environment: macos-signing
     needs: js-syntax
-    # macos-latest, not a pinned macos-14: GitHub rejects the pinned label on
-    # this repo ("configuration 'macos-14-arm64-us-default' is not supported")
-    # while the moving label resolves to a runner that is actually available.
-    # Both architectures are cross-built here, so the host arch does not matter.
-    runs-on: macos-latest
+    # ARM runners have been timing out before assignment. The Intel host
+    # builds and verifies the same two slices with our fixed signing identity.
+    runs-on: macos-26-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -93,7 +91,7 @@ jobs:
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cargo/bin/cargo-tauri
-          key: cargo-tauri-2.13.0-macos-1
+          key: cargo-tauri-2.13.0-macos-${{ runner.arch }}-1
 
       - name: Install Tauri CLI
         run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version 2.13.0 --locked
@@ -286,7 +284,12 @@ jobs:
           elif gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --repo "$REPO"
           else
-            gh release create "$TAG" dist/* --repo "$REPO" \
-              --title "MacWinSync ${TAG#v}" \
-              --notes "Built from tag \`$TAG\` (commit \`$SHA\`) by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。校验：随附 SHA256SUMS.txt（\`sha256sum -c\`）；构建来源证明见该 release 的 attestations（\`gh attestation verify <文件> --repo $REPO\`）。Mac 应用使用固定自签名证书，两端均无发行商认证，见 docs/RELEASE.md。"
+            notes="$RUNNER_TEMP/stable.md"
+            if [[ -f "docs/releases/$TAG.md" ]]; then
+              cat "docs/releases/$TAG.md" > "$notes"
+            fi
+            printf '\nBuilt from %s at %s by GitHub Actions.\n' "$TAG" "$SHA" >> "$notes"
+            printf 'Verify downloads against SHA256SUMS.txt or run `gh attestation verify <file> --repo %s`. The Mac app is self-signed. Neither installer has publisher verification.\n' "$REPO" >> "$notes"
+            gh release create "$TAG" dist/* --repo "$REPO" --verify-tag \
+              --title "MacWinSync ${TAG#v}" --notes-file "$notes"
           fi

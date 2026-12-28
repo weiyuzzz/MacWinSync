@@ -78,12 +78,12 @@ export function installPreview(scenario = 'connected') {
       case 'cancel_pairing': code = ''; expiry = 0; return;
       case 'request_pairing':
         if (args.code !== '042691') return { accepted: false };
-        status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name });
+        status.paired.push({ ...peers[0], id: nearby[0].id, name: nearby[0].name, fingerprint: 'a3'.repeat(32) });
         status.discovered = [];
         return { accepted: true, fingerprint: 'a3'.repeat(32) };
       case "configure_sharing": status.sharing=args.options;status.input=null;return;
       case "drop_target": return;
-      case 'start_input': status.input = { id: args.id, phase: !args.control ? 'waiting' : 'active' }; return;
+      case 'start_input': status.input = { id: args.id, outbound: args.control, phase: !args.control ? 'waiting' : 'active' }; return;
       case 'stop_input': status.input = null; return;
       case 'set_paused': status.paused = args.paused; if (args.paused) status.input = null; return;
       case 'set_auto_start': status.auto_start = args.enabled; return args.enabled;
