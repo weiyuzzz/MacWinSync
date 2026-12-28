@@ -26,7 +26,7 @@ name: Release
 #   SLSA build-provenance attestation (GitHub OIDC, no external
 #   certificate needed), so an installed package traces back to this
 #   tag, this commit, and this workflow run.
-# - Code signing is NOT done here yet: no Apple Developer ID or
+# - The Mac app uses a fixed self-signed certificate. No Developer ID or
 #   Windows code-signing certificate is available to this repo (see
 #   `docs/RELEASE.md` for exactly what signing needs). The digests +
 #   attestation above are the verifiable part that can be done
@@ -38,7 +38,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to build and publish (e.g. v0.4.1)"
+        description: "Select the matching tag as the run ref, then enter its name (e.g. v1.0.1)"
         required: true
 
 permissions:
@@ -51,11 +51,13 @@ env:
 jobs:
   js-syntax:
     name: Status window JS syntax
+    if: github.ref_type == 'tag' && (github.event_name == 'push' || inputs.tag == github.ref_name)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       # Regression guard for #33: a duplicate `const dropped` once broke
       # parsing of the whole status-window script. The Tauri build does not
       # syntax-check main.js, so gate the release on it here as well as in CI.
@@ -69,6 +71,7 @@ jobs:
 
   macos:
     name: Build macOS (universal)
+    environment: macos-signing
     needs: js-syntax
     # macos-latest, not a pinned macos-14: GitHub rejects the pinned label on
     # this repo ("configuration 'macos-14-arm64-us-default' is not supported")
@@ -78,7 +81,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
@@ -94,42 +98,32 @@ jobs:
       - name: Install Tauri CLI
         run: command -v cargo-tauri >/dev/null || cargo install tauri-cli --version 2.13.0 --locked
 
-      - name: Build universal app
+      - name: Build universal app without signing credentials
         working-directory: apps/desktop
+        run: cargo tauri build --target universal-apple-darwin --bundles app
+
+      - name: Sign universal MacWinSync
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          app=target/universal-apple-darwin/release/bundle/macos/MacWinSync.app
+          /usr/libexec/PlistBuddy -c 'Print :NSBonjourServices' "$app/Contents/Info.plist" | grep -q '_macwinsync._tcp'
+          bash scripts/sign-macos.sh "$app" universal
+
+      - name: Package and verify signed app
+        run: bash scripts/package-macos.sh target/universal-apple-darwin/release/bundle/macos/MacWinSync.app out updater
+
+      - name: Sign the finalized updater archive with its version
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
-        # `app,dmg`: bundling a dmg cleans up the .app it was made from, and
-        # the Info.plist gate below has to inspect that bundle.
-        run: cargo tauri build --config src-tauri/updater-build.json --target universal-apple-darwin --bundles app,dmg
-
-      # Gate: macOS 14+ silently drops mDNS unless the service type is
-      # declared. If this fails the release must not ship.
-      - name: Verify NSBonjourServices in the bundled Info.plist
         run: |
           set -euo pipefail
-          APP=$(find target/universal-apple-darwin/release/bundle/macos -maxdepth 1 -name "*.app" | head -1)
-          if [ -z "$APP" ]; then
-            echo "no .app in bundle/macos; tree follows:"
-            ls -laR target/universal-apple-darwin/release/bundle || true
-            exit 1
-          fi
-          echo "checking $APP/Contents/Info.plist"
-          if ! /usr/libexec/PlistBuddy -c "Print :NSBonjourServices" "$APP/Contents/Info.plist" \
-            | grep -q "_macwinsync._tcp"; then
-            echo "NSBonjourServices missing — Info.plist follows:"
-            /usr/libexec/PlistBuddy -c "Print" "$APP/Contents/Info.plist" || true
-            exit 1
-          fi
-          echo "NSBonjourServices present in $APP"
-
-      - name: Collect dmg and signed universal update
-        run: |
-          set -euo pipefail
-          mkdir -p out
-          cp target/universal-apple-darwin/release/bundle/dmg/*.dmg out/
-          cp target/universal-apple-darwin/release/bundle/macos/*.app.tar.gz{,.sig} out/
-          ls -lh out/
+          version=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          cargo tauri signer sign --app-version "$version" out/MacWinSync.app.tar.gz
+          test -s out/MacWinSync.app.tar.gz.sig
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -143,7 +137,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.100.1"
@@ -209,7 +204,8 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -292,5 +288,5 @@ jobs:
           else
             gh release create "$TAG" dist/* --repo "$REPO" \
               --title "MacWinSync ${TAG#v}" \
-              --notes "Built from tag \`$TAG\` (commit \`$SHA\`) by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。校验：随附 SHA256SUMS.txt（\`sha256sum -c\`）；构建来源证明见该 release 的 attestations（\`gh attestation verify <文件> --repo $REPO\`）。安装包未做代码签名，见 docs/RELEASE.md。"
+              --notes "Built from tag \`$TAG\` (commit \`$SHA\`) by GitHub Actions. macOS 安装包为 universal (arm64 + x86_64)；Windows 为 NSIS 安装程序。校验：随附 SHA256SUMS.txt（\`sha256sum -c\`）；构建来源证明见该 release 的 attestations（\`gh attestation verify <文件> --repo $REPO\`）。Mac 应用使用固定自签名证书，两端均无发行商认证，见 docs/RELEASE.md。"
           fi

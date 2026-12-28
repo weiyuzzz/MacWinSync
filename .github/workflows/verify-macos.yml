@@ -1,0 +1,37 @@
+name: Verify macOS signing
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    environment: macos-signing
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Reuse a known universal bundle. Never run or publish the test copy.
+      - name: Extract pinned 1.0.0 fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v1.0.0 --pattern MacWinSync_1.0.0_universal.dmg --output fixture.dmg
+          echo 'c30261048856f3a9db71f1d24c9e4e4570db76c62589cc60926dff678c8feff8  fixture.dmg' | shasum -a 256 -c -
+          mkdir mount
+          hdiutil attach -readonly -nobrowse -mountpoint "$PWD/mount" fixture.dmg
+          ditto mount/MacWinSync.app MacWinSync.app
+          hdiutil detach "$PWD/mount"
+          if bash scripts/verify-macos.sh MacWinSync.app universal; then
+            echo 'Unexpectedly accepted the legacy bundle' >&2
+            exit 1
+          fi
+      - name: Sign with the release identity
+        env:
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_PASSWORD: ${{ secrets.MACOS_SIGNING_PASSWORD }}
+        run: bash scripts/sign-macos.sh MacWinSync.app universal
+      - name: Verify both packaged copies without publishing
+        run: bash scripts/package-macos.sh MacWinSync.app out updater

@@ -19,7 +19,6 @@ for item in CFBundleName=MacWinSync CFBundleDisplayName=MacWinSync CFBundleIdent
   /usr/libexec/PlistBuddy -c "Add :${item%%=*} string ${item#*=}" "$info"
 done
 /usr/bin/plutil -lint "$info"
-/usr/bin/codesign -s - --force "$bundle"
-/usr/bin/codesign --verify --strict "$bundle"
+bash scripts/sign-macos.sh "$bundle"
 echo "$bundle"
 /usr/bin/open -R "$bundle"
