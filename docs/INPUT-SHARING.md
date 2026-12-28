@@ -5,8 +5,8 @@
 ## 准备两端
 
 - Windows x64 便携测试包请完整解压，将 MacWinSync.exe 与 WebView2Loader.dll 放在同一目录。需要 Microsoft Edge WebView2 Runtime。在受信任的网络允许应用通信。安装目录变动后请核对防火墙和自启设置。
-- Mac 端可在源码根目录运行 `bash Build-Mac.command`。需要 Xcode 命令行工具和 Rust stable。首次构建需要下载依赖。脚本生成适用于当前 Mac 架构的本地签名应用，完成后在 Finder 中选中它。将应用移到“应用程序”后再打开，构建脚本不会替换已安装的版本。
-- 两端安装包也可由仓库 CI 在各自原生系统构建。CI 工作流进入默认分支后，在 Actions → CI → Run workflow 选择相应分支。构建成功后分别下载 macwinsync-macos 和 macwinsync-windows。运行工作流不会发布 Release。
+- Mac 本地构建需要 Xcode 命令行工具、Rust stable 和原始 MacWinSync 签名证书及私钥。运行 `bash Build-Mac.command` 会签名并校验当前架构的应用，再由 Finder 选中它。缺少证书时请使用已发布的安装包。
+- 普通 CI 仅编译和测试 Mac 应用。请通过 [Release 工作流](RELEASE.md) 获取使用固定证书的 Mac 安装包。升级测试应保留原有权限，直接更换应用后检查键鼠控制。
 - 在 Mac 上打开“系统设置 → 隐私与安全性”，为可信构建授予“辅助功能”，按需允许输入监控、本地网络和下载文件夹访问。更换签名或位置后系统可能要求重新授权。
 - 设备首次配对仍使用六位配对码。在接收端开启 60 秒配对窗口，在发起端选择发现的设备并输入配对码。确认设备名称和证书指纹。已有配对可直接使用。
 

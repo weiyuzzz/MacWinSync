@@ -136,4 +136,4 @@ Requirements for future Apple or Microsoft publisher verification:
    expired certificate must fail loudly instead of shipping an
    unsigned installer silently.
 
-Until that is in place, do not describe a release as "signed".
+Describe the Mac app as self-signed. Only claim Apple or Microsoft publisher verification once those checks pass.

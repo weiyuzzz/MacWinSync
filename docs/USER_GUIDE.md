@@ -4,7 +4,7 @@
 
 Get the current macOS universal DMG or Windows x64 NSIS installer from [GitHub Releases](https://github.com/weiyuzzz/MacWinSync/releases/latest).
 
-- macOS: macOS 11 or later; Apple Silicon and Intel. Drag the app into Applications. Current releases are unsigned. Verify the SHA-256 checksum against the published `SHA256SUMS.txt` and review the [release notes](RELEASE.md) before opening. If macOS blocks the launch, review the alert and use the system's Privacy & Security approval for this specific app if available and only if you trust the download. Grant local-network access when prompted.
+- macOS: macOS 11 or later; Apple Silicon and Intel. Drag the app into Applications. The first switch from an older build to the fixed MacWinSync signing certificate may require renewed consent. Subsequent updates use the same certificate. The app lacks Apple Developer ID signing and notarization. Verify the SHA-256 checksum against the published `SHA256SUMS.txt` and review the [release notes](RELEASE.md) before opening. If macOS blocks the launch, review the alert and use the system's Privacy & Security approval for this specific app if available and only if you trust the download. Grant local-network access when prompted.
 - Windows: run the x64 installer. The per-machine installer requires administrator privileges and creates an inbound Windows Firewall rule for MacWinSync. Current installers are unsigned; verify the checksum before deciding whether to run.
 
 ## Pairing
