@@ -1,12 +1,20 @@
 name: Verify macOS signing
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Hosted Mac for checking both architectures
+        type: choice
+        default: macos-latest
+        options:
+          - macos-latest
+          - macos-26-intel
 permissions:
   contents: read
 jobs:
   verify:
     environment: macos-signing
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner == 'macos-26-intel' && 'macos-26-intel' || 'macos-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
