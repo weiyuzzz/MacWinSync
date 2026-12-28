@@ -39,7 +39,7 @@
 | macOS 11+（Apple Silicon 与 Intel） | 通用 `.dmg` |
 | Windows（x64） | `-setup.exe` |
 
-当前安装包尚未签名，请先核对发布页的 `SHA256SUMS.txt`。参见[安装及安全说明](docs/USER_GUIDE.md#installation)。下载无需 GitHub 账号。
+新版 Mac 应用使用固定自签名证书，以便升级时保留授权。两端安装包均无发行商认证，安装前请核对发布页的 `SHA256SUMS.txt`。参见[安装及安全说明](docs/USER_GUIDE.md#installation)。下载无需 GitHub 账号。
 
 ## 快速开始
 

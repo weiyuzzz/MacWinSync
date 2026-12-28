@@ -41,7 +41,7 @@ Download the [latest stable installer](https://github.com/weiyuzzz/MacWinSync/re
 | macOS 11+ (Apple Silicon & Intel) | Universal `.dmg` |
 | Windows (x64) | `-setup.exe` |
 
-The current installers are unsigned. Check the release's `SHA256SUMS.txt` before installing; see [installation and security notes](docs/USER_GUIDE.md#installation). No GitHub account is needed.
+New Mac builds use a fixed self-signed certificate for permission continuity. Neither installer has a verified publisher identity. Check the release's `SHA256SUMS.txt` before installing; see [installation and security notes](docs/USER_GUIDE.md#installation). No GitHub account is needed.
 
 ## Quick start
 
